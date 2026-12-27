@@ -158,7 +158,7 @@ float3 hy_normal_os(ShadeCtx c);
 /* Object space vertices of the triangle (c.prim). */
 void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d);
 /* Image lookup at the shading point: bilinear, given extension (0 repeat, 1 extend, 2 clip,
- * 3 mirror) and interpolation (0 closest, 1 linear), result scene linear (Cycles order: filter,
+ * 3 mirror) and interpolation (0 closest, 1 linear, 2 cubic), result scene linear (Cycles order: filter,
  * then sRGB decode), straight alpha. The index is scene.json images[]. V grows upwards. */
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation);
 /* Per frame value of a Value node, index in materials_meta.json "values". */

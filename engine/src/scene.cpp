@@ -16,7 +16,7 @@ void Scene::load() {
   load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
   // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
   { bool differ = rayvis; if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; }
-  double t1 = now();
+  displace_static(); double t1 = now();
   build_blas(false); build_blas(true); build_local(); u64 u, b; G.vram(u, b);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
   LOG("[vram] geometry %.0f MB, textures %.0f MB, BLAS %.0f MB, OMM %.0f MB; process uses %.0f MB of %.0f MB budget", mem_geo / 1e6, mem_tex / 1e6, mem_blas / 1e6, mem_omm / 1e6, u / 1e6, b / 1e6); files.clear();
@@ -50,11 +50,12 @@ void Scene::load_materials() {
   else for (auto &x : a.a) for (auto &v : x["values"].a) { (void)v; size_t k = v.has("index") ? v["index"].u() : values.size(); if (values.size() <= k) values.resize(k + 1); values[k] = {v["material"].str() + "/" + v["node"].str(), (float)v.get("default", 0)}; }
 }
 void Scene::load_meshes() {
-  auto &jm = j["meshes"]; meshes.resize(jm.size());
+  auto &jm = j["meshes"], &jmat = j["materials"]; meshes.resize(jm.size());
   for (size_t i = 0; i < jm.size(); i++) {
     auto &x = jm[i]; Mesh &m = meshes[i]; m.name = x["name"].str(); m.nv = x["nverts"].u(); m.nt = x["ntris"].u(); m.dynamic = x["dynamic"].boolean(); tris += m.nt; for (auto &k : x["materials"].a) { m.mats.push_back(k.i()); if (k.i() < 0 || k.i() >= (int)mats.size()) fail("mesh %s: material index %d out of range", m.name.c_str(), k.i()); }
     if (m.mats.empty()) fail("mesh %s has no material slot", m.name.c_str());
-    for (auto &s : x["streams"].o) {
+    if (x.has("move") && !o.clay) { m.move = std::make_unique<MeshMove>(); m.move->nv = m.nv; m.move->nt = m.nt; m.move->corner = x["move"].str() == "CORNER"; moves = true; }
+    for (auto &s : x["streams"].o) { if (s.first == "dvtx" || s.first == "dnrm" || s.first.rfind("uvt:", 0) == 0) continue;
       Stream t; auto &d = s.second; t.src = d["offset"].u64_(); std::string f = d["format"].str(), dom = d["domain"].str(); u64 n = dom == "POINT" ? m.nv : dom == "TRI" ? m.nt : u64(m.nt) * 3;
       if (s.first == "idx") t.bytes = 12; else if (s.first == "mat") t.bytes = 2; else if (s.first == "nrm") t.bytes = 4; else t.kind = make_kind(f, dom, t.bytes);
       if ((s.first == "idx" && f != "u32x3") || (s.first == "mat" && f != "u16") || (s.first == "nrm" && f != "snorm16x2") || (s.first == "pos" && f != "f32x3")) fail("mesh %s: stream %s has format %s", m.name.c_str(), s.first.c_str(), f.c_str());
@@ -64,6 +65,16 @@ void Scene::load_meshes() {
     // which materials do the triangles really use?
     std::vector<u8> used(m.mats.size(), 0); if (m.streams.count("mat")) { auto &d = x["streams"]["mat"]; const u16 *p = (const u16 *)file(d["file"].str(), m.streams["mat"].src, u64(m.nt) * 2); for (u32 t = 0; t < m.nt; t++) { if (p[t] >= m.mats.size()) fail("mesh %s: triangle %u has slot %u of %zu", m.name.c_str(), t, p[t], m.mats.size()); used[p[t]] = 1; } } else used[0] = 1;
     for (size_t k = 0; k < used.size(); k++) if (used[k]) { Material &q = mats[m.mats[k]]; q.used = true; if (q.flags & MF_CUTOUT) m.cut = true; if (q.flags & MF_SEMI) m.semi = true; if (q.uses_bevel || q.uses_ao) m.local = true; if (q.uses_ao) need_noomm = true; }
+    if (m.move) {
+      auto &v = *m.move; auto at = [&](const char *n) { auto &d = x["streams"][n]; return d["offset"].u64_(); }; auto src = [&](const char *n, u64 b) { return file(x["streams"][n]["file"].str(), at(n), b); };
+      const u32 *ix = (const u32 *)src("idx", u64(m.nt) * 12), *vx = (const u32 *)src("dvtx", u64(m.nv) * 4); const u16 *mt = (const u16 *)src("mat", u64(m.nt) * 2); v.idx.assign(ix, ix + u64(m.nt) * 3); v.vtx.assign(vx, vx + m.nv); v.renew.resize(m.nt);
+      std::vector<u8> plain(m.mats.size()); for (size_t k = 0; k < m.mats.size(); k++) { auto &q = jmat[m.mats[k]]; plain[k] = q.has("displacement") && q["displacement"].str() == "DISPLACEMENT"; } for (u32 t = 0; t < m.nt; t++) v.renew[t] = v.corner || plain[mt[t]];
+      std::vector<std::vector<u32>> part(m.mats.size()); for (u32 k = 0; k < m.nv; k++) if (vx[k] != 0xffffffffu) part[mt[vx[k] / 3]].push_back(k); for (size_t k = 0; k < part.size(); k++) if (!part[k].empty()) { v.parts.push_back({m.mats[k], (u32)v.order.size(), (u32)part[k].size()}); v.order.insert(v.order.end(), part[k].begin(), part[k].end()); }
+    }
+    for (size_t k = 0; k < used.size(); k++) if (used[k]) for (auto *l : {&mats[m.mats[k]].attrs, &mats[m.mats[k]].tangents}) for (auto &n : *l) if (n.find(":*") != n.npos && !m.streams.count(n)) {
+      std::string uv = n.rfind("tan:*displaced:", 0) == 0 ? n.substr(15) : ""; bool pos = n == "attr:*position"; if (!pos && n != "tan:*normal" && !m.streams.count("tan:" + uv)) continue;   // no such UV map: reads 0 like any missing stream
+      if (!pos && n != "tan:*normal" && m.move && !m.move->uv.count(uv)) { auto &d = x["streams"]; std::string u = "uvt:" + uv; if (!d.has(u.c_str())) fail("mesh %s: no UV map to compute tangents from", m.name.c_str()); const float *p = (const float *)file(d[u.c_str()]["file"].str(), d[u.c_str()]["offset"].u64_(), u64(m.nt) * 24); m.move->uv[uv].assign(p, p + u64(m.nt) * 6); }
+      Stream t; t.kind = make_kind(pos ? "f32x3" : "snorm16x4", pos ? "POINT" : "CORNER", t.bytes); m.streams[n] = t; m.derived.push_back(n); moves = true; }
     m.opaque = !m.cut && !m.semi; has_cut |= m.cut; has_semi |= m.semi;
   }
 }
@@ -78,7 +89,7 @@ void Scene::upload_geometry() {
   }
   if (size.size() > H_GEO_MAX) fail("geometry needs %zu buffers", size.size());
   for (size_t i = 0; i < size.size(); i++) { geo.push_back(G.buffer(size[i] + 16, L"geometry", false)); G.srv_raw(H_GEO + (u32)i, geo.back()); mem_geo += size[i]; }
-  auto &jm = j["meshes"]; for (size_t i = 0; i < meshes.size(); i++) { Mesh &m = meshes[i]; for (auto &s : jm[i]["streams"].o) { Stream &t = m.streams[s.first]; u64 e = s.second["domain"].str() == "POINT" ? m.nv : s.second["domain"].str() == "TRI" ? m.nt : u64(m.nt) * 3; const u8 *p = file(s.second["file"].str(), t.src, e * t.bytes); for (int c = 0; c < 3; c++) if (c == 0 || (s.first == "pos" && m.pos[c] != m.pos[0])) G.put(geo[m.geo], s.first == "pos" ? m.pos[c] : t.off, p, e * t.bytes); } }
+  auto &jm = j["meshes"]; for (size_t i = 0; i < meshes.size(); i++) { Mesh &m = meshes[i]; for (auto &s : jm[i]["streams"].o) { if (!m.streams.count(s.first)) continue; Stream &t = m.streams[s.first]; u64 e = s.second["domain"].str() == "POINT" ? m.nv : s.second["domain"].str() == "TRI" ? m.nt : u64(m.nt) * 3; const u8 *p = file(s.second["file"].str(), t.src, e * t.bytes); for (int c = 0; c < 3; c++) if (c == 0 || (s.first == "pos" && m.pos[c] != m.pos[0])) G.put(geo[m.geo], s.first == "pos" ? m.pos[c] : t.off, p, e * t.bytes); } }
   G.put_flush();
 }
 static Com<ID3D12Resource> make_tex(u32 w, u32 h, DXGI_FORMAT f, u64 &mem) {
@@ -236,4 +247,44 @@ void Scene::build_local() {
   for (size_t i = 0; i < v.size(); i++) { auto &d = de[i]; d = {}; d.Transform[0][0] = d.Transform[1][1] = d.Transform[2][2] = 1; d.InstanceMask = 255; d.AccelerationStructure = meshes[v[i]].blas; if (meshes[v[i]].omm_index) d.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_DISABLE_OMMS; }
   local_desc = G.buffer(de.size() * sizeof(de[0]), L"local instances", false); G.put(local_desc, 0, de.data(), de.size() * sizeof(de[0])); G.put_flush(); local_tlas = G.buffer(rs * v.size(), L"local TLAS", true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE); Buffer sc = G.buffer(ss * v.size(), L"local scratch"); mem_blas += rs * v.size();
   auto &L = G.begin(); for (size_t i = 0; i < v.size(); i++) { D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d{}; d.Inputs = in; d.Inputs.InstanceDescs = local_desc.va() + i * sizeof(de[0]); d.DestAccelerationStructureData = local_tlas.va() + i * rs; d.ScratchAccelerationStructureData = sc.va() + i * ss; L.c->BuildRaytracingAccelerationStructure(&d, 0, nullptr); G.srv_tlas(H_LOCAL + v[i], d.DestAccelerationStructureData); } G.uav_barrier(L.c.Get()); G.wait(G.submit(L));
+}
+// ---- displacement: the material's Displacement output moves the vertices (kernel/bake/bake.h, scene/mesh_displace.cpp of Cycles) ----
+double inst_record(const u8 *q, InstRec &r) {   // record of the exporter -> InstRec with the inverse matrix; returns the determinant
+  memcpy(&r.mesh, q, 4); memcpy(&r.object_index, q + 4, 4); memcpy(&r.random, q + 8, 4); memcpy(&r.color, q + 12, 16); memcpy(r.o2w, q + 28, 48); memcpy(&r.pad, q + 124, 4);
+  double m[3][4]; for (int k = 0; k < 3; k++) for (int c = 0; c < 4; c++) m[k][c] = ((float *)&r.o2w[k])[c]; double D = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]); double v[3][4] = {}; if (D != 0) { double e = 1 / D; v[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * e; v[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * e; v[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * e; v[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * e; v[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * e; v[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * e; v[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * e; v[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * e; v[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * e; for (int k = 0; k < 3; k++) v[k][3] = -(v[k][0] * m[0][3] + v[k][1] * m[1][3] + v[k][2] * m[2][3]); }
+  for (int k = 0; k < 3; k++) r.w2o[k] = {(float)v[k][0], (float)v[k][1], (float)v[k][2], (float)v[k][3]}; return D;
+}
+void frame_camera(FrameCB &c, const Camera &cam) {
+  const float *M = cam.center; for (int k = 0; k < 3; k++) { float sg = k == 2 ? -1.f : 1.f; float *q = (float *)&c.w2c[k]; for (int r = 0; r < 3; r++) q[r] = sg * M[r * 4 + k]; q[3] = -(q[0] * M[3] + q[1] * M[7] + q[2] * M[11]); } c.cam_pos = {M[3], M[7], M[11], 1};
+}
+std::unique_ptr<Moved> Scene::move_mesh(u32 mi, const float *pos, const int16_t *nrm, const float *dnrm, const std::function<const u8 *(const std::string &)> &stream, const FrameData &d) {
+  Mesh &m = meshes[mi]; auto r = std::make_unique<Moved>(); auto bytes = [](const auto &v) { const u8 *p = (const u8 *)v.data(); return std::vector<u8>(p, p + v.size() * sizeof(v[0])); };
+  if (m.move && !m.move->order.empty()) {
+    auto &v = *m.move; const u8 *first = nullptr; for (u32 i = 0; i < d.ninst && !first; i++) { u32 k; memcpy(&k, d.bin->p + u64(i) * 136, 4); if (k == mi) first = d.bin->p + u64(i) * 136; }
+    std::vector<float> off(u64(m.nv) * 3, 0.f);
+    if (first) {   // Cycles evaluates a mesh on the first object that uses it
+      u32 n = (u32)v.order.size(); Buffer bp = G.upload(u64(m.nv) * 12 + 16, L"displace positions"), bl = G.upload(u64(n) * sizeof(DispVertex), L"displace list"), bi = G.upload(sizeof(InstRec), L"displace instance"), bv = G.upload(std::max<u64>(d.values.size() * 4, 16), L"displace values"), cbuf = G.upload(sizeof(FrameCB) + 256, L"displace constants"), out = G.buffer(u64(n) * 12, L"displace offsets"), rb = G.readback(u64(n) * 12, L"displace offsets");
+      memcpy(bp.map, pos, u64(m.nv) * 12); DispVertex *l = (DispVertex *)bl.map; for (u32 i = 0; i < n; i++) { u32 k = v.order[i]; l[i] = {{dnrm[3 * k], dnrm[3 * k + 1], dnrm[3 * k + 2]}, v.vtx[k]}; } InstRec I; inst_record(first, I); memcpy(bi.map, &I, sizeof I); if (!d.values.empty()) memcpy(bv.map, d.values.data(), d.values.size() * 4); FrameCB c = cb; frame_camera(c, d.cam); memcpy(cbuf.map, &c, sizeof c);
+      G.srv_raw(H_DPOS, bp); G.srv_struct(H_DLIST, bl, sizeof(DispVertex)); G.srv_struct(H_DINST, bi, sizeof(InstRec)); G.srv_struct(H_DVALUES, bv, 16); G.uav_raw(U_DOUT, out);
+      for (auto &q : v.parts) { auto &L = G.begin(); auto *c_ = L.c.Get(); c_->SetPipelineState(p_disp[q.mat].Get()); c_->SetComputeRootConstantBufferView(1, cbuf.va()); u32 pc[4] = {q.first, q.count, mi, 0}; c_->SetComputeRoot32BitConstants(0, 4, pc, 0); u32 g = (q.count + 63) / 64; c_->Dispatch(std::min(g, 65535u), (g + 65534) / 65535, 1); G.uav_barrier(c_); G.wait(G.submit(L)); }
+      { auto &L = G.begin(); G.transition(L.c.Get(), out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE); L.c->CopyBufferRegion(rb.r.Get(), 0, out.r.Get(), 0, u64(n) * 12); G.wait(G.submit(L)); } const float *q = (const float *)rb.map; for (u32 i = 0; i < n; i++) memcpy(&off[3 * u64(v.order[i])], q + 3 * u64(i), 12);
+    }
+    mesh_move(v, pos, nrm, off.data(), r->pos, r->nrm);
+  }
+  for (auto &n : m.derived) { auto &o_ = r->streams[n]; if (n == "attr:*position") o_.assign((const u8 *)pos, (const u8 *)pos + u64(m.nv) * 12); else if (n == "tan:*normal") { std::vector<int16_t> t; mesh_original_normals(nrm, m.nt, t); o_ = bytes(t); } else if (!r->pos.empty()) { std::vector<int16_t> t; mesh_tangents(*m.move, r->pos.data(), r->nrm.data(), m.move->uv[n.substr(15)].data(), t); o_ = bytes(t); } else { const u8 *p = stream("tan:" + n.substr(15)); o_.assign(p, p + u64(m.nt) * 24); } }
+  return r;
+}
+void Scene::displace_static() {
+  double t0 = now(); bool any = false; for (auto &m : meshes) any |= m.move || !m.derived.empty(); if (!any) return;
+  p_disp.resize(mats.size()); std::vector<Gpu::Job> jb; std::vector<u8> in(mats.size(), 0); for (auto &m : meshes) if (m.move) for (auto &q : m.move->parts) if (!in[q.mat]) { in[q.mat] = 1; auto &t = mats[q.mat]; Gpu::Job k; k.file = "displace.hlsl"; k.defs = common_defs(); for (auto &x : {"HY_MATERIAL_FILE=\"" + t.file + "\"", std::string("HY_DISPLACE=1"), fmt("HY_NATTR=%zu", t.attrs.size()), fmt("HY_NUV=%zu", t.uvs.size())}) k.defs.push_back(x); k.extra_key = read_text(mat_dir + "/" + t.file); k.out = &p_disp[q.mat]; k.label = "displacement of " + t.name; jb.push_back(k); }
+  if (!jb.empty()) { if (std::find(G.include_dirs.begin(), G.include_dirs.end(), mat_dir) == G.include_dirs.end()) G.include_dirs.push_back(mat_dir); G.compile(jb); }
+  std::unique_ptr<FrameData> d; auto &jm = j["meshes"]; size_t n = 0;
+  for (u32 i = 0; i < meshes.size(); i++) {
+    Mesh &m = meshes[i]; if (m.dynamic || (!m.move && m.derived.empty())) continue; if (!d) d = load_frame(o.f0); auto src = [&](const std::string &s) { auto &q = jm[i]["streams"][s.c_str()]; return file(q["file"].str(), q["offset"].u64_(), 0); };
+    auto r = move_mesh(i, (const float *)src("pos"), (const int16_t *)src("nrm"), m.move ? (const float *)src("dnrm") : nullptr, src, *d); auto &g = geo[m.geo]; if (!r->pos.empty()) { G.put(g, m.pos[0], r->pos.data(), r->pos.size() * 4); G.put(g, m.streams["nrm"].off, r->nrm.data(), r->nrm.size() * 2); n++; } for (auto &s : r->streams) G.put(g, m.streams[s.first].off, s.second.data(), s.second.size()); G.put_flush();
+  }
+  if (n) LOG("[scene] vertices of %zu meshes displaced, %.2f s", n, now() - t0);
+}
+void Scene::displace_frame(FrameData &d) {
+  for (auto &y : d.dyn) { Mesh &m = meshes[y.mesh]; if (y.moved || (!m.move && m.derived.empty())) continue; y.moved = move_mesh(y.mesh, (const float *)y.pos, (const int16_t *)y.nrm, (const float *)y.dnrm, [&](const std::string &s) { for (auto &t : y.tan) if (t.first == s) return t.second; fail("mesh %s: no stream %s", m.name.c_str(), s.c_str()); }, d); if (!y.moved->pos.empty()) { y.pos = (const u8 *)y.moved->pos.data(); y.nrm = (const u8 *)y.moved->nrm.data(); } for (auto &s : y.moved->streams) y.tan.push_back({s.first, s.second.data()}); }
 }

@@ -3,20 +3,24 @@
 // Package on the GPU: geometry, images, environment, materials, acceleration structures.
 #pragma once
 #include "gpu.h"
+#include "mesh.h"
 struct Options {
   std::string pkg, mat, out, aov; int f0 = 1, f1 = 1, spp = 64, w = 0, h = 0, seed = 0, spf_offset = -1, omm_level = 5, batch_ms = 120, slots = 0, max_iter = 1 << 20; float widen = -1; int cache_mb = 512; bool share = true; float serial = -1; float cache_q1 = .7f, cache_q2 = .04f, cache_p1 = .5f, cache_p2 = .02f; bool cache_moving = true; bool crop = false, stats = false, stats_mat = false, debug = false, warp = false, omm = true, consume = false, clay = false, no_cutout = false, zip = true, aov_on = false, rtpso = false;
   float cl = 0, cr = 1, cb = 0, ct = 1; bool dn_overlap = false; int amin = 0, amax = 0; std::string denoise = "none", oidn_dir; std::vector<std::string> dn_set; int window = -1; double wait = 600;
 };
 struct Material { std::string name, file; std::vector<std::string> attrs, uvs, tangents; u32 flags = 0; bool emissive = false, thin = false, uses_ao = false, uses_bevel = false, used = false, cut_static = true; int cache_words = 0; float cost = 0; std::vector<int> values; std::vector<std::string> cut_streams; std::vector<int> cut_images; int nclosures = 0; };
+struct Moved { std::vector<float> pos; std::vector<int16_t> nrm; std::map<std::string, std::vector<u8>> streams; };   // a mesh after its vertices were displaced, and streams that Blender does not have
 struct Stream { u64 src = 0; u32 off = ST_NONE, kind = 0, bytes = 0; };
 struct Mesh {
   std::string name; u32 nv = 0, nt = 0; bool dynamic = false, cut = false, semi = false, opaque = true, local = false; std::vector<int> mats; std::vector<u32> first_stream; std::map<std::string, Stream> streams; u32 geo = 0; u32 pos[3] = {ST_NONE, ST_NONE, ST_NONE};
+  std::unique_ptr<MeshMove> move; std::vector<std::string> derived;   // streams made by the engine: position and normal before displacement, tangents after it
   D3D12_GPU_VIRTUAL_ADDRESS blas = 0; Buffer blas_dyn; u64 scratch = 0, update_scratch = 0; Buffer omm, omm_index; int age = 0; u64 blas_size = 0;
 };
 struct Camera { std::vector<float> steps; float vp[4], clip[2], focus, aperture, rotation, ratio; int blades; float center[12]; };
 struct FrameData {
-  int frame = 0; Json j; std::unique_ptr<MappedFile> bin; std::string base; Camera cam; u32 ninst = 0; struct Dyn { u32 mesh; u64 pos, nrm; std::vector<std::pair<std::string, u64>> tan; }; std::vector<Dyn> dyn; std::vector<float> values; std::vector<LampRec> lamps; double t_load = 0;
+  int frame = 0; Json j; std::unique_ptr<MappedFile> bin; std::string base; Camera cam; u32 ninst = 0; struct Dyn { u32 mesh; const u8 *pos, *nrm, *dnrm = nullptr; std::vector<std::pair<std::string, const u8 *>> tan; std::unique_ptr<Moved> moved; }; std::vector<Dyn> dyn; std::vector<float> values; std::vector<LampRec> lamps; double t_load = 0;
 };
+double inst_record(const u8 *q, InstRec &r); void frame_camera(FrameCB &c, const Camera &cam);
 struct Scene {
   Options &o; Json j; std::vector<Material> mats; struct Group { std::string file; std::vector<int> mats; bool shared = false, cached = false, emissive = false, bevel = false, rt = false; int table = 0; }; std::vector<Group> groups; std::vector<Mesh> meshes; std::map<std::string, std::vector<float>> fixed_rgb; struct Value { std::string key; float def; }; std::vector<Value> values;
   std::vector<Buffer> geo, blas_heaps; std::vector<Com<ID3D12Resource>> textures; Buffer img_info, env_cdf, bind, stream, matflag, mesh_buf, sobol, filter; Com<ID3D12Resource> env_tex, env_hor; std::vector<MeshRec> mesh_rec;
@@ -25,7 +29,7 @@ struct Scene {
   std::vector<std::string> common_defs();
   explicit Scene(Options &op) : o(op) {}
   void load(); void load_materials(); void scan_cutout(Material &m, size_t i); void load_meshes(); void upload_geometry(); void load_images(); void load_world(); void tables(); void build_blas(bool cut_pass); void bake_omm(std::vector<u32> &ms); void build_local();
-  std::unique_ptr<FrameData> load_frame(int f);
+  std::unique_ptr<FrameData> load_frame(int f); void displace_static(); void displace_frame(FrameData &d); std::unique_ptr<Moved> move_mesh(u32 mi, const float *pos, const int16_t *nrm, const float *dnrm, const std::function<const u8 *(const std::string &)> &stream, const FrameData &d); std::vector<Com<ID3D12PipelineState>> p_disp; bool moves = false;
   std::map<std::string, std::unique_ptr<MappedFile>> files; const u8 *file(const std::string &n, u64 off, u64 size);
   D3D12_RAYTRACING_GEOMETRY_DESC geometry(Mesh &m, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC &t, D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC &l);
 };

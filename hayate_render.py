@@ -17,7 +17,7 @@ class HayateError(RuntimeError):
 
 
 # ---------------------------------------------------------------- 言葉
-JA = [(r'lamp .*: node', 'ランプのノード（放射ノードの色と強さの定数、黒体だけが使えます）'), (r'lamp .*: portal', 'ポータルのランプ'), (r'area spread below', '広がりが1度未満のエリアランプ'), (r'lamps, more than', '1コマに256個を超えるランプ'), (r'Pointiness', 'ジオメトリノードの Pointiness'), (r'camera type (\w+)', r'カメラの種類 \1（透視投影だけ使えます）'), (r'Displacement output with method (\w+)', r'ディスプレイスメントの方法「\1」（頂点が動きます。「バンプのみ」なら描けます）'), (r'Particle Info output', 'パーティクル情報の、番号とランダム以外の出力'), (r'(Displacement|Volume) output', r'マテリアルの \1 出力'), (r'OSL script', 'OSL スクリプト'),
+JA = [(r'lamp .*: node', 'ランプのノード（放射ノードの色と強さの定数、黒体だけが使えます）'), (r'lamp .*: portal', 'ポータルのランプ'), (r'area spread below', '広がりが1度未満のエリアランプ'), (r'lamps, more than', '1コマに256個を超えるランプ'), (r'Pointiness', 'ジオメトリノードの Pointiness'), (r'camera type (\w+)', r'カメラの種類 \1（透視投影だけ使えます）'), (r'adaptive subdivision', '適応分割（サブディビジョンサーフェスの「適応分割」をオフにすると、決まった段数で描けます）'), (r'Particle Info output', 'パーティクル情報の、番号とランダム以外の出力'), (r'(Displacement|Volume) output', r'マテリアルの \1 出力'), (r'OSL script', 'OSL スクリプト'),
       (r'move inside the shutter', 'シャッターが開いている間に動く物体（動けるのはカメラだけ。--allow-object-motion を付けると、ぶれなしで描きます）'), (r'topology changes at frame (\d+)', r'コマ \1 で面の数が変わるメッシュ（毎コマ形が変わるのは、点の位置だけ使えます）'),
       (r'material inputs are animated', 'アニメーションしているマテリアルの値（「値」ノードと「RGB」ノードだけ動かせます）'), (r'the world is animated', 'アニメーションしているワールド'), (r'holdout', 'ホールドアウト・シャドウキャッチャー'), (r'light linking', 'ライトリンク'),
       (r'shadow caustics', 'シャドウコースティクス（ライトの設定をオフにしてください）'), (r'Simplify is on', 'シーンの「簡略化」（オフにしてください）'), (r'material override', 'ビューレイヤーのマテリアル上書き'), (r'image .*source (\w+)', r'種類が \1 の画像（連番・動画・UDIM は使えません）'), (r'file not found', '見つからない画像ファイル'),

@@ -37,12 +37,26 @@ float4 texel(uint img, int x, int y, uint e)
   if (e == 2u && (x < 0 || y < 0 || x >= W || y >= H)) return 0.0f;
   return asfloat(t_img.Load4((img * W * H + hy_ext(y, H, e) * W + hy_ext(x, W, e)) * 16u));
 }
+float spline(int k, float a)
+{
+  if (k == 0) return (a * (a * (3.0f - a) - 3.0f) + 1.0f) / 6.0f;
+  if (k == 1) return (a * a * (3.0f * a - 6.0f) + 4.0f) / 6.0f;
+  if (k == 2) return (a * (a * (3.0f - 3.0f * a) + 3.0f) + 1.0f) / 6.0f;
+  return a * a * a / 6.0f;
+}
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation)
 {
   float2 p = uv * float2(24.0f, 16.0f);
   float4 r;
   if (interpolation == 0u) {
     r = texel(image, (int)floor(p.x), (int)floor(p.y), extension);
+  }
+  else if (interpolation == 2u) {
+    p -= 0.5f;
+    const int2 i = (int2)floor(p);
+    const float2 f = p - (float2)i;
+    r = 0.0f;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) r += spline(x, f.x) * spline(y, f.y) * texel(image, i.x + x - 1, i.y + y - 1, extension);
   }
   else {
     p -= 0.5f;

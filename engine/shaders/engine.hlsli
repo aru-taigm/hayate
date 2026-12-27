@@ -148,6 +148,9 @@ float3 tri_normal_os(uint prim, float2 b) {   // interpolated, not normalised
   return load_nrm(e) * (1.0f - b.x - b.y) + load_nrm(e + 1u) * b.x + load_nrm(e + 2u) * b.y;
 }
 void tri_verts(uint base, out float3 a, out float3 b, out float3 c) {
+#ifdef HY_DISPLACE
+  ByteAddressBuffer p = ResourceDescriptorHeap[H_DPOS]; a = asfloat(p.Load3(g_vi.x * 12u)); b = asfloat(p.Load3(g_vi.y * 12u)); c = asfloat(p.Load3(g_vi.z * 12u)); return;
+#endif
   a = asfloat(GEO.Load3(base + g_vi.x * 12u)); b = asfloat(GEO.Load3(base + g_vi.y * 12u)); c = asfloat(GEO.Load3(base + g_vi.z * 12u));
 }
 void load_tri(uint mesh, uint prim) {
@@ -221,12 +224,26 @@ float3 hy_normal_os(ShadeCtx c) {
 void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d) { tri_verts(g_mesh.pos, a, b, d); }
 float3 srgb_to_linear(float3 c) { return select(c < 0.04045f, max(c, 0.0f) * (1.0f / 12.92f), pow((c + 0.055f) * (1.0f / 1.055f), 2.4f)); }
 // image flags live in the upper bits of the per image word of H_IMGINFO: 1 sRGB, 2 premultiplied storage
+float4 hy_tex_linear(Texture2D<float4> t, float2 uv, uint extension) {
+  [branch] switch (extension) {
+    case 0: return t.SampleLevel(S_lin_wrap, frac(uv), 0);
+    case 1: return t.SampleLevel(S_lin_clamp, uv, 0);
+    case 2: return t.SampleLevel(S_lin_zero, uv, 0);
+    default: return t.SampleLevel(S_lin_mirror, uv, 0);
+  }
+}
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
   Texture2D<float4> t = ResourceDescriptorHeap[H_IMAGES + image];
   StructuredBuffer<uint> info = ResourceDescriptorHeap[H_NULL];
   uint fl = info[image];
   float4 r;
-  [branch] switch (extension + interpolation * 4u) {
+  if (interpolation == 2u) {   // B-spline of 4 x 4 texels from 4 bilinear lookups, as on the GPU in Cycles
+    float2 s, x; t.GetDimensions(s.x, s.y); x = uv * s - 0.5f; float2 p = floor(x), f = x - p;
+    float2 w0 = (f * (f * (3.0f - f) - 3.0f) + 1.0f) / 6.0f, w1 = (f * f * (3.0f * f - 6.0f) + 4.0f) / 6.0f, w3 = f * f * f / 6.0f, g0 = w0 + w1, g1 = 1.0f - g0;
+    float2 a = (p + w1 / g0 - 0.5f) / s, b = (p + w3 / g1 + 1.5f) / s;
+    r = g0.y * (g0.x * hy_tex_linear(t, a, extension) + g1.x * hy_tex_linear(t, float2(b.x, a.y), extension)) + g1.y * (g0.x * hy_tex_linear(t, float2(a.x, b.y), extension) + g1.x * hy_tex_linear(t, b, extension));
+  }
+  else [branch] switch (extension + interpolation * 4u) {
     case 0: r = t.SampleLevel(S_pt_wrap, uv, 0); break;
     case 1: r = t.SampleLevel(S_pt_clamp, uv, 0); break;
     case 2: r = t.SampleLevel(S_pt_zero, uv, 0); break;
@@ -240,7 +257,12 @@ float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
   if (fl & 1u) r.rgb = srgb_to_linear(r.rgb);
   return r;
 }
-float hy_value(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[H_VALUES]; return v[index].x; }
+#ifdef HY_DISPLACE
+#define HY_VALUE_SLOT H_DVALUES
+#else
+#define HY_VALUE_SLOT H_VALUES
+#endif
+float hy_value(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[HY_VALUE_SLOT]; return v[index].x; }
 float3x4 hy_world_to_camera() { return m34(F.w2c); }
 
 /* ---- shading context ---- */

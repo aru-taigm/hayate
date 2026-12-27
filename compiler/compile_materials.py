@@ -122,6 +122,10 @@ class Mat:
         if name not in table: table.append(name)
         return table.index(name)
 
+    def tan(self, uv):
+        """Slot of a tangent stream. On a mesh whose vertices are displaced Cycles computes the tangents again, from the displaced mesh."""
+        return self.slot(self.tangents, 'tan:' + ('*displaced:' if self.name in self.opt.get('displaced', ()) else '') + uv)
+
     def heavy(self, e):
         return e.v is None and sum(x.cost for x in reach([e]) if x.v is None) >= LAZY_MIN
 
@@ -484,7 +488,7 @@ class Mat:
         return self.mk('v', 'hy_tangent_finish(c, {0})', t, cost=15, reads=('N',))
 
     def n_TANGENT(self, n, p, s, var):
-        if p['direction_type'] == 'UV_MAP': return self.tangent(n, self.slot(self.tangents, 'tan:' + p['uv_map'])), 'v'
+        if p['direction_type'] == 'UV_MAP': return self.tangent(n, self.tan(p['uv_map'])), 'v'
         return self.tangent(n, axis='XYZ'.index(p['axis'])), 'v'
 
     def n_WIREFRAME(self, n, p, s, var):
@@ -614,7 +618,7 @@ class Mat:
             if T is None: self.bad(n, 'image has no index in the package')
             i = self.slot(T, im['name'])
         if im.get('src') not in ('FILE', 'GENERATED', None): self.bad(n, f'image source {im["src"]}')
-        it = {'Linear': 1, 'Closest': 0}.get(p['interpolation'])
+        it = {'Linear': 1, 'Closest': 0, 'Cubic': 2, 'Smart': 2}.get(p['interpolation'])
         ex = {'REPEAT': 0, 'EXTEND': 1, 'CLIP': 2, 'MIRROR': 3}.get(p['extension'])
         if it is None: self.bad(n, f'interpolation {p["interpolation"]}')
         if ex is None: self.bad(n, f'extension {p["extension"]}')
@@ -662,7 +666,9 @@ class Mat:
         if p.get('convention', 'OPENGL') == 'DIRECTX': col = self.mul(col, self.c([1, -1, 1]))
         if p['space'] == 'TANGENT':
             self.flags.add('normal_os')
-            return self.mk('v', 'hy_normal_map_tangent(c, %du, {0}, {1})' % self.slot(self.tangents, 'tan:' + p['uv_map']), col, st, cost=60, reads=('tan', 'N', 'bf')), 'v'
+            if p.get('base') == 'ORIGINAL' and self.name in self.opt.get('displaced', ()):
+                return self.mk('v', 'hy_normal_map_original(c, %du, %du, {0}, {1})' % (self.slot(self.tangents, 'tan:' + p['uv_map']), self.slot(self.tangents, 'tan:*normal')), col, st, cost=75, reads=('tan', 'N', 'bf')), 'v'
+            return self.mk('v', 'hy_normal_map_tangent(c, %du, {0}, {1})' % self.tan(p['uv_map']), col, st, cost=60, reads=('tan', 'N', 'bf')), 'v'
         o, b = p['space'].endswith('OBJECT'), p['space'].startswith('BLENDER')
         return self.mk('v', 'hy_normal_map_space(c, {0}, {1}, %s, %s)' % (str(o).lower(), str(b).lower()), col, st, cost=25, reads=('N', 'bf')), 'v'
 
@@ -754,7 +760,7 @@ class Mat:
         return self.mk('f', 'hy_node_layer_weight_%s(c, {0}, {1})' % s.lower(), self.normal(n, 'Normal', var), self.inp(n, 'Blend', 'f', var), cost=14, reads=('I', 'bf')), 'f'
 
     def n_AMBIENT_OCCLUSION(self, n, p, s, var):
-        if self.mode in ('shadow', 'emission'): ao = self.c(1)        # raytrace nodes are off in these kernels
+        if self.mode in ('shadow', 'emission', 'displace'): ao = self.c(1)        # raytrace nodes are off in these kernels
         else:
             self.flags.add('ao')
             N, d = self.normal(n, 'Normal', None), self.inp(n, 'Distance', 'f', None)
@@ -762,7 +768,7 @@ class Mat:
             ao = self.mk('f', 'hy_ao(c, {0}, {1}, %du, %s, %s)' % (p['samples'], str(p['only_local']).lower(), str(p['inside']).lower()), N, d, cost=3000, reads=('ao',), zero=True, one=True, tags=('unit',))
         return (ao, 'f') if s == 'AO' else (self.mul(self.inp(n, 'Color', 'v', var), ao), 'c')
 
-    # ---- displacement (only as bump)
+    # ---- displacement
     def n_DISPLACEMENT(self, n, p, s, var):
         f = lambda k: self.inp(n, k, 'f', var)
         h = self.mul(self.sub(f('Height'), f('Midlevel')), f('Scale'))
@@ -778,7 +784,7 @@ class Mat:
 
     def n_BEVEL(self, n, p, s, var):
         N = self.normal(n, 'Normal', None)
-        if self.mode in ('shadow', 'emission'): return N, 'v'
+        if self.mode in ('shadow', 'emission', 'displace'): return N, 'v'
         self.flags.add('bevel')
         b = self.mk('v', 'hy_bevel(c, {0}, %du)' % p['samples'], self.inp(n, 'Radius', 'f', None), cost=3000, reads=('bevel',))
         return (self.mk('v', 'hy_bevel_with_normal(c, {0}, {1})', b, N, cost=8, reads=('N',)) if self.linked(n, 'Normal') else b), 'v'
@@ -792,20 +798,34 @@ class Mat:
         return act[0]
 
     def bump_code(self):
-        """Displacement as bump (the material method "Bump Only"): HLSL body that replaces c.N before the surface is evaluated (with
+        """Displacement as bump (the material methods "Bump Only" and "Displacement and Bump"): HLSL body that replaces c.N before the surface is evaluated (with
         its cost), or None. Like Cycles' ShaderGraph::bump_from_displacement: the height is the displacement along the unperturbed normal."""
         outs = [n for n in self.nodes.values() if n['type'] == 'OUTPUT_MATERIAL']
         if not outs or not any(self.linked(n, 'Displacement') for n in outs): return None
         o = self.output()
         if not self.linked(o, 'Displacement'): return None
+        method = self.opt.get('displacement', {}).get(self.name, 'BUMP')
+        if method == 'DISPLACEMENT': return None
         saved = self.ir, self.memo, self.mode
         self.ir, self.memo, self.mode = IR(), {}, 'surface'
         w = .1
         h = [self.mk('f', 'dot({0}, {1})', self.inp(o, 'Displacement', 'v', v), self.N(), cost=3) for v in (None, (0, w), (1, w))]
-        r = self.mk('v', 'hy_bump(c, {0}, {1}, {2}, c.N, 1.0f, 1.0f, %s, false)' % fnum(w), *h, cost=45, reads=('N', 'Ng'))
+        r = self.mk('v', ('hy_bump_object(c, hy_ux, hy_uy, {0}, {1}, {2}, %s)' if method == 'BOTH' else 'hy_bump(c, {0}, {1}, {2}, c.N, 1.0f, 1.0f, %s, false)') % fnum(w), *h, cost=45, reads=('N', 'Ng'))
         body, cost = emit(self.ir, [Stmt('c.N = {0};', (r,))]), sum(x.cost for x in reach([r]) if x.v is None)
         self.ir, self.memo, self.mode = saved
+        if method == 'BOTH':       # the bump is that of the surface before its vertices moved
+            body = '  const float3 hy_p = c.P; const float hy_pr = c.dP; float3 hy_ux, hy_uy;\n  hy_undisplace(c, %du, %du, hy_ux, hy_uy);\n' % (self.slot(self.attrs, 'attr:*position'), self.slot(self.tangents, 'tan:*normal')) + body + '  c.P = hy_p; c.dP = hy_pr;\n'
+            cost += 40
         return body, cost
+
+    def displace_code(self):
+        """HLSL body that returns how far the vertex at c moves (world space), or None."""
+        if self.opt.get('displacement', {}).get(self.name, 'BUMP') == 'BUMP': return None
+        saved = self.ir, self.memo, self.mode, set(self.flags)
+        self.ir, self.memo, self.mode = IR(), {}, 'displace'
+        body = emit(self.ir, [Stmt('return {0};', (self.inp(self.output(), 'Displacement', 'v', None),))])
+        self.ir, self.memo, self.mode, self.flags = saved
+        return body
 
     def leaves(self):
         """Closure nodes reached from the output with their total weight, in evaluation order."""
@@ -1106,7 +1126,7 @@ class Mat:
 LIVE_READS = {'I', 'cam', 'vis', 'ray'}
 CACHE_KEEP = 60.0      # static values cheaper than this are computed again instead of stored
 CACHE_MIN = 400.0      # materials with less static work than this are not cached
-NORMAL_FMT = ('hy_safe_normalize_fallback(', 'hy_bump(', 'hy_normal_map_', 'hy_bevel')
+NORMAL_FMT = ('hy_safe_normalize_fallback(', 'hy_bump(', 'hy_bump_object(', 'hy_normal_map_', 'hy_bevel')
 PACK = {'n': 32, 'c': 32, 'v': 48, 'f': 16, 'd': 32, 'q': 64}      # bits: octahedral normal, shared exponent colour, half floats
 
 
@@ -1285,6 +1305,7 @@ def compile_one(index, name, tree, opt):
         bn = batch_noise(m.ir, fix) if opt.get('batch', True) else None
         fix, live = emit(m.ir, bn[0] if bn else fix), emit(m.ir, live)
     m.ir.subst = {}
+    move = m.displace_code()
     check_tables(m.decls, f'material "{name}"')
     types = m.types
     d = ['#define HY_MAX_CLOSURES %d' % len(types)]
@@ -1329,6 +1350,7 @@ def compile_one(index, name, tree, opt):
         src += 'void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live + '  hy_surface_finish(s, c);\n}\n#endif\n'
     src += '\nvoid material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body + '  hy_surface_finish(s, c);\n}\n'
     src += '\nfloat3 material_transparency(inout ShadeCtx c)\n{\n' + transp + '}\n\nfloat3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
+    if move: src += '\n#ifdef HY_DISPLACE\nfloat3 material_displacement(inout ShadeCtx c)\n{\n' + move + '}\n#endif\n'
     # Shading part for the shared shaders (see share()): without the static code when that is cached
     code = ((ps if cut3 else '') + pre + ('void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live if cut3 else 'void material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body)) + '  hy_surface_finish(s, c);\n}\n'
     if emissive: code += 'float3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
@@ -1340,7 +1362,7 @@ def compile_one(index, name, tree, opt):
     meta = dict(index=index, name=name, file='mat_%03d.hlsl' % index, attrs=m.attrs, uvs=m.uvs, tangents=m.tangents, normal_os='normal_os' in m.flags, reads=reads, images=m.images,
                 values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
                 uses_ao='ao' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
-                uses_object_color='object_color' in m.flags, max_closures=len(types), closure_types=types,
+                uses_object_color='object_color' in m.flags, displaces=bool(move), max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
     if cut:
         meta['cut_table_bytes'] = cut_bytes
@@ -1416,6 +1438,8 @@ def load(path):
         r = j['render']
         opt.update(caustics_reflective=int(bool(r['caustics'][0])), caustics_refractive=int(bool(r['caustics'][1])), blur_glossy=r['blur_glossy'],
                    bump_correction={m['name']: int(m.get('use_bump_map_correction', True)) for m in j['materials']})
+        opt['displacement'] = {m['name']: m['displacement'] for m in j['materials'] if m.get('displacement', 'BUMP') != 'BUMP'}
+        opt['displaced'] = {j['materials'][i]['name'] for x in j.get('meshes', []) if 'move' in x for i in x['materials']}      # on a mesh whose vertices move
         if r.get('rgb_to_y'): opt['rgb_to_y'] = r['rgb_to_y']
     return mats, opt
 

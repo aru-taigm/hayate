@@ -60,6 +60,11 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_ADAPT       59  // adaptive sampling: 4 planes of one float per pixel
 #define U_AHIST       60  // histogram of the wanted number of samples (log scale)
 #define H_LAMPS       61  // StructuredBuffer<LampRec>, only with lamps
+#define H_DPOS        62  // displacement: vertex positions before it (raw float3)
+#define H_DLIST       63  // displacement: DispVertex
+#define U_DOUT        (H_LOCAL + 40000)   // displacement: float3 per entry of H_DLIST
+#define H_DINST       (U_DOUT + 1)        // displacement: the instance the mesh is evaluated on
+#define H_DVALUES     (U_DOUT + 2)
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
 #define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO
@@ -123,6 +128,7 @@ struct MeshRec {
   uint nslots;
   uint nrm_flat;
 };
+struct DispVertex { float3 n; uint corner; };   // normal to evaluate with, triangle * 3 + corner
 struct InstRec {
   float4 o2w[3];
   float4 w2o[3];

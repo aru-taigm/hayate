@@ -228,7 +228,7 @@ def reg():
         im.colorspace_settings.name = cs; im.pixels.foreach_set(px.astype('f').ravel()); im.update(); im.pack(); im.alpha_mode = 'STRAIGHT'
     I = lambda b, cs='sRGB', out='Color', v=None, **p: b.o(b.n('ShaderNodeTexImage', {'Vector': v} if v else {}, image=bpy.data.images['img_' + cs], **p), out)
     for e in ('REPEAT', 'EXTEND', 'CLIP', 'MIRROR'):
-        for it in ('Linear', 'Closest'): test(f'image {e} {it}')(lambda b, e=e, it=it: I(b, v=b.P(.9), extension=e, interpolation=it))
+        for it in ('Linear', 'Closest', 'Cubic'): test(f'image {e} {it}')(lambda b, e=e, it=it: I(b, v=b.P(.9), extension=e, interpolation=it))
     test('image alpha')(lambda b: I(b, 'Non-Color', 'Alpha', b.P(.9)))
     test('image non-color straight alpha')(lambda b: I(b, 'Non-Color', 'Color', b.P(.9)))
     test('image default uv')(lambda b: I(b))

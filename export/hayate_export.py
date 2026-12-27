@@ -222,6 +222,28 @@ def needs(tree, name):
 
 
 # ---------------------------------------------------------------- images
+def animated(nt):
+    return bool(nt.animation_data and action_curves(nt.animation_data)) or any(n.type == 'GROUP' and n.node_tree and animated(n.node_tree) for n in nt.nodes)
+
+def moves(t, anim):
+    """For a material that displaces vertices: 'LIVE' when the amount may differ from frame to frame (animated nodes, world space), else 'FIXED'."""
+    T = t.tree; src = {}; N = {n['name']: n for n in T['nodes']}
+    for a, i, b, k in T['links']: src.setdefault(b, []).append((a, i, k))
+    todo = [(a, i) for n in N.values() if n['type'] == 'OUTPUT_MATERIAL' for a, i, k in src.get(n['name'], []) if k == 'Displacement']; seen = set()
+    while todo:
+        a, i = todo.pop(); n = N[a]; ty = n['type']; p = n['props']
+        if (anim and ty in ('VALUE', 'RGB')) or ty in ('CAMERA', 'OBJECT_INFO', 'VECT_TRANSFORM') or (ty in ('DISPLACEMENT', 'VECTOR_DISPLACEMENT') and p.get('space') == 'WORLD') or (ty == 'NEW_GEOMETRY' and i in ('Position', 'Normal', 'True Normal')) or (ty == 'TEX_COORD' and i in ('Camera', 'Window', 'Reflection')) or (ty == 'TEX_COORD' and p.get('object')): return 'LIVE'
+        if a not in seen: seen.add(a); todo += [(x, y) for x, y, _ in src.get(a, [])]
+    return 'FIXED'
+
+def first_corners(idx, mat, slots, nv):
+    """For every vertex the first triangle corner (triangle * 3 + corner) of a material that displaces it, 0xffffffff for none."""
+    c = np.flatnonzero(np.repeat(np.isin(mat, slots), 3)); v, k = np.unique(idx[c], return_index=True); r = np.full(nv, 0xffffffff, 'u4'); r[v] = c[k]; return r
+
+def displace_normals(me, mode, tris, corner):
+    if mode != 'CORNER': return np.array(view(ptr(me.vertex_normals), 'f4', len(me.vertices)*3))
+    n = view(ptr(me.corner_normals), 'f4', len(me.loops)*3).reshape(-1, 3); t = view(tris, 'i4', len(me.loop_triangles)*3); ok = corner != 0xffffffff; r = np.zeros((len(corner), 3), 'f4'); r[ok] = n[t[corner[ok]]]; return r.ravel()
+
 class Images:
     def __init__(o, out): o.out = out; o.known = {}; o.list = []; o.by_id = {}; o.by_key = {}; o.files = {}; os.makedirs(os.path.join(out, 'images'), exist_ok=True); o.time = 0
     def read(o, im):
@@ -364,6 +386,7 @@ class Exporter:
             elif ob.hide_viewport != ob.hide_render: ob.hide_viewport = ob.hide_render; n += 1
             if ob.hide_get(): ob.hide_set(False); n += 1
             if ob.show_instancer_for_viewport != ob.show_instancer_for_render: ob.show_instancer_for_viewport = ob.show_instancer_for_render; n += 1
+            if len(ob.modifiers) and getattr(ob.modifiers[-1], 'use_adaptive_subdivision', False) and ob.modifiers[-1].show_render and not ob.hide_render: raise Unsupported(f'{ob.name}: adaptive subdivision')
             for m in ob.modifiers:
                 if m.show_viewport != m.show_render: m.show_viewport = m.show_render; n += 1
                 for v, r in (('levels', 'render_levels'),):
@@ -461,11 +484,9 @@ class Exporter:
         t = Tree(m.node_tree, out_material, m.name, o.images.add); out = t.active
         if out:
             if out.inputs['Volume'].is_linked: raise Unsupported(f'material {m.name}: Volume output')
-            if out.inputs['Displacement'].is_linked and m.displacement_method != 'BUMP':
-                raise Unsupported(f'material {m.name}: Displacement output with method {m.displacement_method} moves the vertices; only "Bump Only" is supported')
         c = props(m.cycles); d = dict(name=m.name, tree=t.tree, transparent_shadow=m.use_transparent_shadow, cycles=c)
         if out and out.inputs['Displacement'].is_linked: d['displacement'] = m.displacement_method
-        o.mat_i[k] = o.mat_i[m.as_pointer()] = len(o.mats); o.mats.append(d); o.trees.append(t); d['_needs'] = needs(t.tree, m.name); return o.mat_i[k]
+        o.mat_i[k] = o.mat_i[m.as_pointer()] = len(o.mats); o.mats.append(d); o.trees.append(t); d['_needs'] = needs(t.tree, m.name); d['_moves'] = moves(t, animated(m.node_tree)) if d.get('displacement', 'BUMP') != 'BUMP' else None; return o.mat_i[k]
 
     # ------------------------------------------------ instances
     def object_check(o, ob):
@@ -576,6 +597,9 @@ class Exporter:
         used = np.unique(mat); m.materials = ms; need = set().union(*[o.mats[ms[int(u)]]['_needs'] for u in used])
         bb = np.empty(6, 'f'); D.hy_bounds(pos, nv, cp(bb)); m.bounds = [bb[:3].tolist(), bb[3:].tolist()]
         o.put(m, 'pos', view(pos, 'f', nv*3), 'f32x3', 'POINT'); o.put(m, 'idx', idx, 'u32x3', 'TRI'); o.put(m, 'mat', mat, 'u16', 'TRI')
+        m.disp = [int(u) for u in used if o.mats[ms[int(u)]]['_moves']]
+        if m.disp:                                                           # vertices move along the vertex normal, or the normal of the first corner that uses them
+            m.dcorner = first_corners(idx, mat, m.disp, nv); o.put(m, 'dvtx', m.dcorner, 'u32', 'POINT'); o.put(m, 'dnrm', displace_normals(me, m.mode, ptr(me.loop_triangles), m.dcorner), 'f32x3', 'POINT')
         src = normal_src(me, tris, tf, m.mode); nrm = np.empty(nt*6, 'i2'); D.hy_normals(src, nt, cp(nrm)); o.put(m, 'nrm', nrm, 'snorm16x2', 'CORNER'); m.src = []; m.tans = []
         for nm in ('material_index', 'sharp_face', 'sharp_edge', 'custom_normal'):
             a = me.attributes.get(nm)
@@ -590,7 +614,9 @@ class Exporter:
                 if u is None: o.missing(name, q); continue
                 a = me.uv_layers[u]; up = ptr(a.uv); m.src.append((u, 8)) if (u, 8) not in m.src else None
                 if kind == 'uv': v = np.empty(nt*6, 'f'); D.hy_gather_corner(up, 8, 8, tris, nt, cp(v)); o.put(m, q, v, 'f32x2', 'CORNER')
-                else: m.tans.append((nm, u)); h = D.hy_tan_new(src, nt, up); v = np.empty(nt*12, 'i2'); D.hy_tan_eval(h, src, cp(v)); D.hy_tan_free(h); v = TAN(me, u, tris, nt) if TAN else v; o.put(m, q, v, 'snorm16x4', 'CORNER')
+                else:
+                    if m.disp: v = np.empty(nt*6, 'f'); D.hy_gather_corner(up, 8, 8, tris, nt, cp(v)); o.put(m, 'uvt:'+nm, v, 'f32x2', 'CORNER')
+                    m.tans.append((nm, u)); h = D.hy_tan_new(src, nt, up); v = np.empty(nt*12, 'i2'); D.hy_tan_eval(h, src, cp(v)); D.hy_tan_free(h); v = TAN(me, u, tris, nt) if TAN else v; o.put(m, q, v, 'snorm16x4', 'CORNER')
                 continue
             an = color_name(me, nm) if nm == '' else nm; a = me.attributes.get(an) if an else None
             if a is None: o.missing(name, q); continue
@@ -624,7 +650,7 @@ class Exporter:
         return r
 
     # ------------------------------------------------ go on with a package that exists
-    STATE = ('name', 'nv', 'nt', 'nl', 'npoly', 'mode', 'src', 'tans', 'arrays', 'hash', 'index', 'dynamic', 'empty', 'mat_names')
+    STATE = ('name', 'nv', 'nt', 'nl', 'npoly', 'mode', 'src', 'tans', 'arrays', 'hash', 'index', 'dynamic', 'empty', 'mat_names', 'disp')
     def write_state(o):
         p = os.path.join(o.out, 'export_state.json'); J = dict(version=VERSION, term=o.term, images=o.images.known, meshes=[{k: getattr(m, k, None) for k in o.STATE} for m in dict.fromkeys(o.key2mesh.values())])
         with open(p+'.tmp', 'w', encoding='utf-8') as h: json.dump(J, h, ensure_ascii=False)
@@ -646,7 +672,7 @@ class Exporter:
             if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.dynamic = j['dynamic']; o.meshes.append(m)
         if B: raise Stale(f'missing meshes {sorted(B)[:5]}')
         o.meshes.sort(key=lambda m: m.index)
-        def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] != 'VALUE'} for n in m['tree']['nodes']], m['tree']['links']
+        def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] != 'VALUE'} for n in m['tree']['nodes']], m['tree']['links']
         for m in o.mats:
             if m['name'] not in JM or js(strip(m)) != js(strip(JM[m['name']])): raise Stale(f'material {m["name"]}')
         if J.get('lamps', False) != o.has_lamps: raise Stale('lamps')
@@ -673,7 +699,7 @@ class Exporter:
             if not m.empty: o.meshes.append(m)
         o.geo.close(); t1 = time.time(); log(f'meshes {t1-t0:.1f}s  images {o.images.time:.1f}s ({len(o.images.list)} images, {len(o.images.files)} files)')
         for n, q in sorted(o.warned)[:20]: log('note: attribute not on the mesh, reads 0 like in Cycles:', n, q)
-        for m in o.meshes: m.dynamic = m.name in o.hint or m.name in o.dyn; 
+        for m in o.meshes: m.dynamic = m.name in o.hint or m.name in o.dyn or (len(frames) > 1 and any(o.mats[m.materials[u]]['_moves'] == 'LIVE' for u in m.disp)); 
         miss = o.hint-{m.name for m in o.meshes}
         if miss: raise SystemExit(f'[export] --dynamic names not found: {sorted(miss)}')
         o.probe_dynamic(frames); o.setup_dynamic(); o.world = o.export_world(); o.write_state(); o.write_scene_json()
@@ -724,6 +750,7 @@ class Exporter:
         bad = D.hy_tris_from_index(cp(idx), ptr(me.loops), cp(start), cp(m.tri_face), m.nt, cp(m.tris))
         if bad: raise Unsupported(f'mesh {m.name}: {bad} triangles do not match the static topology')
         m.bufs = [{'pos': np.empty(m.nv*3, 'f4'), 'nrm': np.empty(m.nt*6, 'i2'), 'n': None if m.mode == 'FACE' else np.empty((m.nl if m.mode == 'CORNER' else m.nv)*3, 'f4'), 'sharp': np.empty(m.npoly, 'u1'), **{('tan', nm): np.empty(m.nt*12, 'i2') for nm, _ in m.tans}} for _ in range(2)]; m.cv = np.array(view(ptr(me.loops), 'i4', m.nl))
+        if m.disp: s = m.streams['dvtx']; m.dcorner = np.fromfile(os.path.join(o.out, 'geometry.bin'), 'u4', m.nv, offset=s['offset'])
         if m.tans:
             src = normal_src(me, cp(m.tris), cp(m.tri_face), m.mode)
             for nm, u in m.tans: m.tan[nm] = D.hy_tan_new(src, m.nt, ptr(me.uv_layers[u].uv))
@@ -734,7 +761,7 @@ class Exporter:
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
         ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
-        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams) for m in o.meshes], world=o.world, lamps=o.has_lamps, source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
+        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world
@@ -831,6 +858,7 @@ class Exporter:
             if q.sharp: D.hy_copy(cp(B['sharp']), q.sharp, m.npoly); src.sharp = cp(B['sharp'])
             if q.cn or q.vn: D.hy_copy(cp(B['n']), q.cn or q.vn, B['n'].nbytes); setattr(src, 'cn' if q.cn else 'vn', cp(B['n']))
             jobs.append(('hy_normals', src, m.nt, cp(nb))); t = o.tick('copy', t); e = dict(mesh=m.index); L = [('pos', pb), ('nrm', nb)]
+            if m.disp: L.append(('dnrm', displace_normals(me, m.mode, cp(m.tris), m.dcorner)))
             if m.tan and not o.a.static_tangents:
                 for k, h in m.tan.items(): jobs.append(('hy_tan_eval', h, src, cp(B['tan', k]))); L.append((('tan', k), B['tan', k]))
             for k, a in L:

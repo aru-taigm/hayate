@@ -265,7 +265,32 @@ def nodes_bump():
     em.modifiers.new('p', 'PARTICLE_SYSTEM'); ps = em.particle_systems[0].settings; ps.count = 16; ps.frame_start = ps.frame_end = 1; ps.lifetime = 100; ps.emit_from = 'VERT'; ps.use_emit_random = False
     ps.physics_type = 'NO'; ps.render_type = 'OBJECT'; ps.instance_object = bit; ps.particle_size = .16; em.show_instancer_for_render = em.show_instancer_for_viewport = False
     return [2]
-S = dict(glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def displace():
+    """Displacement that moves the vertices, alone and with bump: smooth, flat and sharp-edged meshes, two materials on one mesh, normal maps, vector displacement, world space, an animated height."""
+    s = reset(384, 288); cam(s, (0, -8.4, 4.6), (0, -.1, .55), 40)
+    n = 128; y, x = np.mgrid[0:n, 0:n]/n; h = .5+.25*np.sin(6.2832*(3*x+y))+.25*smooth_noise(n, 16); dx, dy = np.roll(h, -1, 1)-np.roll(h, 1, 1), np.roll(h, -1, 0)-np.roll(h, 1, 0); v = np.dstack([-dx*8, -dy*8, np.ones_like(h)]); v /= np.linalg.norm(v, axis=2)[..., None]
+    hi = png('disp_height', np.repeat(h[::8, ::8, None], 3, 2), 'Non-Color'); ni = png('disp_normal', v*.5+.5, 'Non-Color')
+    def height(q, height, scale, method='DISPLACEMENT', **k): q.nt.links.new(q.n('Displacement', {'Height': height, 'Scale': scale}, **k).outputs[0], q.out.inputs['Displacement']); q.m.displacement_method = method
+    def noise(q, scale, detail=1., out='Object'): return q.n('TexNoise', {'Vector': q.n('TexCoord').outputs[out], 'Scale': scale, 'Detail': detail}).outputs[0]
+    def pbr(q, c, **k): return q.pbr(Base_Color=(*c, 1), Roughness=.5, **k)
+    def ball(name, i, c, seg=40, smooth=True, z=0): q = M(name); me = prim('uv_sphere', radius=.55, segments=seg, ring_count=seg//2); shade(me, smooth); q.end(pbr(q, c).outputs[0]); return q, obj(s, name, me, (i, z, .75), (.3, .2, .4*i), mat=q.m)
+    q = M('ground'); tx = q.n('TexImage', {'Vector': q.n('Mapping', {'Vector': q.n('TexCoord').outputs['UV'], 'Scale': (5, 5, 5)}).outputs[0]}, interpolation='Cubic'); tx.image = hi; q.end(pbr(q, (.3, .28, .25)).outputs[0]); height(q, tx.outputs[0], .5)
+    g = prim('grid', size=16, x_subdivisions=150, y_subdivisions=150); shade(g, True); obj(s, 'ground', g, (0, 0, -.1), mat=q.m)
+    q, o = ball('true', -2.6, (.5, .12, .08)); height(q, noise(q, 3.), .5)
+    q, o = ball('flat', -1.3, (.1, .35, .15), 20, False); height(q, noise(q, 2.5), .6)
+    q, o = ball('both', 0, (.12, .2, .5), 24); height(q, noise(q, 4., 5.), .4, 'BOTH')
+    q, o = ball('both_flat', 1.3, (.5, .4, .1), 16, False); height(q, noise(q, 4., 4.), .4, 'BOTH'); o.scale = (1, .7, 1.3)
+    q, o = ball('world', 2.6, (.4, .1, .4)); w = q.n('NewGeometry').outputs['Position']; height(q, q.n('TexWave', {'Vector': w, 'Scale': 1.2}, bands_direction='Z').outputs[1], .25, space='WORLD'); o.scale = (.8, 1.2, 1)
+    def cube(name, i, c, method, base):
+        q = M(name); me = prim('cube', size=.9); bpy.context.view_layer.update(); o = obj(s, name, me, (i, -1.9, .75), (.2, .3, .5+i), mat=q.m); m = o.modifiers.new('sub', 'SUBSURF'); m.subdivision_type = 'SIMPLE'; m.levels = m.render_levels = 4
+        shade(me, True); me.attributes.new('sharp_edge', 'BOOLEAN', 'EDGE').data.foreach_set('value', np.ones(len(me.edges), bool)); t = q.n('TexImage'); t.image = ni; nm = q.n('NormalMap', {'Color': t.outputs[0], 'Strength': .8}, base=base); q.end(pbr(q, c, Normal=nm.outputs[0]).outputs[0]); height(q, noise(q, 3.), .35, method); return o
+    cube('sharp', -1.95, (.45, .3, .2), 'DISPLACEMENT', 'DISPLACED'); cube('original', -.65, (.2, .4, .45), 'DISPLACEMENT', 'ORIGINAL'); cube('sharp_both', .65, (.4, .4, .4), 'BOTH', 'DISPLACED')
+    q, o = ball('half', 1.95, (.6, .5, .4), 32, True, -1.9); height(q, noise(q, 3.), .5); r = M('other'); o.data.materials.append(r.end(pbr(r, (.05, .3, .3)).outputs[0])); o.data.polygons.foreach_set('material_index', [int(p.center.z > .1) for p in o.data.polygons])
+    q, o = ball('vector', -1.95, (.5, .5, .1), 40, True, 1.7); vn = q.n('TexNoise', {'Vector': q.n('TexCoord').outputs['Object'], 'Scale': 2.5}); q.nt.links.new(q.n('VectorDisplacement', {'Vector': vn.outputs[1], 'Midlevel': .5, 'Scale': .8}, space='TANGENT').outputs[0], q.out.inputs['Displacement']); q.m.displacement_method = 'DISPLACEMENT'
+    q, o = ball('animated', 1.95, (.15, .15, .5), 40, True, 1.7); va = q.n('Value'); height(q, noise(q, 3.), va.outputs[0], 'BOTH')
+    for f, x in ((1, .2), (2, .7)): va.outputs[0].default_value = x; va.outputs[0].keyframe_insert('default_value', frame=f)
+    return [1, 2]
+S = dict(displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

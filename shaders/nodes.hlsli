@@ -1379,6 +1379,26 @@ float3 hy_normal_map_tangent(ShadeCtx c, uint tangent_slot, float3 color, float 
   N = hy_normal_o2w(c, N);
   return hy_normal_map_finish(c, c.backfacing ? -N : N);
 }
+/* The same with "Base: Original" on a displaced mesh: tangent and normal are those from before the vertices moved. */
+float3 hy_normal_map_original(ShadeCtx c, uint tangent_slot, uint normal_slot, float3 color, float strength)
+{
+  const float4 t = hy_tangent(c, tangent_slot), n = hy_tangent(c, normal_slot);
+  if (n.w == 0.0f) {
+    return hy_normal_map_tangent(c, tangent_slot, color, strength); /* flat or not displaced */
+  }
+  if (t.w == 0.0f) {
+    return c.N;
+  }
+  float3 N = hy_safe_normalize(color.x * t.xyz + color.y * (t.w * cross(n.xyz, t.xyz)) + color.z * n.xyz);
+  N = hy_normal_o2w(c, N);
+  if (c.backfacing) {
+    N = -N;
+  }
+  if (strength != 1.0f) {
+    N = hy_safe_normalize(c.N + (N - c.N) * max(strength, 0.0f));
+  }
+  return hy_normal_map_finish(c, N);
+}
 float3 hy_normal_map_space(ShadeCtx c, float3 color, float strength, bool object_space, bool blender)
 {
   if (blender) {
@@ -1424,6 +1444,25 @@ float3 hy_vector_displacement_tangent(ShadeCtx c, uint tangent_slot, float3 v)
   const float4 t = hy_tangent(c, tangent_slot);
   const float3 B = hy_safe_normalize(cross(N, t.xyz)) * t.w;
   return hy_transform_dir(c.o2w, t.xyz * v.x + N * v.y + B * v.z);
+}
+/* The bump of a material with displacement and bump is computed in object space (use_object_space), dx and dy are the steps on the original surface. */
+float3 hy_bump_object(ShadeCtx c, float3 dx, float3 dy, float h_c, float h_x, float h_y, float filter_width)
+{
+  c.dPdx = hy_transform_dir(c.w2o, dx);
+  c.dPdy = hy_transform_dir(c.w2o, dy);
+  return hy_normal_o2w(c, hy_bump(c, h_c, h_x, h_y, hy_normal_w2o(c, c.N), 1.0f, 1.0f, filter_width, false));
+}
+/* svm/bump.h: position and normal as if the vertices had not been moved (displacement and bump). As in Cycles the lookups
+ * for the slope still step along the displaced surface (c.dPdx); only the bump itself uses the steps on the original one. */
+void hy_undisplace(inout ShadeCtx c, uint position_slot, uint normal_slot, out float3 dx, out float3 dy)
+{
+  const float3 p = hy_attr3(c, position_slot, float2(0.0f, 0.0f)), e1 = hy_transform_dir(c.o2w, hy_attr3(c, position_slot, float2(1.0f, 0.0f)) - p), e2 = hy_transform_dir(c.o2w, hy_attr3(c, position_slot, float2(0.0f, 1.0f)) - p);
+  c.P = hy_transform_point(c.o2w, p) + e1 * c.bary.x + e2 * c.bary.y;
+  dx = e1 * c.du.x + e2 * c.dv.x;
+  dy = e1 * c.du.y + e2 * c.dv.y;
+  c.dP = 0.5f * (length(dx) + length(dy));
+  const float3 N = hy_normal_o2w(c, hy_tangent(c, normal_slot).xyz);
+  c.N = c.backfacing ? -N : N;
 }
 /* ---- svm/tex_coord.h: tangent, svm/vector_transform.h, svm/wireframe.h ------------------------------------------- */
 
