@@ -240,6 +240,10 @@ float3x4 hy_world_to_camera() { return m34(F.w2c); }
 
 /* ---- shading context ---- */
 // Follows shader_setup_from_ray(). D: ray direction, dP/dD: compact ray differentials at the origin.
+#ifndef RAY_EPS
+#define RAY_EPS (1.0f / 4194304.0f)
+#endif
+static float g_ray_eps = 0.0f;   // offset for rays that leave the current triangle, see ray_offset()
 void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3 D, float dP, float dD) {
   c = (ShadeCtx)0;
   StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; InstRec I = ib[inst];
@@ -256,9 +260,12 @@ void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3
   if (c.backfacing) { c.Ng = -c.Ng; c.N = -c.N; }
   c.dP = dP + t * dD; c.dI = dD;
   if (g_mesh.island != ST_NONE) c.island = avg3(asfloat(GEO.Load(g_mesh.island + prim * 4u)));   // the Attribute node averages; White Noise hashes the bits
-  hy_ctx_differentials(c, hy_transform_dir(c.o2w, e1), hy_transform_dir(c.o2w, e2));
+  e1 = hy_transform_dir(c.o2w, e1); e2 = hy_transform_dir(c.o2w, e2); g_ray_eps = max3(max(abs(e1), abs(e2))) * RAY_EPS;
+  hy_ctx_differentials(c, e1, e2);
 }
 float3 ray_offset(float3 p, float3 n) {   // Ray Tracing Gems ch. 6, as Cycles bvh/util.h
+  // Cycles skips the triangle a ray starts on, the hardware test cannot. Its error grows with the size of the triangle: above 64 m the usual offset is too small.
+  if (g_ray_eps > 1.0f / 65536.0f) return p + n * max(g_ray_eps, max3(abs(p)) * (1.0f / 65536.0f));
   int3 of = int3(256.0f * n);
   float3 pi = asfloat(asint(p) + select(p < 0.0f, -of, of));
   return select(abs(p) < 1.0f / 32.0f, p + n * (1.0f / 65536.0f), pi);

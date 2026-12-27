@@ -146,7 +146,13 @@ def lamps_many():
             if i % 16 == 15: bb = nt.nodes.new('ShaderNodeBlackbody'); bb.inputs[0].default_value = 8000; nt.links.new(bb.outputs[0], em.inputs['Color'])
             else: em.inputs['Color'].default_value = (.2, 1, .8, 1)
     return [1]
-S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def bigfloor():
+    """Two triangles of 800 m and, further right, of 8 km, slightly tilted and off the origin: rays that start on them must not hit them again."""
+    s = reset(320, 160); g = M('floor'); f = g.end(g.pbr(Base_Color=(.18, .17, .16, 1), Roughness=.6).outputs[0]); cam(s, (0, -9, 2.2), (0, 0, .7), 24)
+    obj(s, 'floor', prim('plane', size=800), mat=f); obj(s, 'slope', prim('plane', size=8000), loc=(3000, 2500, 40), rot=(.013, -.012, .3), mat=f)
+    q = M('ball'); me = prim('uv_sphere', radius=1, segments=48, ring_count=24); shade(me, True); obj(s, 'ball', me, (0, 0, 1), mat=q.end(q.pbr(Base_Color=(.5, .3, .2, 1), Roughness=.4).outputs[0]))
+    return [1]
+S = dict(bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
