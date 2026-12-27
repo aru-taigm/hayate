@@ -102,7 +102,17 @@ def lamps_spot():
     p = (2.6, 1.2, 1.4); lamp(s, 'bulb', 'SPOT', p, aim((1.6, .3, .6), p), color=(1, .9, .5), energy=40, spot_size=math.radians(70), spot_blend=.5, shadow_soft_size=.4, use_soft_falloff=False, cam_vis=True)
     p = (-2.6, .8, 1.6); lamp(s, 'narrow', 'SPOT', p, aim((-1.6, .3, .6), p), color=(.5, 1, 1), energy=60, spot_size=math.radians(16), spot_blend=.3, shadow_soft_size=.45, use_soft_falloff=False, cam_vis=True)
     return [1]
-S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot)
+def lamps_area():
+    s = reset(320, 240, sky=False); stage(s); g = M('glossfloor'); s.objects['plane'].data.materials[0] = g.end(g.pbr(Base_Color=(.25, .25, .27, 1), Roughness=.18).outputs[0])
+    for nm, shape, loc, at, col, e, sz, sy, spread, mis in (('square', 'SQUARE', (-3., -.6, 2.), (-1.6, .3, .6), (1, .5, .3), 60, .9, .9, 180, True), ('rect', 'RECTANGLE', (0, 2.2, 2.6), (0, .3, .4), (.9, .95, 1), 70, 2.4, .3, 180, True),
+                                                      ('disk', 'DISK', (3., -.4, 1.8), (1.6, .3, .6), (.4, .6, 1), 50, 1., 1., 180, True), ('ellipse', 'ELLIPSE', (-1.2, -1.8, 2.6), (-.8, 0, 0), (.4, 1, .4), 40, 1.4, .5, 180, True),
+                                                      ('narrow', 'RECTANGLE', (1.3, -1.2, 2.4), (.9, .2, 0), (1, .8, .3), 30, 1.1, .7, 40, True), ('narrowdisk', 'DISK', (-2.4, 1.6, 2.6), (-2.4, 1.2, 0), (1, .3, .8), 25, .9, .9, 40, True),
+                                                      ('nomis', 'SQUARE', (2.6, 1.8, .9), (1.8, .8, 0), (.3, 1, 1), 10, .5, .5, 100, False)):
+        o = lamp(s, nm, 'AREA', loc, aim(at, loc), color=col, energy=e, shape=shape, size=sz, spread=math.radians(spread), mis=mis, cam_vis=nm in ('rect', 'disk'))
+        if shape in ('RECTANGLE', 'ELLIPSE'): o.data.size_y = sy
+    p = (0, -.3, 3.4); o = lamp(s, 'raw', 'AREA', p, (0, 0, .4), energy=4, shape='RECTANGLE', size=.8, sc=(1.5, .6, 1), normalize=False); o.data.size_y = .6
+    return [1]
+S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
