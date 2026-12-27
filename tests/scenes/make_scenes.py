@@ -404,7 +404,22 @@ def adaptive():
     q = M('two'); q.end(pbr(q, noise(q, 3.)).outputs[0]); height(q, noise(q, 3.), .4); me = prim('ico_sphere', radius=.6, subdivisions=1); shade(me, False); dice(obj(s, 'flat', me, (3., 0, 1.2), mat=q.m))
     for f, x, y in ((1, .8, -8.4), (2, 1.6, -7.6)): m.angle = x; m.keyframe_insert('angle', frame=f); s.camera.location.y = y; s.camera.keyframe_insert('location', frame=f)      # the camera comes nearer and one of the meshes twists
     return [1, 2]
-S = dict(adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def subsurface():
+    """Subsurface scattering in all four variants, as a node and in the Principled BSDF, with a lamp behind; thin objects, bump, a zero radius, two materials on one mesh, an instance with another scale."""
+    s = reset(360, 240, elev=.5); cyc(s, max_bounces=8, diffuse_bounces=4, sample_clamp_indirect=0.); cam(s, (0, -8, 3.2), (0, 0, .75), 38); floor(s); s.world.node_tree.nodes['Background'].inputs['Strength'].default_value *= .5
+    lamp(s, 'back', 'POINT', (1.5, 3, 2.5), energy=300., shadow_soft_size=.2); skin = (.8, .45, .32, 1); R = (1., .35, .18)
+    def P(name, **k): q = M(name); m = k.pop('method', 'RANDOM_WALK'); b = q.pbr(**k); b.subsurface_method = m; q.end(b.outputs[0]); return q.m
+    def N(name, kind, normal=None, **k): q = M(name); k = {a.replace('_', ' '): v for a, v in k.items()}; k.update({'Normal': q.n('Bump', {'Height': q.n('TexNoise', {'Vector': q.n('TexCoord').outputs['Object'], 'Scale': 6.}).outputs[0], 'Strength': .6, 'Distance': .1}).outputs[0]} if normal else {}); q.end(q.n('SubsurfaceScattering', k, falloff=kind).outputs[0]); return q.m
+    ball(s, 'walk', (-2.8, -.6, .55), P('walk', Base_Color=skin, Roughness=.35, Subsurface_Weight=1., Subsurface_Radius=R, Subsurface_Scale=.15), .55, 48)
+    ball(s, 'skin', (-1.4, -.6, .55), P('skin', Base_Color=skin, Roughness=.4, Subsurface_Weight=.7, Subsurface_Radius=R, Subsurface_Scale=.3, Subsurface_Anisotropy=.8, method='RANDOM_WALK_SKIN'), .55, 48)
+    ball(s, 'legacy', (0, -.6, .55), N('legacy', 'RANDOM_WALK_LEGACY', Color=(.5, .7, .3, 1), Scale=1., Radius=R, Roughness=1., IOR=1.4), .55, 48)
+    ball(s, 'burley', (1.4, -.6, .55), N('burley', 'BURLEY', Color=(.7, .6, .4, 1), Scale=.8, Radius=R), .55, 48)
+    ball(s, 'bumped', (2.8, -.6, .55), N('bumped', 'RANDOM_WALK', True, Color=(.75, .75, .85, 1), Scale=.1, Radius=(1, .6, 0), Anisotropy=.6), .55, 48)
+    me = prim('cube', size=1.); me.materials.append(P('wax', Base_Color=(.85, .75, .5, 1), Roughness=.5, Subsurface_Weight=1., Subsurface_Radius=(1, .8, .5), Subsurface_Scale=.2)); q = M('band'); me.materials.append(q.end(q.pbr(Base_Color=(.05, .1, .4, 1), Roughness=.6).outputs[0])); me.polygons[2].material_index = me.polygons[5].material_index = 1
+    obj(s, 'block', me, (-2.2, 1.2, .52), (0, 0, .5)); obj(s, 'slab', me, (-.6, 1.3, .72), (0, 0, -.3), (1.1, .12, 1.4)); o = obj(s, 'mirrored', me, (3., 1.2, .53), (0, 0, .3), (-.8, .8, 1.))
+    leaf = P('thin', Base_Color=(.3, .6, .15, 1), Roughness=.5, Subsurface_Weight=.9, Subsurface_Anisotropy=.3, Thin_Wall=True); obj(s, 'leaf', prim('plane', size=1.3), (.7, 1.1, .8), (1.3, 0, .2), mat=leaf)
+    obj(s, 'leaf2', prim('plane', size=1.1), (1.9, 1.3, .7), (1.4, 0, -.2), mat=P('thin2', Base_Color=(.7, .5, .2, 1), Roughness=.5, Diffuse_Roughness=.7, Subsurface_Weight=1., Subsurface_Anisotropy=-.2, Thin_Wall=True)); return [1]
+S = dict(subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

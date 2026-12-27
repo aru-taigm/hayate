@@ -32,6 +32,7 @@ SamplerState S_env : register(s8);
 #define PF_FEATURES 64u         // denoising features still wanted
 #define PF_ALIVE 128u
 #define PF_AOV_DONE 256u
+#define PF_SSS 512u             // the hit is where the path comes out of an object: shaded as a diffuse surface
 
 uint rd(uint slot, uint i) { StructuredBuffer<uint> b = ResourceDescriptorHeap[slot]; return b[i]; }
 

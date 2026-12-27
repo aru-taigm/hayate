@@ -913,6 +913,14 @@ class Mat:
                         more = '\n  hy_set_aniso(s.cl[%d], {4}, {5}, {6}, {7});' % k
                     body = [Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_glossy(s.cl[%d], c, {0}, {1}, {2}, {3}, %s);%s\n}}' % (k, str(p['distribution'] == 'MULTI_GGX').lower(), more),
                                  (wcol, N, rough, col, *aniso), 60)]
+            elif t == 'SUBSURFACE_SCATTERING':
+                if what == 'surface':
+                    a = []
+                    def arg(e): a.append(e); return '{%d}' % (len(a) - 1)
+                    col = i('Color', 'v')
+                    self.colors.add(col)
+                    x = self.bssrdf(n, p['falloff'], arg(self.splat(self.mul(col, w))), arg(self.validN(self.norm(n))), self.mul(i('Radius', 'v'), i('Scale', 'f')), arg(col), arg(self.sat(i('Roughness', 'f'))), arg(i('IOR', 'f')), arg(i('Anisotropy', 'f')), arg)
+                    body = [Stmt(x, a, 80)]
             elif t == 'BSDF_PRINCIPLED':
                 tr, em, body = self.principled(n, p, w, what, tr, em)
             else: self.bad(n, 'shader node is not supported')
@@ -1008,9 +1016,17 @@ class Mat:
         text = 'if (hy_reflective_caustics(c)) {{\n  hy_setup_%s(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);%s\n}}'
         return [Stmt(text % ('conductor' if conductor else 'f82', k, str(p['distribution'] == 'MULTI_GGX').lower(), more), (self.splat(w), self.validN(N), rough, a, b, *aniso), 90)]
 
+    def bssrdf(self, n, method, w, N, radius, albedo, alpha, ior, g, arg):
+        """Text that fills a closure with subsurface scattering and, where a channel may have no radius, a diffuse one."""
+        self.flags.add('sss')
+        if self.linked(n, 'Normal'): self.flags.add('sss_bump')
+        kind = {'BURLEY': 'BURLEY', 'RANDOM_WALK': 'WALK', 'RANDOM_WALK_SKIN': 'SKIN', 'RANDOM_WALK_LEGACY': 'LEGACY'}[method]
+        t = 'hy_setup_bssrdf(HY_CL_BSSRDF_%s, s.cl[%d], c, %s, %s, %s, %s, %s, %s, %s)' % (kind, self.new_slot('BSSRDF_' + kind), w, N, arg(self.splat(self.maxv(radius, 0))), albedo, alpha, ior, g)
+        if kind != 'BURLEY' and radius.v is not None and np.all(np.asarray(radius.v) >= 2e-8): return t + ';\n'
+        return 'hy_setup_diffuse(s.cl[%d], %s, %s);\n' % (self.new_slot('DIFFUSE'), t, N)
+
     def principled(self, n, p, w, what, tr, em):
-        for k in ('Subsurface Weight', 'Thin Film Thickness'):
-            if not self.zero_in(n, k): self.bad(n, f'{k} is not 0')
+        if not self.zero_in(n, 'Thin Film Thickness'): self.bad(n, 'Thin Film Thickness is not 0')
         if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
         i = lambda k, ty: self.inp(n, k, ty, None)
         body = []
@@ -1019,7 +1035,7 @@ class Mat:
             tr, b = self.gather(what, tr, self.c([1, 1, 1]), self.mul(w, self.om(al)), 'hy_add_transparent(s, {0});')
             body += b
         trans, thin = self.sat(i('Transmission Weight', 'f')), False
-        if not (trans.v is not None and trans.v <= 1e-5) and 'Thin Wall' in n['ins']:
+        if (not (trans.v is not None and trans.v <= 1e-5) or not self.zero_in(n, 'Subsurface Weight')) and 'Thin Wall' in n['ins']:
             thin = i('Thin Wall', 'f')
             if thin.v is None: self.bad(n, 'Thin Wall is linked')
             thin = bool(thin.v)
@@ -1079,11 +1095,26 @@ class Mat:
             k = self.new_slot('GGX')
             txt += 'if (%shy_reflective_caustics(c)) {{\n  rem = hy_setup_schlick(s.cl[%d], c, rem, {3}, {4}, {5}, {6}, %s, %s);\n%s}}\n' % ('' if eta.v is not None else '{5} != 1.0f && ', k, sl, multi, set_aniso(k, 7))
             a += [VN, rough, eta, self.splat(self.mul(tint, f0)), *aniso]
-        k = len(a)
-        if dr.v is not None and dr.v < 1e-5: txt += 'hy_setup_diffuse(s.cl[%d], {2} * rem, {1});\n}}' % self.new_slot('DIFFUSE')
-        else:
-            txt += 'hy_setup_oren_nayar(s.cl[%d], c, {2} * rem, {1}, {%d}, {2});\n}}' % (self.new_slot('OREN_NAYAR'), k)
-            a.append(dr)
+        flat, rest = dr.v is not None and dr.v < 1e-5, ''
+        def arg(e): a.append(e); return '{%d}' % (len(a) - 1)
+        rd = None if flat else arg(dr)
+        if not self.zero_in(n, 'Subsurface Weight'):
+            ss = self.sat(i('Subsurface Weight', 'f'))
+            col, g = arg(self.minv(base, 1)), i('Subsurface Anisotropy', 'f')
+            ws = '%s * rem%s' % (col, '' if self.isv(ss, 1) else ' * ' + arg(ss))
+            rest = None if self.isv(ss, 1) else ' * (1.0f - %s)' % arg(ss)
+            if thin:
+                g = arg(g)
+                for x, t in (('-', 'DIFFUSE' if flat else 'OREN_NAYAR'), ('+', 'TRANSLUCENT' if flat else 'ROUGH_TRANSLUCENT')):
+                    q = '%s * saturate(0.5f * (1.0f %s %s))' % (ws, x, g)
+                    txt += 'hy_setup_diffuse(s.cl[%d], %s, {1});\n' % (self.new_slot(t), q) if flat else 'hy_setup_%s(s.cl[%d], c, %s, {1}, %s, %s);\n' % (t.lower(), self.new_slot(t), q, rd, col)
+            else:
+                txt += self.bssrdf(n, p['subsurface_method'], ws, arg(VN), self.mul(i('Subsurface Radius', 'v'), i('Subsurface Scale', 'f')), col, arg(self.mul(rough0, rough0)),
+                                   arg(i('Subsurface IOR', 'f') if p['subsurface_method'] == 'RANDOM_WALK_SKIN' else eta), arg(g), arg)
+        if rest is None: pass
+        elif flat: txt += 'hy_setup_diffuse(s.cl[%d], {2} * rem%s, {1});\n' % (self.new_slot('DIFFUSE'), rest)
+        else: txt += 'hy_setup_oren_nayar(s.cl[%d], c, {2} * rem%s, {1}, %s, {2});\n' % (self.new_slot('OREN_NAYAR'), rest, rd)
+        txt += '}}'
         s = Stmt(txt, a, 120)
         body.append(s if not (w.v is None and w.zero) else Stmt(cond=self.ne0(w), body=[s]))
         return tr, em, body
@@ -1328,6 +1359,7 @@ def compile_one(index, name, tree, opt):
     etas = [e for e in m.etas if e is not None]
     if None in m.etas: d.append('#define HY_NEED_SCHLICK_IOR_3D')
     if 'sheen' in m.flags: d.append('#define HY_SHEEN')
+    if 'sss_bump' in m.flags or bump and 'sss' in m.flags: d.append('#define HY_SSS_BUMP')
     if 'aniso' in m.flags: d.append('#define HY_ANISOTROPIC')
     if 'glass' in m.flags:
         d += ['#define HY_GLASS', '#define HY_CAUSTICS_REFRACTIVE %d' % opt.get('caustics_refractive', 1)]
@@ -1365,7 +1397,7 @@ def compile_one(index, name, tree, opt):
     reads = m.attrs + m.uvs + m.tangents + (['island'] if 'island' in m.flags else [])
     meta = dict(index=index, name=name, file='mat_%03d.hlsl' % index, attrs=m.attrs, uvs=m.uvs, tangents=m.tangents, normal_os='normal_os' in m.flags, reads=reads, images=m.images,
                 values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
-                uses_ao='ao' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
+                uses_ao='ao' in m.flags, subsurface='sss' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, displaces=bool(move), max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
     if cut:

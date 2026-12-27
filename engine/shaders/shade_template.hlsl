@@ -62,6 +62,18 @@ void aov_hit(uint slot, ShadeCtx c) {   // position and object of the first visi
 }
 
 #if ENTRY == 0
+#if HY_SSS
+// subsurface_bounce(): the path goes on below the surface, walk.hlsl takes it from here
+void sss_enter(uint slot, ShadeCtx c, PathRec p, uint fl, inout RWStructuredBuffer<uint> key) {
+  SssRec s; s.N = c.N; s.aniso = hy_sss.energy_scale; s.radius = hy_sss.f0; s.albedo = hy_sss.fb; s.pad = 0;
+  s.flags = (hy_sss_type == HY_CL_BSSRDF_BURLEY ? SSS_DISK : 0u) | (hy_sss_type == HY_CL_BSSRDF_WALK ? 0u : SSS_LEGACY) | (c.backfacing ? SSS_BACK : 0u);
+  float3 wo = -c.Ng; key[slot] = KEY_DEAD;
+  if (hy_sss_type == HY_CL_BSSRDF_BURLEY) s.N = c.Ng; else if (!hy_sss_entry(hy_sss_type, hy_sss, c.I, rng2(1u << 20), wo) || dot(c.Ng, wo) >= 0.0f) return;
+  RWStructuredBuffer<SssRec> sb = ResourceDescriptorHeap[U_SSS]; sb[slot] = s; RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; ray[slot * 2] = float4(c.P, 0.0f); ray[slot * 2 + 1] = float4(normalize(wo), HY_FLT_MAX);
+  p.dP = c.dP; p.dD = 0.0f; p.b1 = c.transparent_bounce | ((c.vis & ~HY_VIS_CAMERA) << 8) | ((fl | PF_SSS) << 16); RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; pb[slot] = p;
+  RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], wq = ResourceDescriptorHeap[U_WALKQ]; uint i; InterlockedAdd(cnt[CNT_WALK], 1u, i); wq[i] = slot;
+}
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= P.b) return;
@@ -81,9 +93,14 @@ void main(uint3 id : SV_DispatchThreadID) {
   rng_setup(slot, k); g_dim = (c.bounce + c.transparent_bounce + 1u) * DIM_BOUNCE;
   if ((fl & PF_FEATURES)) c.path_flags |= HY_PATH_WANT_FEATURES;
 
+#if HY_SSS
+  const bool out_ = (fl & PF_SSS) != 0; fl &= ~PF_SSS; if (out_) g_dim += DIM_BOUNCE / 2;   // the same bounce count as at the way in, other random numbers
+#else
+  const bool out_ = false;
+#endif
   // Russian roulette (path_state_continuation_probability); emission of the surface is still added
   float prob = 1.0f; bool stop = (fl & PF_TERM_NEXT) != 0;
-  if (((fl & PF_TRANSPARENT) ? c.transparent_bounce : c.bounce) > 0) prob = min(sqrt(max3(abs(p.thr))), 1.0f);
+  if (!out_ && ((fl & PF_TRANSPARENT) ? c.transparent_bounce : c.bounce) > 0) prob = min(sqrt(max3(abs(p.thr))), 1.0f);
   if (!stop && prob < 1.0f && rng1(DIM_TERMINATE) >= prob) stop = true;
 #if !HY_EMISSIVE
   if (stop && !(fl & PF_FEATURES)) { key[slot] = KEY_DEAD; return; }
@@ -108,9 +125,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   material_eval(c, s);
 #endif
 #if HY_EMISSIVE
-  if (any(s.emission != 0.0f)) film_add(slot, k, film_clamp(p.thr * s.emission, int(c.bounce) - 1));
+  if (!out_ && any(s.emission != 0.0f)) film_add(slot, k, film_clamp(p.thr * s.emission, int(c.bounce) - 1));
 #endif
-  if (F.flags & FF_AOV) {
+  if ((F.flags & FF_AOV) && !out_) {
     if (!(fl & PF_AOV_DONE) && avg3(s.transparency) < 0.5f) { aov_hit(slot, c); fl |= PF_AOV_DONE; }
     if (fl & PF_FEATURES) {
       RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; float3 ft = unpack_f11(p.fthr);
@@ -124,6 +141,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   if (stop) { key[slot] = KEY_DEAD; return; }
   p.thr /= prob;
+#if HY_SSS
+  if (out_) hy_sss_exit(s, c);
+#endif
 
   float3 wi, f; float pdf, rough; uint label;
   if (fl & PF_TERM_AFTER_TR) {      // no closures any more, only straight on
@@ -131,13 +151,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     f = s.transparency; pdf = 1.0f; label = HY_LABEL_TRANSMIT | HY_LABEL_TRANSPARENT; wi = r1.xyz; rough = 0;
   }
   else {
-#if HY_MAX_CLOSURES > 0
+#if HY_SLOTS > 0
     // Next event estimation: one candidate for the sun and one for the environment, one of them gets the shadow ray
 #if HY_LAMPS
     // How often Cycles would pick the map here and not a lamp. Only the MIS weights below that depend on Cycles' own sampling need it.
     float pick_ = 1.0f;
     if (F.nlamp && (F.light_flags & 1u)) {
-      bool through = false; [unroll] for (uint j = 0; j < HY_MAX_CLOSURES; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT) && any(s.cl[j].weight != 0.0f);
+      bool through = false; [unroll] for (uint j = 0; j < HY_SLOTS; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT) && any(s.cl[j].weight != 0.0f);
       pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { uint q8 = uint(pick_ * 255.0f + 0.5f); pick_ = q8 / 255.0f; p.goal = (p.goal & 0xffffffu) | (q8 << 24); }
     }
     float share = F.env_share * pick_, emis = F.env_mis * (F.light_flags & 16u ? pick_ : 1.0f);
@@ -168,8 +188,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         LampRec l = lamp_get(i); float3 E; float pl;
         if (c.bounce <= l.max_bounces && lamp_sample(l, c.P, rng2(DIM_LAMP_UV), Pl, Dl, tl, E, pl) && pl > 0.0f) {
           Surface se = s;   // closures that the lamp is invisible to contribute nothing, the pdf stays
-#if HY_MAX_CLOSURES > 0
-          [unroll] for (uint j = 0; j < HY_MAX_CLOSURES; j++) if (hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & (!hy_cl_transmits(hy_cl_types[j]) ? LF_GLOSSY : hy_cl_base(hy_cl_types[j]) == HY_CL_GGX_GLASS ? LF_GLOSSY | LF_TRANSMIT : LF_TRANSMIT))) se.cl[j].weight = 0;
+#if HY_SLOTS > 0
+          [unroll] for (uint j = 0; j < HY_SLOTS; j++) if (hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & (!hy_cl_transmits(hy_cl_types[j]) ? LF_GLOSSY : hy_cl_base(hy_cl_types[j]) == HY_CL_GGX_GLASS ? LF_GLOSSY | LF_TRANSMIT : LF_TRANSMIT))) se.cl[j].weight = 0;
 #endif
           bsdf_eval(se, c, Dl, g, q, rs);
           pl *= prob; if (any(g > 0.0f)) Ll = g * E * ((lamp_mis(l) ? power_heuristic(pl, q) : 1.0f) / pl);
@@ -212,6 +232,10 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   p.thr *= f / pdf;
   if (!all(isfinite(p.thr))) { RWStructuredBuffer<uint> n = ResourceDescriptorHeap[U_COUNT]; InterlockedAdd(n[CNT_BAD], 1u); key[slot] = KEY_DEAD; return; }
+
+#if HY_SSS
+  if (label & HY_LABEL_SUBSURFACE) { sss_enter(slot, c, p, fl, key); return; }
+#endif
 
   // path_state_next()
   uint b = c.bounce, db = c.diffuse_bounce, gb = c.glossy_bounce, tb = c.transmission_bounce, trb = c.transparent_bounce, vis = c.vis;

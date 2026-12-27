@@ -14,6 +14,16 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= cnt[CNT_ACTIVE]) return;
   uint slot = q[id.x]; bool stop = slot & QUEUE_STOP; slot &= ~QUEUE_STOP;
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; float4 r0 = ray[slot * 2], r1 = ray[slot * 2 + 1];
+#if HY_SSS
+  { // walk.hlsl has found this hit already
+    RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH];
+    if ((pr[slot].b1 >> 16) & PF_SSS) {
+      RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT]; StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; uint inst = hb[slot].inst;
+      g_mesh = mb[ib[inst].mesh]; uint m = tri_binding(hb[slot].prim).x; bool straight = F.cache_buckets && (mat_flags(m) & MF_CACHE) && rd(H_INSTKEY, inst) == 0;
+      key[slot] = m | (straight ? KEY_DIRECT : 0u); count_key(hist, 0, straight ? 2u * F.nmat + 2u + m : m); return;
+    }
+  }
+#endif
   RayDesc d; d.Origin = r0.xyz; d.TMin = r0.w; d.Direction = r1.xyz; d.TMax = r1.w;
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
   uint mask = 0xff;

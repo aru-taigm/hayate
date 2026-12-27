@@ -10,6 +10,9 @@ void main() {
   if (P.a == 0) {        // after prepare: trace arguments, clear histogram
     uint n = cnt[CNT_ACTIVE];
     a[ARG_TRACE / 4] = groups(n); a[ARG_TRACE / 4 + 1] = 1; a[ARG_TRACE / 4 + 2] = 1;
+#if HY_SSS
+    cnt[CNT_WALK] = 0;
+#endif
     if (!F.has_semi) cnt[CNT_SHADOW] = 0;   // all of them were traced in the last iteration
     uint left = n + cnt[CNT_SHADOW];     // shadow rays behind semi transparent surfaces carry over
     a[ARG_PREPARE / 4] = left ? groups(F.nslots) : 0; a[ARG_PREPARE / 4 + 1] = 1; a[ARG_PREPARE / 4 + 2] = 1;   // nothing left: later iterations do nothing
@@ -50,6 +53,9 @@ void main() {
       a[q] = mn[F.nmat + i]; a[q + 1] = n; a[q + 2] = groups(n); a[q + 3] = 1; a[q + 4] = 1; cnt[CNT_FILL] += n;
     }
   }
+#if HY_SSS
+  else if (P.a == 7) { a[ARG_WALK / 4] = groups(cnt[CNT_WALK]); a[ARG_WALK / 4 + 1] = 1; a[ARG_WALK / 4 + 2] = 1; }   // paths inside an object
+#endif
   else if (P.a == 6) {   // more samples were asked for: go on
     cnt[CNT_ACTIVE] = 0; cnt[CNT_SHADOW] = 0; cnt[CNT_LEFT] = F.nslots;
     a[ARG_PREPARE / 4] = groups(F.nslots); a[ARG_PREPARE / 4 + 1] = 1; a[ARG_PREPARE / 4 + 2] = 1;

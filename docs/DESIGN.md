@@ -157,3 +157,12 @@ Compiled only with `HY_MOTION=1` (`"motion": true` in scene.json), so other scen
 - The viewport list of instances also holds the original of vertex and face instances, a render does not; the exporter leaves it out.
 - Deforming meshes keep the triangulation of the first exported frame (see export/README.md).
 - Rays that start on a very large triangle (edges above about 64 m) hit it again, because the error of the hardware test grows with the triangle; an 800 m floor came out 5 % too dark. Cycles skips the starting triangle, a ray query cannot. `ray_offset()` therefore grows with the triangle (`g_ray_eps`); smaller triangles are not affected. Test scene: `bigfloor`.
+
+## Subsurface scattering
+
+A closure slot can hold a BSSRDF. It has no value for a pair of directions; when `bsdf_sample()` picks one, the path goes on below the surface. The material then leaves the way in, the mean free path and the colour in `U_SSS` and puts the slot into `U_WALKQ`; `walk.hlsl` follows it (random walk or Burley's disk, both after Cycles) through the acceleration structure of that one mesh and writes the point where it comes out as a finished hit. In the next iteration the trace pass hands that hit to its material, which replaces its closures by a white diffuse one (`PF_SSS`). All of this is compiled in with `HY_SSS`, only when the scene has such a material, and only into the materials of the meshes that use one.
+
+- The normal of the way out is the smooth normal. The normal in the closure, which is corrected to fit the view, counts only when the material has bump.
+- With a radius of zero a channel is plain diffuse; Burley turns into plain diffuse after a diffuse bounce.
+- Burley: Cycles keeps four random hits of the probe ray, here all of them take part.
+- With clamping the two renderers can differ by some tenths of a percent on bright objects, because they put different amounts of light into one sample. Without clamping they agree to about .01 %.

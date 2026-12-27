@@ -19,17 +19,24 @@
 
 #define HY_CLOSURE_WEIGHT_CUTOFF 1e-5f
 
-#if HY_MAX_CLOSURES > 0
-static const uint hy_cl_types[HY_MAX_CLOSURES] = {HY_CL_TYPES};
+#if HY_SLOTS > 0
+#  if !HY_SSS
+static const uint hy_cl_types[HY_SLOTS] = {HY_CL_TYPES};
+#  elif HY_MAX_CLOSURES > 0
+static const uint hy_cl_types[HY_SLOTS] = {HY_CL_TYPES, HY_CL_DIFFUSE};
+#  else
+static const uint hy_cl_types[HY_SLOTS] = {HY_CL_DIFFUSE};
+#  endif
 #endif
 
-bool hy_cl_is_ggx(uint type) { return type >= HY_CL_GGX; } /* any microfacet lobe */
+bool hy_cl_is_ggx(uint type) { return type >= HY_CL_GGX && type < HY_CL_BSSRDF_BURLEY; } /* any microfacet lobe */
 bool hy_cl_is_beckmann(uint type) { return (type & HY_CL_BECKMANN) != 0u; }
 uint hy_cl_base(uint type) { return type & (HY_CL_BECKMANN - 1u); }
 /* Sheen lies in this range, as in Cycles (bump shadowing, lamp visibility). */
 /* Microfacet lobes that light goes through. */
 bool hy_cl_transmits(uint type) { return hy_cl_base(type) >= HY_CL_GGX_GLASS && hy_cl_base(type) <= HY_CL_GGX_THIN; }
-bool hy_cl_is_diffuse(uint type) { return type >= HY_CL_DIFFUSE && type <= HY_CL_TRANSLUCENT; }
+bool hy_cl_is_diffuse(uint type) { return (type >= HY_CL_DIFFUSE && type <= HY_CL_TRANSLUCENT) || type == HY_CL_ROUGH_TRANSLUCENT; }
+bool hy_cl_is_bssrdf(uint type) { return type >= HY_CL_BSSRDF_BURLEY && type <= HY_CL_BSSRDF_LEGACY; }
 
 /* ---- closure/bsdf_util.h -------------------------------------------------- */
 
@@ -252,8 +259,8 @@ void hy_surface_init(out Surface s)
   s.emission = 0.0f;
   s.transparency = 0.0f;
   s.transparency_sample_weight = 0.0f;
-#if HY_MAX_CLOSURES > 0
-  [unroll] for (uint i = 0; i < HY_MAX_CLOSURES; i++) {
+#if HY_SLOTS > 0
+  [unroll] for (uint i = 0; i < HY_SLOTS; i++) {
     hy_closure_init(s.cl[i]);
   }
 #endif
@@ -572,6 +579,67 @@ void hy_setup_oren_nayar(inout Closure cl, ShadeCtx c, float3 weight, float3 N, 
     /* A roughness of (almost) zero is a plain diffuse closure: b = 0. */
     cl.fb = float3(a, (roughness < 1e-5f) ? 0.0f : b, 0.0f);
   }
+}
+/* bsdf_thin_subsurface_setup() with a rough surface, the part that goes through */
+void hy_setup_rough_translucent(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float roughness, float3 color)
+{
+  hy_setup_oren_nayar(cl, c, weight, N, roughness, color);
+  cl.N = -N;
+}
+/* ---- closure/bssrdf.h ------------------------------------------------------- */
+float hy_dipole_alpha(float rd, float fourthirdA)
+{
+  if (rd < 1e-4f) {
+    return 0.0f;
+  }
+  if (rd >= 0.995f) {
+    return 0.999999f;
+  }
+  float x0 = 0.0f, x1 = 1.0f, xmid = 0.0f;
+  for (int i = 0; i < 12; i++) {
+    xmid = 0.5f * (x0 + x1);
+    const float s = sqrt(3.0f * (1.0f - xmid));
+    if (0.5f * xmid * (1.0f + exp(-fourthirdA * s)) * exp(-s) < rd) {
+      x0 = xmid;
+    }
+    else {
+      x1 = xmid;
+    }
+  }
+  return xmid;
+}
+/* bssrdf_setup(). Fields of the closure: f0 radius, fb albedo, energy_scale anisotropy.
+ * Returns the weight of the channels with a radius of zero, they are plain diffuse. */
+float3 hy_setup_bssrdf(uint type, inout Closure cl, ShadeCtx c, float3 weight, float3 N, float3 radius, float3 albedo, float alpha, float ior, float anisotropy)
+{
+  if (!(abs(hy_average(weight)) >= HY_CLOSURE_WEIGHT_CUTOFF)) {
+    return (float3)0.0f;
+  }
+  /* Burley only at the first diffuse surface of a path. */
+  const bool3 off = (type == HY_CL_BSSRDF_BURLEY && (c.diffuse_bounce > 0 || (c.vis & HY_VIS_DIFFUSE))) ? (bool3)true : radius < 1e-8f;
+  if (all(off)) {
+    return weight;
+  }
+  const float3 w = select(off, 0.0f, weight);
+  radius = select(off, 0.0f, radius);
+  cl.weight = w;
+  cl.sample_weight = abs(hy_average(w)) * (3.0f - dot(select(off, 1.0f, 0.0f), (float3)1.0f));
+  cl.N = N;
+  cl.fb = albedo;
+  cl.ior = clamp(ior, 1.01f, 3.8f);
+  cl.alpha = (type == HY_CL_BSSRDF_SKIN) ? 1.0f : alpha;
+  cl.energy_scale = clamp(anisotropy, -0.99f, (type == HY_CL_BSSRDF_WALK) ? 0.99f : 0.9f);
+  if (type == HY_CL_BSSRDF_BURLEY || type == HY_CL_BSSRDF_LEGACY) {
+    radius *= 0.25f * HY_1_PI;
+  }
+  if (type == HY_CL_BSSRDF_SKIN) {
+    const float inv_eta = 1.0f / cl.ior;
+    const float F_dr = inv_eta * (-1.440f * inv_eta + 0.710f) + 0.668f + 0.0636f * cl.ior;
+    const float A = (4.0f / 3.0f) * (1.0f + F_dr) / (1.0f - F_dr);
+    radius *= sqrt(3.0f * (1.0f - float3(hy_dipole_alpha(albedo.x, A), hy_dipole_alpha(albedo.y, A), hy_dipole_alpha(albedo.z, A))));
+  }
+  cl.f0 = radius;
+  return select(off, weight, 0.0f);
 }
 /* Principled metallic lobe. f0 = min(base color, 1), tint = min(specular tint, 1). */
 void hy_setup_f82(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float3 f0, float3 tint, bool multi)
@@ -1066,6 +1134,9 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
 {
   pdf = 0.0f;
   float3 f = 0.0f;
+  if (hy_cl_is_bssrdf(type)) {
+    return f;
+  }
   const float bump = hy_bump_shadowing(type, c, cl.N, wo, true);
   if (bump == 0.0f) {
     return f;
@@ -1089,6 +1160,13 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
     if (cosNO > 0.0f) {
       pdf = cosNO * HY_1_PI;
       f = hy_oren_nayar_intensity(cl, c.I, wo);
+    }
+  }
+  else if (type == HY_CL_ROUGH_TRANSLUCENT) {
+    const float cosNO = dot(cl.N, wo);
+    if (cosNO > 0.0f) {
+      pdf = cosNO * HY_1_PI;
+      f = hy_oren_nayar_intensity(cl, reflect(c.I, cl.N), wo);
     }
   }
 #ifdef HY_GLASS
@@ -1115,6 +1193,54 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
   }
   return f * bump;
 }
+#if HY_SSS
+/* subsurface_entry_bounce() */
+bool hy_sss_entry(uint type, Closure cl, float3 I, float2 u, out float3 wo)
+{
+  float pdf;
+  wo = -cl.N;
+  if (type == HY_CL_BSSRDF_SKIN) {
+    if (u.x < 0.5f) {
+      wo = hy_sample_cos_hemisphere(-cl.N, float2(u.x * 2.0f, u.y), pdf);
+      return true;
+    }
+    u.x = 2.0f * (u.x - 0.5f);
+  }
+  const float cos_NI = dot(cl.N, I);
+  if (cos_NI <= 0.0f) {
+    return false;
+  }
+  float3 X, Y;
+  hy_make_orthonormals(cl.N, X, Y);
+  const float neta = 1.0f / cl.ior;
+  const float3 local_H = hy_ggx_sample_vndf(float3(dot(X, I), dot(Y, I), cos_NI), (float2)cl.alpha, u);
+  const float3 H = X * local_H.x + Y * local_H.y + cl.N * local_H.z;
+  const float cos_HI = dot(H, I);
+  const float dnp = max(sqrt(max(1.0f - neta * neta * (1.0f - cos_HI * cos_HI), 0.0f)), 1e-7f);
+  wo = -(neta * I) + (neta * cos_HI - dnp) * H;
+  return true;
+}
+/* subsurface_shader_data_setup(): the material of the exit point only gives its normal. */
+void hy_sss_exit(inout Surface s, ShadeCtx c)
+{
+  float3 N = c.N;
+#ifdef HY_SSS_BUMP /* the closures hold a normal that is made to fit the view, Cycles only looks at it with bump */
+  float3 sum = 0.0f;
+  [unroll] for (uint i = 0; i < HY_SLOTS; i++) {
+    if (hy_cl_is_bssrdf(hy_cl_types[i])) {
+      sum += s.cl[i].N * abs(hy_average(s.cl[i].weight));
+    }
+  }
+  if (any(sum != 0.0f)) {
+    N = normalize(sum);
+  }
+#endif
+  hy_surface_init(s);
+  hy_setup_diffuse(s.cl[HY_SLOTS - 1], (float3)1.0f, N);
+}
+static Closure hy_sss;
+static uint hy_sss_type;
+#endif
 float hy_closure_rough_sq(uint type, Closure cl) { return hy_cl_is_ggx(type) ? hy_cl_alpha2(cl) : 1.0f; }
 
 /* surface_shader_bsdf_eval(): sum of all lobes times cos, one-sample MIS pdf. */
@@ -1126,8 +1252,8 @@ void bsdf_eval(Surface s, ShadeCtx c, float3 wi, out float3 f_cos, out float pdf
 #ifdef HY_GLASS
   hy_lone = 0.0f;
 #endif
-#if HY_MAX_CLOSURES > 0
-  [unroll] for (uint i = 0; i < HY_MAX_CLOSURES; i++) {
+#if HY_SLOTS > 0
+  [unroll] for (uint i = 0; i < HY_SLOTS; i++) {
     const uint type = hy_cl_types[i];
     const float sw = s.cl[i].sample_weight;
     if (sw > 0.0f) {
@@ -1163,9 +1289,9 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
   avg_rough_sq = 0.0f;
 
   float sum = s.transparency_sample_weight;
-#if HY_MAX_CLOSURES > 0
+#if HY_SLOTS > 0
   uint i;
-  [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+  [unroll] for (i = 0; i < HY_SLOTS; i++) {
     sum += s.cl[i].sample_weight;
   }
 #endif
@@ -1180,7 +1306,7 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
   float p = 0.0f;
   float3 f = 0.0f;
   float sampled_rough = 0.0f;
-#if HY_MAX_CLOSURES > 0
+#if HY_SLOTS > 0
   Closure cl;
   hy_closure_init(cl);
   uint type = HY_CL_NONE;
@@ -1188,7 +1314,7 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
 #ifdef HY_GLASS
   float u_lobe = 0.0f;   /* what is left of u.z inside the chosen closure */
 #endif
-  [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+  [unroll] for (i = 0; i < HY_SLOTS; i++) {
     const float next = partial + s.cl[i].sample_weight;
     /* The last test covers r == sum by rounding. */
     if (sampled < 0 && s.cl[i].sample_weight > 0.0f && (r < next || (s.transparency_sample_weight == 0.0f && next >= sum))) {
@@ -1204,6 +1330,16 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
   if (sampled >= 0) {
     sampled_weight = cl.sample_weight;
     float bump = 1.0f;
+#if HY_SSS
+    if (hy_cl_is_bssrdf(type)) {
+      hy_sss = cl;
+      hy_sss_type = type;
+      f_cos = cl.weight * (sum / sampled_weight);
+      pdf = 1.0f;
+      label = HY_LABEL_SUBSURFACE;
+      return true;
+    }
+#endif
 #ifdef HY_GLASS
     if (hy_cl_transmits(type)) {
       if (!hy_glass_sample(type, cl, c, float3(u.xy, u_lobe), wi, f, p, label)) {
@@ -1264,13 +1400,14 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
     }
 #endif
     else {
-      const bool transmit = (type == HY_CL_TRANSLUCENT);
-      wi = hy_sample_cos_hemisphere(transmit ? -cl.N : cl.N, u.xy, p);
+      const bool rough_through = (type == HY_CL_ROUGH_TRANSLUCENT);
+      const bool transmit = (type == HY_CL_TRANSLUCENT) || rough_through;
+      wi = hy_sample_cos_hemisphere(type == HY_CL_TRANSLUCENT ? -cl.N : cl.N, u.xy, p);
       const float cos_NgO = dot(c.Ng, wi);
       if (transmit ? !(cos_NgO < 0.0f) : !(cos_NgO > 0.0f)) {
         return false;
       }
-      f = (type == HY_CL_OREN_NAYAR) ? hy_oren_nayar_intensity(cl, c.I, wi) : (float3)p;
+      f = (type == HY_CL_OREN_NAYAR) ? hy_oren_nayar_intensity(cl, c.I, wi) : rough_through ? hy_oren_nayar_intensity(cl, reflect(c.I, cl.N), wi) : (float3)p;
       label = HY_LABEL_DIFFUSE | (transmit ? HY_LABEL_TRANSMIT : HY_LABEL_REFLECT);
       if (!transmit) {
         bump = hy_bump_shadowing(HY_CL_DIFFUSE, c, cl.N, wi, false);
@@ -1293,8 +1430,8 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
   /* _surface_shader_bsdf_eval_mis(): the other closures. */
   float sum_pdf = p * sampled_weight;
   float sum_rough = sum_pdf * sampled_rough;
-#if HY_MAX_CLOSURES > 0
-  [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+#if HY_SLOTS > 0
+  [unroll] for (i = 0; i < HY_SLOTS; i++) {
     const float sw = s.cl[i].sample_weight;
     if ((int)i != sampled && sw > 0.0f) {
       const uint t = hy_cl_types[i];
@@ -1346,13 +1483,13 @@ float3 hy_closure_albedo(uint type, Closure cl, ShadeCtx c)
 /* surface_shader_prepare_closures() (filter glossy) and film_write_denoising_features_surface(). */
 void hy_surface_finish(inout Surface s, ShadeCtx c)
 {
-#if HY_MAX_CLOSURES > 0
+#if HY_SLOTS > 0
   uint i;
   if (HY_FILTER_GLOSSY > 0.0f) {
     const float blur_pdf = HY_FILTER_GLOSSY * c.min_ray_pdf;
     if (blur_pdf < 1.0f) {
       const float blur_roughness = sqrt(1.0f - blur_pdf) * 0.5f;
-      [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+      [unroll] for (i = 0; i < HY_SLOTS; i++) {
         if (hy_cl_is_ggx(hy_cl_types[i])) {
           s.cl[i].alpha = max(blur_roughness, s.cl[i].alpha);
 #ifdef HY_ANISOTROPIC
@@ -1366,7 +1503,7 @@ void hy_surface_finish(inout Surface s, ShadeCtx c)
   }
   if (c.path_flags & HY_PATH_WANT_FEATURES) {
     float sum_weight = 0.0f, sum_nonspecular = 0.0f, rough_sum = 0.0f;
-    [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+    [unroll] for (i = 0; i < HY_SLOTS; i++) {
       const uint type = hy_cl_types[i];
       if (s.cl[i].sample_weight > 0.0f) {
         const float3 albedo = s.cl[i].weight * hy_closure_albedo(type, s.cl[i], c);

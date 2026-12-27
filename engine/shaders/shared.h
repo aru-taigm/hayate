@@ -69,6 +69,8 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define H_INSTATTR    (U_DOUT + 4)        // float4 per instance and Attribute node name (object, instancer, view layer)
 #define H_WORLDS      (U_DOUT + 5)        // SkyRec: what the kinds of rays see of the world where that differs, see sky_kind()
 #define H_WORLDTEX    (U_DOUT + 6)        // two textures for each entry
+#define U_SSS         (U_DOUT + 40)       // SssRec per slot, only with subsurface scattering
+#define U_WALKQ       (U_DOUT + 41)       // slots whose path is inside an object
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
 #define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO
@@ -86,6 +88,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define CNT_TRACED    8   // size of the queue the trace pass worked on
 #define CNT_LOOK      9   // material cache: hits on cacheable materials
 #define CNT_FILL      10  // of those evaluated in full
+#define CNT_WALK      11  // size of U_WALKQ
 // U_KEY per slot: material of the hit between trace and shade, otherwise one of these
 #define KEY_DEAD  0xffffffffu   // path ended, start the next sample
 #define KEY_LIVE  0xfffffffeu   // has a ray to trace
@@ -102,7 +105,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define ARG_SHADOW    32
 #define ARG_SCATTER   48
 #define ARG_SEMI      64
-#define ARG_PREFIX    80
+#define ARG_WALK      80
 #define ARG_MAT       256  // per key: offset, count, x, y, z  (20 bytes)
 
 // MeshRec.flags
@@ -149,6 +152,10 @@ struct PathRec {
   uint fthr;                                    // feature throughput, r11g11b10 float
   uint goal;                                    // number of samples this slot takes | env_pick() of the last bounce << 24
 };
+struct SssRec { float3 N; float aniso; float3 radius; uint flags; float3 albedo; uint pad; };   // a path below a surface: normal there, mean free path and colour. The way in is in U_RAY
+#define SSS_DISK 1u      // Burley's profile, else a random walk
+#define SSS_LEGACY 2u    // fitted coefficients of the older random walks
+#define SSS_BACK 4u      // entered through the back of a face
 struct SkyRec { float3 sun_bottom; uint tex; float3 sun_top; uint hor; };   // textures: 0 none, else descriptor
 struct HitRec { float t, u, v; uint inst, prim; };
 struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint pad; };
