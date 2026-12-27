@@ -208,6 +208,8 @@ def needs(tree, name):
         elif t in PROC and (k, 'Vector') not in linked: S.add('attr:generated')
         elif t == 'NORMAL_MAP':
             if p['space'] == 'TANGENT': S.add('tan:'+p['uv_map'])
+        elif t == 'VECTOR_DISPLACEMENT':
+            if p['space'] == 'TANGENT': S.add('tan:')
         elif t == 'TANGENT': S.add('tan:'+p['uv_map'] if p['direction_type'] == 'UV_MAP' else 'attr:generated')
         elif t == 'NEW_GEOMETRY':
             if 'Random Per Island' in u: S.add('island')
@@ -455,9 +457,11 @@ class Exporter:
         if m.node_tree is None: raise Unsupported(f'material {m.name}: no node tree')
         t = Tree(m.node_tree, out_material, m.name, o.images.add); out = t.active
         if out:
-            for i in ('Displacement', 'Volume'):
-                if out.inputs[i].is_linked: raise Unsupported(f'material {m.name}: {i} output')
+            if out.inputs['Volume'].is_linked: raise Unsupported(f'material {m.name}: Volume output')
+            if out.inputs['Displacement'].is_linked and m.displacement_method != 'BUMP':
+                raise Unsupported(f'material {m.name}: Displacement output with method {m.displacement_method} moves the vertices; only "Bump Only" is supported')
         c = props(m.cycles); d = dict(name=m.name, tree=t.tree, transparent_shadow=m.use_transparent_shadow, cycles=c)
+        if out and out.inputs['Displacement'].is_linked: d['displacement'] = m.displacement_method
         o.mat_i[k] = o.mat_i[m.as_pointer()] = len(o.mats); o.mats.append(d); o.trees.append(t); d['_needs'] = needs(t.tree, m.name); return o.mat_i[k]
 
     # ------------------------------------------------ instances

@@ -1361,6 +1361,16 @@ float3 hy_bump(ShadeCtx c, float h_c, float h_x, float h_y, float3 N, float dist
   return normalize(strength * (n / l) + (1.0f - strength) * N);
 }
 
+/* ---- svm/displace.h ----------------------------------------------------------------------------------------------- */
+
+float3 hy_displacement_object(ShadeCtx c, float3 N, float height) { return hy_transform_dir(c.o2w, hy_normal_w2o(c, N) * height); }
+float3 hy_vector_displacement_tangent(ShadeCtx c, uint tangent_slot, float3 v)
+{
+  const float3 N = hy_normal_w2o(c, c.N);
+  const float4 t = hy_tangent(c, tangent_slot);
+  const float3 B = hy_safe_normalize(cross(N, t.xyz)) * t.w;
+  return hy_transform_dir(c.o2w, t.xyz * v.x + N * v.y + B * v.z);
+}
 /* ---- closure/bsdf_util.h: Fresnel ----------------------------------------------------------------------------------- */
 
 float hy_fresnel_dielectric_cos(float cosi, float eta)

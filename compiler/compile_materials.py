@@ -683,6 +683,20 @@ class Mat:
             ao = self.mk('f', 'hy_ao(c, {0}, {1}, %du, %s, %s)' % (p['samples'], str(p['only_local']).lower(), str(p['inside']).lower()), N, d, cost=3000, reads=('ao',), zero=True, one=True, tags=('unit',))
         return (ao, 'f') if s == 'AO' else (self.mul(self.inp(n, 'Color', 'v', var), ao), 'c')
 
+    # ---- displacement (only as bump)
+    def n_DISPLACEMENT(self, n, p, s, var):
+        f = lambda k: self.inp(n, k, 'f', var)
+        h = self.mul(self.sub(f('Height'), f('Midlevel')), f('Scale'))
+        N = self.normal(n, 'Normal', var)
+        if p['space'] == 'WORLD': return self.mul(N, self.splat(h)), 'v'
+        return self.mk('v', 'hy_displacement_object(c, {0}, {1})', N, h, cost=15), 'v'
+
+    def n_VECTOR_DISPLACEMENT(self, n, p, s, var):
+        v = self.mul(self.sub(self.inp(n, 'Vector', 'v', var), self.splat(self.inp(n, 'Midlevel', 'f', var))), self.splat(self.inp(n, 'Scale', 'f', var)))
+        if p['space'] == 'WORLD': return v, 'v'
+        if p['space'] == 'OBJECT': return self.mk('v', 'hy_transform_dir(c.o2w, {0})', v, cost=5), 'v'
+        return self.mk('v', 'hy_vector_displacement_tangent(c, %du, {0})' % self.slot(self.tangents, 'tan:'), v, cost=40, reads=('tan', 'N')), 'v'
+
     def n_BEVEL(self, n, p, s, var):
         N = self.normal(n, 'Normal', None)
         if self.mode in ('shadow', 'emission'): return N, 'v'
@@ -691,15 +705,33 @@ class Mat:
         return (self.mk('v', 'hy_bevel_with_normal(c, {0}, {1})', b, N, cost=8, reads=('N',)) if self.linked(n, 'Normal') else b), 'v'
 
     # ---- closures ------------------------------------------------------------------------------
-    def leaves(self):
-        """Closure nodes reached from the output with their total weight, in evaluation order."""
+    def output(self):
         outs = [n for n in self.nodes.values() if n['type'] == 'OUTPUT_MATERIAL']
         act = [n for n in outs if n['props'].get('is_active_output')] or outs
         if len(act) > 1: act = [n for n in act if n['props'].get('target') == 'CYCLES'] or [n for n in act if n['props'].get('target') == 'ALL']
         if len(act) != 1: raise Unsupported(f'material "{self.name}": no unique active output')
-        o = act[0]
-        for k in ('Displacement', 'Volume'):
-            if self.linked(o, k): self.bad(o, f'{k} is linked')
+        return act[0]
+
+    def bump_code(self):
+        """Displacement as bump (the material method "Bump Only"): HLSL body that replaces c.N before the surface is evaluated (with
+        its cost), or None. Like Cycles' ShaderGraph::bump_from_displacement: the height is the displacement along the unperturbed normal."""
+        outs = [n for n in self.nodes.values() if n['type'] == 'OUTPUT_MATERIAL']
+        if not outs or not any(self.linked(n, 'Displacement') for n in outs): return None
+        o = self.output()
+        if not self.linked(o, 'Displacement'): return None
+        saved = self.ir, self.memo, self.mode
+        self.ir, self.memo, self.mode = IR(), {}, 'surface'
+        w = .1
+        h = [self.mk('f', 'dot({0}, {1})', self.inp(o, 'Displacement', 'v', v), self.N(), cost=3) for v in (None, (0, w), (1, w))]
+        r = self.mk('v', 'hy_bump(c, {0}, {1}, {2}, c.N, 1.0f, 1.0f, %s, false)' % fnum(w), *h, cost=45, reads=('N', 'Ng'))
+        body, cost = emit(self.ir, [Stmt('c.N = {0};', (r,))]), sum(x.cost for x in reach([r]) if x.v is None)
+        self.ir, self.memo, self.mode = saved
+        return body, cost
+
+    def leaves(self):
+        """Closure nodes reached from the output with their total weight, in evaluation order."""
+        o = self.output()
+        if self.linked(o, 'Volume'): self.bad(o, 'Volume is linked')
         R = {}
 
         def walk(link, w):
@@ -1006,6 +1038,8 @@ def compile_one(index, name, tree, opt):
         cut_decl = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls))
     m.mode = 'shadow'
     transp = emit(m.ir, [Stmt('return {0};', (m.closures('transparency') if kind == 'non_binary' else m.c([0, 0, 0]),))])
+    bump = m.bump_code()
+    if bump and 'c.N' in transp: transp = '  material_bump(c);\n' + transp
     m.mode, em = 'emission', None
     em = m.closures('emission')
     emissive = not m.isv(em, 0)
@@ -1017,7 +1051,7 @@ def compile_one(index, name, tree, opt):
     if kind != 'non_binary': st = drop_transparent(st)
     body = emit(m.ir, st)
     cut3 = split_static(m, st, m.colors) if opt.get('cache', True) else None
-    if cut3 and cut3[3] < CACHE_MIN: cut3 = None
+    if cut3 and cut3[3] + (bump[1] if bump else 0) < CACHE_MIN: cut3 = None
     if cut3:
         fix, live, fields, scost = cut3
         bn = batch_noise(m.ir, fix) if opt.get('batch', True) else None
@@ -1027,6 +1061,15 @@ def compile_one(index, name, tree, opt):
     types = m.types
     d = ['#define HY_MAX_CLOSURES %d' % len(types)]
     if types: d.append('#define HY_CL_TYPES %s' % ', '.join('HY_CL_' + t for t in types))
+    pre = 'void material_bump(inout ShadeCtx c)\n{\n' + bump[0] + '}\n\n' if bump else ''
+    if bump:
+        body = '  material_bump(c);\n' + body
+        if cut3:
+            nb = 'n%d' % len(fields)                          # the bumped normal is one more cached value
+            fields = fields + [(nb, 'n')]
+            fix = '  material_bump(c);\n  y.%s = c.N;\n' % nb + fix
+            live = '  c.N = y.%s;\n' % nb + live
+            scost += bump[1]
     d += ['#define HY_CAUSTICS_REFLECTIVE %d' % opt['caustics_reflective'], '#define HY_FILTER_GLOSSY %s' % fnum(1 / opt['blur_glossy'] if opt['blur_glossy'] > 0 else 0),
           '#define HY_BUMP_MAP_CORRECTION %d' % opt['bump_correction'].get(name, 1)]
     etas = [e for e in m.etas if e is not None]
@@ -1043,7 +1086,7 @@ def compile_one(index, name, tree, opt):
             body = body.replace('$S%d(' % j, 'hy_schlick_c%d(' % q)
             if cut3: live = live.replace('$S%d(' % j, 'hy_schlick_c%d(' % q)
     src = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py. Material %d: %s */\n' % (index, name.replace('*/', '* /'))
-    src += '\n'.join(d) + '\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n\n' + ''.join(ramp_decl(i, x) for i, x in enumerate(m.decls))
+    src += '\n'.join(d) + '\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n\n' + ''.join(ramp_decl(i, x) for i, x in enumerate(m.decls)) + pre
     words = 0
     if cut3:
         # HY_STATIC_WORDS defined = the material can be cached. material_eval() stays the plain version.
@@ -1054,7 +1097,7 @@ def compile_one(index, name, tree, opt):
     src += '\nvoid material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body + '  hy_surface_finish(s, c);\n}\n'
     src += '\nfloat3 material_transparency(inout ShadeCtx c)\n{\n' + transp + '}\n\nfloat3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
     # Shading part for the shared shaders (see share()): without the static code when that is cached
-    code = (ps + 'void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live if cut3 else 'void material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body) + '  hy_surface_finish(s, c);\n}\n'
+    code = ((ps if cut3 else '') + pre + ('void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live if cut3 else 'void material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body)) + '  hy_surface_finish(s, c);\n}\n'
     if emissive: code += 'float3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
     one = len(etas) == 1 and None not in m.etas                 # one constant IOR: its table goes to the parameters
     head = [x for x in d if not (one and x.startswith('#define HY_SCHLICK_DECL'))] + (['#define HY_SCHLICK_DECL HY_SCHLICK_SLICE_F(hy_schlick_c0, hy_par_table)', 'float hy_par_table(uint i);'] if one else [])
@@ -1065,7 +1108,7 @@ def compile_one(index, name, tree, opt):
                 values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
                 uses_ao='ao' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, max_closures=len(types), closure_types=types,
-                cache=dict(words=words, cost=cut3[3], fields=[k for _, k in fields]) if cut3 else None)
+                cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
     if cut:
         meta['cut_table_bytes'] = cut_bytes
         ren = lambda s: s.replace('hy_ramp', 'hy_cut%d_ramp' % index)

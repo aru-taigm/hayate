@@ -245,6 +245,31 @@ def reg():
     test('bump blackbody')(lambda b: bump(b, b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: nz(b), 1: 9000.0}, operation='MULTIPLY'))}))))
 
 
+DISP = []      # (name, function(b) -> (displacement socket, socket the surface reads)); one material each
+
+
+def disp():
+    nz = lambda b, s=4., out='Fac': b.o(b.n('ShaderNodeTexNoise', {'Vector': b.o(b.n('ShaderNodeTexCoord'), 'Object'), 'Scale': s, 'Detail': 3.0}), out)
+    D = lambda b, h, space='OBJECT', mid=.5, sc=.2, **i: b.o(b.n('ShaderNodeDisplacement', dict({'Height': h, 'Midlevel': mid, 'Scale': sc}, **i), space=space))
+    V = lambda b, v, space, mid=.5, sc=.2: b.o(b.n('ShaderNodeVectorDisplacement', {'Vector': v, 'Midlevel': mid, 'Scale': sc}, space=space))
+    add = lambda name, d, root=lambda b: b.geo('Normal'): DISP.append(('disp ' + name, lambda b: (d(b), root(b))))
+    for sp in ('OBJECT', 'WORLD'):
+        add('height ' + sp, lambda b, sp=sp: D(b, nz(b), sp))
+        add('height midlevel scale ' + sp, lambda b, sp=sp: D(b, nz(b), sp, mid=.1, sc=b.xyz(0, .5)))
+        add('vector ' + sp, lambda b, sp=sp: V(b, nz(b, 3., 'Color'), sp))
+    add('vector TANGENT', lambda b: V(b, b.o(b.n('ShaderNodeVectorMath', {0: b.P(3)}, operation='SINE')), 'TANGENT'))
+    add('plain vector', lambda b: b.o(b.n('ShaderNodeVectorMath', {0: nz(b, 3., 'Color'), 'Scale': .15}, operation='SCALE')))
+    add('normal input', lambda b: D(b, nz(b), Normal=b.o(b.n('ShaderNodeVectorMath', {0: b.geo('Normal'), 1: (.3, .2, .1)}, operation='ADD'))))
+    add('brick', lambda b: D(b, b.o(b.n('ShaderNodeTexBrick', {'Vector': b.P(1), 'Scale': 2.5, 'Mortar Smooth': .8, 'Mortar Size': .08}), 'Fac'), sc=-.05))
+    add('then bump', lambda b: D(b, nz(b)), lambda b: b.o(b.n('ShaderNodeBump', {'Height': b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(1), 'Scale': 9}), 'Fac'), 'Distance': .05})))
+    nc = lambda b: b.o(b.n('ShaderNodeVectorMath', {0: b.P(1.0), 1: (.4, .3, .2), 2: (.5, .5, .8)}, operation='MULTIPLY_ADD'))
+    for st in (1.0, .4):
+        add(f'then normal map {st}', lambda b: D(b, nz(b)), lambda b, st=st: b.o(b.n('ShaderNodeNormalMap', {'Color': nc(b), 'Strength': st}, uv_map='UVMap')))
+    add('then fresnel', lambda b: D(b, nz(b)), lambda b: b.o(b.n('ShaderNodeFresnel', {'IOR': 1.45})))
+    add('then true normal', lambda b: D(b, nz(b)), lambda b: b.geo('True Normal'))
+    add('then texco normal', lambda b: D(b, nz(b)), lambda b: b.o(b.n('ShaderNodeTexCoord'), 'Normal'))
+
+
 def scene():
     s = bpy.context.scene
     for o in list(bpy.data.objects): bpy.data.objects.remove(o)
@@ -269,18 +294,24 @@ def scene():
 BASE = ['Position', 'Normal', 'True Normal', 'Incoming', 'Parametric']
 
 
-def render_batch(s, ob, k, tests):
+def render_batch(s, ob, k, tests, displaced=False):
     import OpenImageIO as oiio
     m = bpy.data.materials.new('batch%d' % k); ob.data.materials.clear(); ob.data.materials.append(m)
     if not m.node_tree: m.use_nodes = True
     nt = m.node_tree; b = B(nt); vl = s.view_layers[0]
     while vl.aovs: vl.aovs.remove(vl.aovs[0])
     trees = []
+    if displaced:
+        nt.nodes.clear(); out = nt.nodes.new('ShaderNodeOutputMaterial'); name, (dsock, root) = tests[0][0], tests[0][1](b); nt.links.new(dsock, out.inputs['Displacement']); nt.links.new(b.n('ShaderNodeBsdfDiffuse').outputs[0], out.inputs['Surface']); tests = [(name, lambda b, root=root: root)]
     for i, x in enumerate(BASE + [t[0] for t in tests]):
         a = vl.aovs.add(); a.name = 'a%03d' % i; a.type = 'COLOR'; n = nt.nodes.new('ShaderNodeOutputAOV'); n.aov_name = a.name; n.name = a.name
         if i < len(BASE): nt.links.new(b.geo(x), n.inputs[0]); continue
         nt.links.new(tests[i - len(BASE)][1](b), n.inputs[0])
-        t = hx.Tree(nt, lambda q, n=n: n, x, img=lambda im: IM.index(im.name)); trees.append(dict(name=x, root=n.name, tree=t.tree))
+        t = hx.Tree(nt, lambda q, n=n: n, x, img=lambda im: IM.index(im.name)); tree = t.tree
+        if displaced:
+            d = hx.Tree(nt, lambda q: out, x, img=lambda im: IM.index(im.name)).tree
+            tree = dict(nodes=list({q['name']: q for q in tree['nodes'] + d['nodes']}.values()), links=[list(q) for q in dict.fromkeys(tuple(q) for q in tree['links'] + d['links'])])
+        trees.append(dict(name=x, root=n.name, tree=tree, disp=displaced))
     s.render.filepath = os.path.join(OUT, 'b%02d.exr' % k); bpy.ops.render.render(write_still=True)
     f = oiio.ImageInput.open(s.render.filepath); D = {}; q = 0
     while f.seek_subimage(q, 0):
@@ -288,13 +319,15 @@ def render_batch(s, ob, k, tests):
         for c, nm in enumerate(sp.channelnames): D[nm] = a[..., c]
     f.close(); get = lambda n: np.stack([D['ViewLayer.%s.%s' % (n, q)] for q in 'RGB'], -1)
     V = np.stack([get('a%03d' % i) for i in range(len(BASE) + len(tests))], 0); mask = np.abs(V[2]).sum(-1) > .5
+    if displaced: V[1] = BASE_N      # its own Normal AOV is already displaced
+    else: globals()['BASE_N'] = V[1].copy()
     np.save(os.path.join(OUT, 'b%02d.npy' % k), V[:, mask]); json.dump(trees, open(os.path.join(OUT, 'b%02d.json' % k), 'w')); os.remove(s.render.filepath)
     print('batch', k, len(tests), 'tests', int(mask.sum()), 'pixels', flush=True)
 
 
-os.makedirs(OUT, exist_ok=True); s, ob, cam = scene(); reg(); IM = [i.name for i in bpy.data.images if i.name.startswith('img_')]
+os.makedirs(OUT, exist_ok=True); s, ob, cam = scene(); reg(); disp(); IM = [i.name for i in bpy.data.images if i.name.startswith('img_')]
 pat = os.environ.get('NODE_TEST', '')
-if pat: TESTS[:] = [t for t in TESTS if pat in t[0]]
+if pat: TESTS[:] = [t for t in TESTS if pat in t[0]]; DISP[:] = [t for t in DISP if pat in t[0]]
 # at most 60 tests a batch and 6 with a ramp or curve table: one shader holds a limited amount of them
 BATCH = [[]]
 for t in TESTS:
@@ -302,6 +335,7 @@ for t in TESTS:
     if len(BATCH[-1]) == 60 or table(t) and sum(map(table, BATCH[-1])) == 6: BATCH.append([])
     BATCH[-1].append(t)
 for k, x in enumerate(BATCH): render_batch(s, ob, k, x)
+for k, x in enumerate(DISP): render_batch(s, ob, len(BATCH) + k, [x], True)
 # geometry for the shader: triangles in world and object space
 dg = bpy.context.evaluated_depsgraph_get(); me = ob.data; me.calc_loop_triangles(); me.calc_tangents(uvmap='UVMap'); T = me.loop_triangles; M = np.array(ob.matrix_world); co = np.array([v.co[:] for v in me.vertices])
 L = np.array([t.loops[:] for t in T]); VI = np.array([t.vertices[:] for t in T]); w = (np.c_[co, np.ones(len(co))] @ M.T)[:, :3]
@@ -316,4 +350,4 @@ uv = lambda n: np.array([d.uv[:] + (0.,) if isinstance(d.uv[:], tuple) else tupl
 G = dict(tri=w[VI], nrm=nrm, tan=tan, uv1=uv('UVMap'), uv2=uv('UV2'), f1=np.array([d.value for d in at['f1'].data])[VI],
          v3=np.array([d.vector[:] for d in at['v3'].data])[L], col=np.array([d.color[:] for d in at['col'].data])[L], gen=gen[VI], bcol=np.array([d.color[:] for d in at['bcol'].data])[L], o2w=M[:3], w2o=np.linalg.inv(M)[:3], cam=np.array(cam.matrix_world), dP=np.array(cam.data.ortho_scale / RES),
          random=np.array(hx.uint_to_float(hx.object_random(ob.name))), color=np.array(ob.color[:]), clip=np.array(cam.data.clip_start), images=np.stack([np.array(bpy.data.images[n].pixels[:]).reshape(16, 24, 4) for n in IM]), img_srgb=np.array([n == 'img_sRGB' for n in IM]))
-np.savez(os.path.join(OUT, 'geo.npz'), **G); print('DONE', len(TESTS), flush=True)
+np.savez(os.path.join(OUT, 'geo.npz'), **G); print('DONE', len(TESTS) + len(DISP), flush=True)
