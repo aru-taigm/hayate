@@ -4,7 +4,7 @@
 #pragma once
 #include "util.h"
 #include "../shaders/shared.h"
-using hy::MeshRec; using hy::InstRec; using hy::DispVertex; using hy::PathRec; using hy::HitRec; using hy::ShadowRec; using hy::AovRec; using hy::FrameCB; using hy::LampRec; using hy::SkyRec; using hy::SssRec; using hy::VolRec; using hy::VGrid;
+using hy::MeshRec; using hy::InstRec; using hy::DispVertex; using hy::PathRec; using hy::HitRec; using hy::ShadowRec; using hy::AovRec; using hy::FrameCB; using hy::LampRec; using hy::SkyRec; using hy::SssRec; using hy::VolRec; using hy::VGrid; using hy::GridRec;
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
@@ -35,7 +35,7 @@ struct Gpu {
   void transition(ID3D12GraphicsCommandList4 *c, const Buffer &r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) { if (a == b) return; D3D12_RESOURCE_BARRIER x{}; x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; x.Transition = {r.r.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b}; c->ResourceBarrier(1, &x); }
   // staging: copies any amount of data through a fixed upload ring
   Buffer stage; u64 stage_at = 0; List *stage_list = nullptr;
-  void put(const Buffer &dst, u64 off, const void *src, u64 n); void put_texture(ID3D12Resource *t, const void *rgba, u32 w, u32 h, u32 bpp, const std::function<void(u32 y, u8 *dst)> &row); void put_flush();
+  void put(const Buffer &dst, u64 off, const void *src, u64 n); void put_texture3d(ID3D12Resource *t, u32 w, u32 h, u32 d, u32 bpp, const u8 *p, u32 sw, u32 sh, u32 sd); void put_texture(ID3D12Resource *t, const void *rgba, u32 w, u32 h, u32 bpp, const std::function<void(u32 y, u8 *dst)> &row); void put_flush();
   // pipelines
   struct Job { std::string file; std::vector<std::string> defs; std::string extra_key; Com<ID3D12PipelineState> *out; std::string label; };
   std::vector<std::string> include_dirs; void compile(std::vector<Job> &jobs);

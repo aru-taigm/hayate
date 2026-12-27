@@ -29,9 +29,41 @@ void vs_cross(inout VStack s, uint x) {
 uint vs_entry(uint inst, uint slot, bool front) { return inst << 8 | slot | (front ? VS_FRONT : 0u); }
 
 #ifdef HY_VOLUME_FILE
+// The passes for paths and for shadow rays run twice: ENTRY 0 looks at every ray and only notes those that pass through a volume, ENTRY 1 does the work for them. Mixed with
+// the others they would leave most lanes of a wave idle.
+void vol_queue(uint x) { RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], q = ResourceDescriptorHeap[U_VOLQ]; uint i; InterlockedAdd(cnt[CNT_VOLQ], 1u, i); q[i] = x; }
+// Transform of an instance at the time of the sample
+void vol_place(uint inst, inout float3x4 o2w, inout float3x4 w2o) {
+#if HY_MOTION
+  motion_transform(inst, o2w, w2o);
+#endif
+}
 /* ---- boundaries on a ray in the order of their distance */
 #define VX_N 8
 static float vx_t[VX_N]; static uint vx_e[VX_N]; static uint vx_n; static bool vx_more;
+void vx_add(uint inst, uint slot, float t, bool front) {
+  if (vx_n == VX_N) { vx_more = true; if (t >= vx_t[VX_N - 1]) return; vx_n--; }
+  int i = int(vx_n++); while (i > 0 && vx_t[i - 1] > t) { vx_t[i] = vx_t[i - 1]; vx_e[i] = vx_e[i - 1]; i--; }
+  vx_t[i] = t; vx_e[i] = vs_entry(inst, slot, front);
+}
+#if HY_MOTION
+void vx_moving(uint inst, uint mesh, float3 O, float3 D, float tmin, float tmax) {
+  float3x4 o2w = 0, w2o = 0; { StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; o2w = m34(ib[inst].o2w); w2o = m34(ib[inst].w2o); } vol_place(inst, o2w, w2o);
+  const MeshRec keep = g_mesh; const uint3 vi = g_vi; const uint pr = g_prim, ka = g_def, kb = g_def_a, kc = g_def_b; const float kt = g_def_t;
+  RayDesc r; r.Origin = hy_transform_point(w2o, O); r.Direction = hy_transform_dir(w2o, D); r.TMin = tmin; r.TMax = tmax; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND];
+  RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q; q.TraceRayInline(motion_tlas(mesh), 0, 0xff, r);
+  while (q.Proceed()) {
+    const uint prim = q.CandidatePrimitiveIndex(), slot = tri_slot(prim); if (!(mat_flags(bb[g_mesh.bind + slot].x) & MF_VOLUME)) continue;
+    float t; bool front;
+    if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
+      float2 uv; if (!motion_candidate(mesh, prim, r.Origin, r.Direction, tmin, tmax, t, uv)) continue;
+      const float3 a = motion_vert(g_vi.x); front = dot(cross(motion_vert(g_vi.y) - a, motion_vert(g_vi.z) - a), r.Direction) < 0.0f;
+    } else { t = q.CandidateTriangleRayT(); front = q.CandidateTriangleFrontFace(); }
+    vx_add(inst, slot, t, front);
+  }
+  g_mesh = keep; g_vi = vi; g_prim = pr; g_def = ka; g_def_a = kb; g_def_b = kc; g_def_t = kt;
+}
+#endif
 // Between tmin and tmax. Returns the end of the part that is known: tmax, or less if there are more boundaries than fit (vx_more).
 float vx_find(float3 O, float3 D, float tmin, float tmax, uint vis) {
   vx_n = 0; vx_more = false;
@@ -40,14 +72,15 @@ float vx_find(float3 O, float3 D, float tmin, float tmax, uint vis) {
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
   RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q; q.TraceRayInline(as, 0, VOLUME_MASK, d);
   while (q.Proceed()) {
+#if HY_MOTION
+    if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { const uint i = q.CandidateInstanceID(); if (~ib[i].hidden & vis) { g_mesh = mb[ib[i].mesh]; vx_moving(i, ib[i].mesh, O, D, tmin, tmax); } continue; }
+#endif
     if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
     const uint inst = q.CandidateInstanceID(); const float t = q.CandidateTriangleRayT();
     if (!(~ib[inst].hidden & vis)) continue;
     g_mesh = mb[ib[inst].mesh]; const uint slot = tri_slot(q.CandidatePrimitiveIndex());
     if (!(mat_flags(bb[g_mesh.bind + slot].x) & MF_VOLUME)) continue;
-    if (vx_n == VX_N) { vx_more = true; if (t >= vx_t[VX_N - 1]) continue; vx_n--; }
-    int i = int(vx_n++); while (i > 0 && vx_t[i - 1] > t) { vx_t[i] = vx_t[i - 1]; vx_e[i] = vx_e[i - 1]; i--; }
-    vx_t[i] = t; vx_e[i] = vs_entry(inst, slot, q.CandidateTriangleFrontFace());
+    vx_add(inst, slot, t, q.CandidateTriangleFrontFace());
   }
   if (!vx_more) return tmax;
   const float end = vx_t[VX_N - 1]; while (vx_n > 0 && vx_t[vx_n - 1] == end) vx_n--;      // the rest starts there
@@ -59,26 +92,39 @@ float vx_next(float t) { return asfloat(asuint(t) - 1u); }    // start of the re
 struct VRay { uint vis, flags, b0, transparent; };    // what Light Path nodes ask for
 #define VE_EVEN 1u     // the volumes that are the same everywhere
 #define VE_VARY 2u     // those that vary in space, at P
-void vol_eval_add(VStack s, VRay r, float3 P, uint which, inout HyVolume v) {
-  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND];
-  for (uint i = 0; i < VS_N && s.e[i] != VS_NONE; i++) {
-    ShadeCtx c = (ShadeCtx)0; uint mat;
-    if (s.e[i] == VS_WORLD) mat = F.world_volume;
-    else {
-      const uint inst = s.e[i] >> 8; const InstRec I = ib[inst]; if ((r.vis & HY_VIS_SHADOW) && !(~I.hidden & HY_VIS_SHADOW)) continue;
-      mat = bb[mb[I.mesh].bind + (s.e[i] & 255u)].x; c.inst = inst; c.mesh = I.mesh; c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); c.obj_random = I.random; c.obj_color = I.color; c.particle = I.pad;
-    }
-    float3 Po = 0, Pg = 0;
+void vol_ctx(VRay r, inout ShadeCtx c) { c.vis = r.vis; c.path_flags = r.flags & 7u; c.bounce = r.b0 & 255u; c.diffuse_bounce = (r.b0 >> 8) & 255u; c.glossy_bounce = (r.b0 >> 16) & 255u; c.transmission_bounce = r.b0 >> 24; c.transparent_bounce = r.transparent; c.min_ray_pdf = HY_FLT_MAX; }
+void vol_object(uint inst, InstRec I, inout ShadeCtx c) { c.inst = inst; c.mesh = I.mesh; c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); vol_place(inst, c.o2w, c.w2o); c.obj_random = I.random; c.obj_color = I.color; c.particle = I.pad; }
 #if HY_VARY
-    const bool vary = (mat_flags(mat) & MF_VARY) != 0; if (!(which & (vary ? VE_VARY : VE_EVEN))) continue;
-    if (vary) { StructuredBuffer<VGrid> gb = ResourceDescriptorHeap[H_VGRID]; const VGrid g = gb[rd(H_VGINST, c.inst) + (s.e[i] & 255u)]; c.P = P; Po = hy_transform_point(c.w2o, P); Pg = Po * g.gs - g.gl; }
+// A volume that varies in space. rec: its VGrid; grids and mat as they are in there: who knows them already does not have to wait for it, waiting for memory is what costs here
+template<typename V> void vol_vary_one(uint inst, uint rec, uint mat, uint grids, VRay r, float3 P, inout V v) {
+  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<VGrid> gb = ResourceDescriptorHeap[H_VGRID]; ShadeCtx c = (ShadeCtx)0; vol_object(inst, ib[inst], c); vol_ctx(r, c);
+  c.P = P; const float3 gs = gb[rec].gs, Po = hy_transform_point(c.w2o, P);
+#ifdef HY_GRIDS
+  hy_grids = grids; hy_grid_gs = gs;
 #endif
-    c.vis = r.vis; c.path_flags = r.flags & 7u; c.bounce = r.b0 & 255u; c.diffuse_bounce = (r.b0 >> 8) & 255u; c.glossy_bounce = (r.b0 >> 16) & 255u; c.transmission_bounce = r.b0 >> 24; c.transparent_bounce = r.transparent; c.min_ray_pdf = HY_FLT_MAX;
-    if (which & VE_EVEN) hy_volume_even(mat, c, Po, Pg, v);
-    if (which & VE_VARY) hy_volume_vary(mat, c, Po, Pg, v);
-  }
+  hy_volume_vary(mat, c, Po, Po * gs - gb[rec].gl, v);
 }
-void vol_eval(VStack s, VRay r, float3 P, uint which, out HyVolume v) { hy_volume_init(v); vol_eval_add(s, r, P, which, v); }
+#endif
+template<typename V> void vol_eval_one(uint e, VRay r, float3 P, uint which, inout V v) {
+  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; ShadeCtx c = (ShadeCtx)0; uint mat;
+  if (e == VS_WORLD) mat = F.world_volume;
+  else {
+    const uint inst = e >> 8;
+#if HY_VARY
+    const uint first = rd(H_VGINST, inst);
+    if (first != VS_NONE) {
+      StructuredBuffer<VGrid> gb = ResourceDescriptorHeap[H_VGRID]; const uint rec = first + (e & 255u);
+      if (gb[rec].flags & VG_VARIES) { if ((which & VE_VARY) && !((r.vis & HY_VIS_SHADOW) && !(~ib[inst].hidden & HY_VIS_SHADOW))) vol_vary_one(inst, rec, gb[rec].mat, gb[rec].grids, r, P, v); return; }
+    }
+#endif
+    if (!(which & VE_EVEN)) return;
+    const InstRec I = ib[inst]; if ((r.vis & HY_VIS_SHADOW) && !(~I.hidden & HY_VIS_SHADOW)) return;
+    StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND]; mat = bb[mb[I.mesh].bind + (e & 255u)].x; vol_object(inst, I, c);
+  }
+  if (which & VE_EVEN) { vol_ctx(r, c); hy_volume_even(mat, c, 0, 0, v); }
+}
+template<typename V> void vol_eval_add(VStack s, VRay r, float3 P, uint which, inout V v) { for (uint i = 0; i < VS_N && s.e[i] != VS_NONE; i++) vol_eval_one(s.e[i], r, P, which, v); }
+template<typename V> void vol_eval(VStack s, VRay r, float3 P, uint which, out V v) { hy_volume_init(v); vol_eval_add(s, r, P, which, v); }
 float vol_span(float a, float b) { return clamp(b - a, 0.0f, 1e25f); }    // finite: 0 * infinity must stay 0
 // (1 - exp(-s d)) / s, exact for small s d too
 float3 vol_length(float3 s, float d) {
@@ -95,20 +141,28 @@ float vt_rand() { vt_state = vt_state * 747796405u + 2891336453u; uint w = ((vt_
 float vt_step() { return -log(max(1.0f - vt_rand(), 1e-10f)); }
 
 // The grids of a piece of the ray and the ray in their cells; the first one by itself, more are rare
-struct VRayGrid { float3 o; uint first; float3 d; uint dims; };
+struct VRayGrid { float3 o; uint first; float3 d; uint dims; uint inst, rec, mat, grids; };
 static uint vg_n, vg_flags; static VRayGrid vg_0, vg_more[VS_N - 1];
 static struct { float3 sigma_t, sigma_s, emission; } vg_even;      // the sum of the other volumes there
+static uint vo_last = VS_NONE;     // all calls of a shader are for the same ray: the volume opened last, if it was alone
 void vol_open(VStack s, VRay r, float3 O, float3 D) {
-  vg_n = 0; vg_flags = 0; HyVolume v; hy_volume_init(v);
-  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND]; StructuredBuffer<VGrid> gb = ResourceDescriptorHeap[H_VGRID];
+  const bool alone = s.e[1] == VS_NONE; if (alone && s.e[0] == vo_last) return;
+  vo_last = alone ? s.e[0] : VS_NONE;
+  vg_n = 0; vg_flags = 0; HyCoef v; hy_volume_init(v); StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<VGrid> gb = ResourceDescriptorHeap[H_VGRID];
   for (uint i = 0; i < VS_N && s.e[i] != VS_NONE; i++) {
-    const uint inst = s.e[i] >> 8, slot = s.e[i] & 255u;
-    if (s.e[i] == VS_WORLD || !(mat_flags(bb[mb[ib[inst].mesh].bind + slot].x) & MF_VARY)) { VStack one = s; one.e[0] = s.e[i]; one.e[1] = VS_NONE; vol_eval_add(one, r, O, VE_EVEN, v); continue; }
+    const uint e = s.e[i], inst = e >> 8, first = e == VS_WORLD ? VS_NONE : rd(H_VGINST, inst), rec = first + (e & 255u);
+    [branch] if (first == VS_NONE || !(gb[rec].flags & VG_VARIES)) { vol_eval_one(e, r, O, VE_EVEN, v); continue; }
     if ((r.vis & HY_VIS_SHADOW) && !(~ib[inst].hidden & HY_VIS_SHADOW)) continue;
-    const VGrid g = gb[rd(H_VGINST, inst) + slot]; const float3x4 M = m34(ib[inst].w2o); VRayGrid q;
+    const VGrid g = gb[rec]; float3x4 M = m34(ib[inst].w2o), M2 = m34(ib[inst].o2w); vol_place(inst, M2, M); VRayGrid q; q.inst = inst; q.rec = rec; q.mat = g.mat; q.grids = g.grids;
     q.o = (hy_transform_point(M, O) - g.lo) * g.inv; q.d = hy_transform_dir(M, D) * g.inv; q.dims = g.dims; q.first = g.first; if (vg_n == 0) vg_0 = q; else vg_more[vg_n - 1] = q; vg_flags |= g.flags; vg_n++;
   }
   vg_even.sigma_t = v.sigma_t; vg_even.sigma_s = v.sigma_s; vg_even.emission = v.emission;
+}
+// Coefficients at P of the volumes that vary, after vol_open()
+HyCoef vol_vary(VRay r, float3 P) {
+  HyCoef v; hy_volume_init(v);
+  for (uint i = 0; i < vg_n; i++) { uint4 a = uint4(vg_0.inst, vg_0.rec, vg_0.mat, vg_0.grids); [branch] if (i > 0) a = uint4(vg_more[i - 1].inst, vg_more[i - 1].rec, vg_more[i - 1].mat, vg_more[i - 1].grids); vol_vary_one(a.x, a.y, a.z, a.w, r, P, v); }
+  return v;
 }
 struct VCell { float3 c; float b; float t1; };      // mean, bound and end of the cells at t
 void vol_cell_in(VRayGrid g, float t, inout VCell r) {
@@ -141,7 +195,7 @@ float3 vol_track(VStack s, VRay r, float3 O, float3 D, float t0, float t1) {
     const VCell c = vol_cell(t, t1); const float3 T0 = T; vt_tau += avg3(c.c) * (c.t1 - t); vt_mean = even + avg3(c.c);
     T *= exp(-c.c * (c.t1 - t));
     for (uint j = 0; j < 4096u && left < c.b * (c.t1 - t); j++) {
-      t += left / c.b; left = vt_step(); HyVolume v; vol_eval(s, r, O + D * t, VE_VARY, v); T *= max(1.0f - (v.sigma_t - c.c) / c.b, 0.0f);
+      t += left / c.b; left = vt_step(); const HyCoef v = vol_vary(r, O + D * t); T *= max(1.0f - (v.sigma_t - c.c) / c.b, 0.0f);
     }
     left -= max(c.b * (c.t1 - t), 0.0f); t = c.t1;
     const float m = max3(abs(T)); if (m < 1e-3f) { if (!(m > 0.0f) || vt_rand() < 0.5f) return 0.0f; T *= 2.0f; }
@@ -159,7 +213,7 @@ float3 vol_transmittance(float3 O, float3 D, float tmin, float tmax, VRay r, ino
 #if HY_VARY
       if (t1 > t0 && s.e[0] != VS_NONE) { vol_open(s, r, O, D); T *= vol_track(s, r, O, D, t0, t1); }
 #else
-      if (t1 > t0 && s.e[0] != VS_NONE) { HyVolume v; vol_eval(s, r, O, VE_EVEN, v); T *= exp(-v.sigma_t * vol_span(t0, t1)); }
+      if (t1 > t0 && s.e[0] != VS_NONE) { HyCoef v; vol_eval(s, r, O, VE_EVEN, v); T *= exp(-v.sigma_t * vol_span(t0, t1)); }
 #endif
       if (i < vx_n) vs_cross(s, vx_e[i]);
       t0 = max(t0, t1);

@@ -74,14 +74,17 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_VSTACK      (U_DOUT + 42)       // uint4[2] per ray (3 ranges of nslots): the volumes around its start, see vol.hlsli
 #define U_VREC        (U_DOUT + 43)       // VolRec per slot
 #define H_VGRID       (U_DOUT + 44)       // VGrid per instance and material slot, only with volumes that vary in space
-#define H_VGINST      (U_DOUT + 45)       // uint per instance: its first VGrid
+#define H_VGINST      (U_DOUT + 45)       // uint per instance: its first VGrid, one for each material slot of the mesh; 0xffffffff: nothing in it varies
 #define H_VGCELL      (U_DOUT + 46)       // float4 per cell: mean of the extinction, how far it can be from it (0: nothing there)
 #define U_VGCELL      (U_DOUT + 47)
 #define U_VGTMP       (U_DOUT + 48)
+#define U_VOLQ        (U_DOUT + 50)       // rays that pass through a volume: slots of paths, later entries of U_SHADOW
+#define H_GRID        (U_DOUT + 49)       // GridRec of the meshes that stand for volumes with grids
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
 #define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO
 #define H_COUNT       65536
+#define H_GRIDTEX     (H_COUNT - 1024)    // their 3D textures
 
 // counters (uint index in U_COUNT)
 #define CNT_ACTIVE    0   // size of U_QUEUE
@@ -96,6 +99,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define CNT_LOOK      9   // material cache: hits on cacheable materials
 #define CNT_FILL      10  // of those evaluated in full
 #define CNT_WALK      11  // size of U_WALKQ
+#define CNT_VOLQ      12  // size of U_VOLQ
 // U_KEY per slot: material of the hit between trace and shade, otherwise one of these
 #define KEY_DEAD  0xffffffffu   // path ended, start the next sample
 #define KEY_LIVE  0xfffffffeu   // has a ray to trace
@@ -114,6 +118,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define ARG_SCATTER   48
 #define ARG_SEMI      64
 #define ARG_WALK      80
+#define ARG_VOLQ      96
 #define ARG_MAT       256  // per key: offset, count, x, y, z  (20 bytes)
 
 // MeshRec.flags
@@ -169,10 +174,17 @@ struct SssRec { float3 N; float aniso; float3 radius; uint flags; float3 albedo;
 #define SSS_LEGACY 2u    // fitted coefficients of the older random walks
 #define SSS_BACK 4u      // entered through the back of a face
 struct VolRec { float prob; uint state; };   // Russian roulette of the segment (-1: stopped); volume bounces | parts of the ray that are done << 8
-struct VGrid { float3 lo; uint first; float3 inv; uint dims; float3 gs; uint entry; float3 gl; uint flags; };   // coarse grid over the box of a mesh in object space: cell = (P - lo) * inv, 8 bits per dimension; Generated = P * gs - gl; instance << 8 | slot
+struct VGrid { float3 lo; uint first; float3 inv; uint dims; float3 gs; uint entry; float3 gl; uint flags; uint grids, mat, pad[2]; };   // coarse grid over the box of a mesh in object space: cell = (P - lo) * inv, 8 bits per dimension; Generated = P * gs - gl; instance << 8 | slot
 #define VG_SCATTERS 1u
 #define VG_EMITS    2u
 #define VG_BY_RAY   4u
+#define VG_VARIES   16u      // not set: this material of the mesh is the same everywhere or has no volume
+#define VG_EXACT    8u       // the extinction is the value of one grid times a number
+struct GridRec { float4 m[3]; float3 dims; uint tex; };    // object space -> texture coordinates; voxels, number of the texture | GRID_*, 0: there is no such grid. See grids.hlsli
+#define GRID_ON           0x80000000u
+#define GRID_COLOR        0x40000000u
+#define GRID_ALPHA        0x20000000u     // a colour that was multiplied with its alpha
+#define GRID_OBJECT_SPACE 0x10000000u     // the density does not depend on the scale of the object
 struct SkyRec { float3 sun_bottom; uint tex; float3 sun_top; uint hor; };   // textures: 0 none, else descriptor
 struct HitRec { float t, u, v; uint inst, prim; };
 struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint pad; };

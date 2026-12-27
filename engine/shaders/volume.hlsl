@@ -17,7 +17,7 @@ float3 lamp_through(float t);
 static VStack g_st; static VRay g_vr; static float g_t0, g_t1;     // the segment and the volumes at its start
 struct Part { float t0, t1; float3 T; VStack s; };                 // a piece with constant coefficients, T: transmittance up to it
 #if HY_VARY
-#define VOL_EVENTS 5.0f        // points looked at in a thin volume, on average
+#define VOL_EVENTS 8.0f        // points looked at in a thin volume, on average
 static float3 g_O, g_D;
 // Transmittance to t (random), with the extinction that the grids give there and the optical depth up to it (vt_mean, vt_tau), and the volumes there
 float3 vol_to(float t, out VStack s) {
@@ -57,17 +57,17 @@ Part part_at(float t) {
   Part p; p.s = g_st; p.T = 1.0f; p.t0 = g_t0; p.t1 = g_t1;
   for (uint i = 0; i < vx_n; i++) {
     if (vx_t[i] > t) { p.t1 = vx_t[i]; break; }
-    if (vx_t[i] > p.t0 && p.s.e[0] != VS_NONE) { HyVolume v; vol_eval(p.s, g_vr, 0, VE_EVEN, v); p.T *= exp(-v.sigma_t * vol_span(p.t0, vx_t[i])); }
+    if (vx_t[i] > p.t0 && p.s.e[0] != VS_NONE) { HyCoef v; vol_eval(p.s, g_vr, 0, VE_EVEN, v); p.T *= exp(-v.sigma_t * vol_span(p.t0, vx_t[i])); }
     p.t0 = max(p.t0, vx_t[i]); vs_cross(p.s, vx_e[i]);
   }
   return p;
 }
 #if !HY_VARY
-float3 lamp_through(float t) { Part p = part_at(t); if (p.s.e[0] == VS_NONE) return p.T; HyVolume v; vol_eval(p.s, g_vr, 0, VE_EVEN, v); return p.T * exp(-v.sigma_t * vol_span(p.t0, t)); }
+float3 lamp_through(float t) { Part p = part_at(t); if (p.s.e[0] == VS_NONE) return p.T; HyCoef v; vol_eval(p.s, g_vr, 0, VE_EVEN, v); return p.T * exp(-v.sigma_t * vol_span(p.t0, t)); }
 #endif
 // density of a distance x in a piece: exponential falloff of one of the channels, cut off at its end
-float3 channel_weights(float3 thr, float3 T, HyVolume v, float3 g) { float3 w = thr * T * v.sigma_s * g; return w / sum3(w); }
-float dist_pdf(float3 cw, HyVolume v, float3 g, float x) { return dot(cw, exp(-v.sigma_t * x) / g); }
+template<typename V> float3 channel_weights(float3 thr, float3 T, V v, float3 g) { float3 w = thr * T * v.sigma_s * g; return w / sum3(w); }
+template<typename V> float dist_pdf(float3 cw, V v, float3 g, float x) { return dot(cw, exp(-v.sigma_t * x) / g); }
 
 void vote(uint slot, float3 O, float3 D, bool hit, HitRec h) {     // position and object of a pixel: what is behind the volume, as aov_hit() and miss.hlsl do it
   RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; AovRec a = aov[slot]; const uint o = hit ? h.inst : 0xffffffffu; const float3 X = hit ? O + D * h.t : D;
@@ -80,14 +80,20 @@ void vote(uint slot, float3 O, float3 D, bool hit, HitRec h) {     // position a
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], q = ResourceDescriptorHeap[U_QUEUE], key = ResourceDescriptorHeap[U_KEY], hist = ResourceDescriptorHeap[U_HIST];
+#if ENTRY == 1
+  const uint at = queue_index(id); if (at >= cnt[CNT_VOLQ]) return;
+  RWStructuredBuffer<uint> vq = ResourceDescriptorHeap[U_VOLQ]; const uint slot = vq[at];
+#else
   if (id.x >= cnt[CNT_ACTIVE]) return;
-  const uint slot = q[id.x] & ~QUEUE_STOP; RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; PathRec p = pb[slot]; uint fl = p.b1 >> 16;
+  const uint slot = q[id.x] & ~QUEUE_STOP;
+#endif
+  RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; PathRec p = pb[slot]; uint fl = p.b1 >> 16;
   if (fl & PF_SSS) return;      // counted by trace.hlsl
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT]; RWStructuredBuffer<VolRec> vb = ResourceDescriptorHeap[U_VREC];
   const uint m = key[slot], k = p.sample - 1; const bool hit = m != F.nmat; const HitRec h = hb[slot]; VolRec vr = vb[slot];
   const float3 O = ray[slot * 2].xyz, D = ray[slot * 2 + 1].xyz; const uint bounce = p.b0 & 255u, trb = p.b1 & 255u, vis = (p.b1 >> 8) & 255u, part = vr.state >> 8;
   g_t0 = ray[slot * 2].w; g_st = vs_load(slot); g_vr.vis = vis; g_vr.flags = fl; g_vr.b0 = p.b0; g_vr.transparent = trb;
-  rng_setup(slot, k); g_dim = (bounce + trb + 1u) * DIM_BOUNCE + part * (1u << 22);
+  motion_time(slot, k); rng_setup(slot, k); g_dim = (bounce + trb + 1u) * DIM_BOUNCE + part * (1u << 22);
 
   // Russian roulette before anything is absorbed; shade_template.hlsl takes the decision from here
   float prob = 1.0f; bool stop = (fl & PF_TERM_NEXT) != 0;
@@ -100,7 +106,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_VARY
   g_O = O; g_D = D; vt_seed(slot, g_sample, g_dim ^ g_seed);
 #endif
-  g_t1 = vx_find(O, D, g_t0, hit ? h.t : ray[slot * 2 + 1].w, vis); const bool more = vx_more;
+  g_t1 = vx_find(O, D, g_t0, hit ? h.t : ray[slot * 2 + 1].w, vis); const bool more = vx_more, inside = vx_n > 0 || g_st.e[0] != VS_NONE;
+#if ENTRY == 0
+  if (inside) { vol_queue(slot); return; }
+#endif
 
   // Lamps do not block; those on a part that comes later are found then
   if (F.nlamp) {
@@ -108,7 +117,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (any(L != 0.0f)) film_add(slot, k, film_clamp(p.thr * L, int(bounce) - 1));
   }
 
-  bool scattered = false; const bool inside = vx_n > 0 || g_st.e[0] != VS_NONE;
+  bool scattered = false;
+#if ENTRY == 1
   [branch] if (inside) {
     const bool straight = stop || (fl & (PF_TERM_NEXT | PF_TERM_AFTER_TR));      // no scattering any more
     // One walk along the segment: transmittance, emission, and a piece in proportion to the light it scatters
@@ -140,7 +150,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             const bool emits = (vg_flags & VG_EMITS) || any(ee != 0.0f); float mu = c.b; if (!straight) mu = max(mu, max(max3(m), few)); else if (emits) mu = max(mu, few);
             for (uint j = 0; j < 4096u && left < mu * (c.t1 - t); j++) {
               const float d = left / mu; t += d; left = vt_step(); T *= exp(-m * d); tau += ma * d;
-              HyVolume v; vol_eval(s, g_vr, O + D * t, VE_VARY, v); const float3 ss = v.sigma_s + es; const float w = avg3(abs(p.thr * T * ss)) / mu;
+              const HyCoef v = vol_vary(g_vr, O + D * t); const float3 ss = v.sigma_s + es; const float w = avg3(abs(p.thr * T * ss)) / mu;
               Le += T * (v.emission + ee) / mu;
               if (w > 0.0f && !straight) { W += w; if (vt_rand() * W < w) { sel.t0 = t0; sel.t1 = t1; sel.s = s; wsel = w; sel_pt = true; sel_t = t; sel_c = T * ss / mu; sel_m = ma; sel_tau = tau; } }
               T *= max(1.0f - (v.sigma_t - c.c) / mu, 0.0f);
@@ -153,7 +163,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       else
 #endif
       if (t1 > t0 && s.e[0] != VS_NONE) {
-        HyVolume v; vol_eval(s, g_vr, 0, VE_EVEN, v); const float d = vol_span(t0, t1); const float3 g = vol_length(v.sigma_t, d); const float w = avg3(max(p.thr * T * v.sigma_s * g, 0.0f));
+        HyCoef v; vol_eval(s, g_vr, 0, VE_EVEN, v); const float d = vol_span(t0, t1); const float3 g = vol_length(v.sigma_t, d); const float w = avg3(max(p.thr * T * v.sigma_s * g, 0.0f));
         if (any(v.emission != 0.0f)) Le += T * v.emission * g;
         if (w > 0.0f && !straight) {
           W += w; const float c = w / W; if (ta < 0.0f) ta = t0; tb = t1; reach += avg3(T * g);
@@ -273,6 +283,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (!scattered) { p.thr *= T; g_st = s; }
     vs_store(slot, g_st);
   }
+#endif
   uint to = m; bool on = true;     // on: the hit is shaded in this iteration
   if (!all(isfinite(p.thr))) { InterlockedAdd(cnt[CNT_BAD], 1u); p.thr = 0; }
   if (inside && !(max3(abs(p.thr)) > 0.0f)) { to = KEY_DEAD; on = false; if ((F.flags & FF_AOV) && !(fl & PF_AOV_DONE)) vote(slot, O, D, hit, h); }

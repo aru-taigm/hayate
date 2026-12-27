@@ -20,6 +20,9 @@ void main() {
 #if HY_SSS
     cnt[CNT_WALK] = 0;
 #endif
+#if HY_VOLUME
+    cnt[CNT_VOLQ] = 0;
+#endif
     if (!F.has_semi) cnt[CNT_SHADOW] = 0;   // all of them were traced in the last iteration
     uint left = n + cnt[CNT_SHADOW];     // shadow rays behind semi transparent surfaces carry over
     a[ARG_PREPARE / 4] = left ? groups(F.nslots) : 0; a[ARG_PREPARE / 4 + 1] = 1; a[ARG_PREPARE / 4 + 2] = 1;   // nothing left: later iterations do nothing
@@ -50,6 +53,9 @@ void main() {
   }
   else if (P.a == 2) {   // before a shadow trace
     uint n = cnt[CNT_SHADOW]; cnt[CNT_SRAYS] += n;
+#if HY_VOLUME
+    cnt[CNT_VOLQ] = 0;
+#endif
     a[ARG_SHADOW / 4] = WIDE(n); a[ARG_SHADOW / 4 + 1] = ROWS(n); a[ARG_SHADOW / 4 + 2] = 1;
     if (F.has_semi) { for (i = 0; i <= F.nmat; i++) hist[i] = 0; cnt[CNT_SEMI] = 0; }
   }
@@ -62,6 +68,9 @@ void main() {
   }
 #if HY_SSS
   else if (P.a == 7) { a[ARG_WALK / 4] = groups(cnt[CNT_WALK]); a[ARG_WALK / 4 + 1] = 1; a[ARG_WALK / 4 + 2] = 1; }   // paths inside an object
+#endif
+#if HY_VOLUME
+  else if (P.a == 8) { const uint n = cnt[CNT_VOLQ]; a[ARG_VOLQ / 4] = WIDE(n); a[ARG_VOLQ / 4 + 1] = ROWS(n); a[ARG_VOLQ / 4 + 2] = 1; }   // rays that pass through a volume
 #endif
   else if (P.a == 6) {   // more samples were asked for: go on
     cnt[CNT_ACTIVE] = 0; cnt[CNT_SHADOW] = 0; cnt[CNT_LEFT] = F.nslots;

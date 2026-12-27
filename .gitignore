@@ -14,3 +14,5 @@ __pycache__/
 *.blend1
 *.exr
 tests/scenes/tex/
+tests/scenes/*.vdb
+tests/scenes/test_grids_cache/

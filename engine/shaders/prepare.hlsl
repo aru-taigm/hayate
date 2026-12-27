@@ -62,6 +62,9 @@ void start_path(uint slot, uint k) {
   film[slot * 2 + (g_sample & 1u)].w += 1.0f;
 #if HY_VOLUME
   VolRec vr; vr.prob = 1.0f; vr.state = 0; RWStructuredBuffer<VolRec> vb = ResourceDescriptorHeap[U_VREC]; vb[slot] = vr;
+#if HY_MOTION
+  g_time = tl.x;
+#endif
   vs_store(slot, vol_enclosing(wP + n * wD, HY_VIS_CAMERA));
 #endif
 }

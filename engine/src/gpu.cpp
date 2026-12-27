@@ -69,6 +69,16 @@ void Gpu::put_texture(ID3D12Resource *t, const void *, u32 w, u32 h, u32 bpp, co
     stage_at = std::min((stage_at + u64(k) * pitch + 511) & ~511ull, stage.size); y += k;
   }
 }
+// Fills w x h x d texels: p (sw x sh x sd texels) and zeros around it
+void Gpu::put_texture3d(ID3D12Resource *t, u32 w, u32 h, u32 d, u32 bpp, const u8 *p, u32 sw, u32 sh, u32 sd) {
+  u32 pitch = (w * bpp + 255) & ~255u; D3D12_RESOURCE_DESC q = t->GetDesc(); u32 y = 0; const u32 rows = h * d;      // rows of all slices; whole slices or a part of one at a time
+  while (y < rows) {
+    u64 room = stage.size - stage_at; u32 k = (u32)std::min<u64>(rows - y, room / pitch), at = y % h; if (!k) { put_flush(); continue; } if (at || k < h) k = std::min(k, h - at); else k -= k % h; if (!stage_list) stage_list = &begin(); u8 *o = stage.map + stage_at;
+    parallel(k, 64, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) { u32 r = (y + (u32)i) % h, s = (y + (u32)i) / h; u8 *e = o + i * pitch; if (r < sh && s < sd) { memcpy(e, p + (u64(s) * sh + r) * sw * bpp, u64(sw) * bpp); if (w > sw) memset(e + u64(sw) * bpp, 0, u64(w - sw) * bpp); } else memset(e, 0, u64(w) * bpp); } });
+    D3D12_TEXTURE_COPY_LOCATION s{}, v{}; const bool part = k < h || at; s.pResource = stage.r.Get(); s.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; s.PlacedFootprint = {stage_at, {q.Format, w, part ? k : h, part ? 1 : k / h, pitch}}; v.pResource = t; v.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; stage_list->c->CopyTextureRegion(&v, 0, at, y / h, &s, 0);
+    stage_at = std::min((stage_at + u64(k) * pitch + 511) & ~511ull, stage.size); y += k;
+  }
+}
 static DxcCreateInstanceProc dxc_create() { static DxcCreateInstanceProc f = [] {   // next to hayate.exe, put there by build.bat; dxil.dll signs the result
   LoadLibraryW(L"dxil.dll"); HMODULE m = LoadLibraryW(L"dxcompiler.dll"); if (!m) fail("dxcompiler.dll not found: it belongs next to hayate.exe (engine\\build.bat copies it from the Windows SDK)");
   return (DxcCreateInstanceProc)GetProcAddress(m, "DxcCreateInstance"); }(); return f; }

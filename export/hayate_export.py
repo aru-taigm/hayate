@@ -6,6 +6,8 @@
 Usage and all options: README.md. Never saves the .blend."""
 import bpy, sys, os, json, time, ctypes, hashlib, argparse, importlib.util, traceback, math, threading
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import volume_grids as VG
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 P, I64 = ctypes.c_void_p, ctypes.c_int64
@@ -330,7 +332,7 @@ NOT_DRAWN = ('EMPTY', 'CAMERA', 'SPEAKER', 'ARMATURE', 'LATTICE', 'LIGHT_PROBE',
 
 class Mesh:
     """One mesh of the package. `me` is looked up again every frame, nothing of Blender is kept."""
-    texspace = None
+    texspace = grids = None; empty = False
 
 def attr_ptr(me, name):
     a = me.attributes.get(name); return (ptr(a.data), a) if a is not None and len(a.data) else (None, a)
@@ -543,8 +545,6 @@ class Exporter:
 
     # ------------------------------------------------ instances
     def object_check(o, ob):
-        for m in ob.modifiers:
-            if m.type == 'FLUID' and m.fluid_type == 'DOMAIN' and m.domain_settings and m.domain_settings.domain_type == 'GAS': raise Unsupported(f'object {ob.name}: volume varies in space (smoke simulation)')
         n = ob.name
         if ob.is_holdout or ob.is_shadow_catcher: raise Unsupported(f'object {n}: holdout / shadow catcher')
         ll = ob.light_linking
@@ -571,7 +571,7 @@ class Exporter:
             live[g] = o.live(g, ob)
         o.lamp_list = [(x, np.array(x.evaluated_get(o.dg).matrix_world)[:3], False) for x in q['lamps']]
         return R, mi, q['keys'], live
-    who = {}; motion = False; inst_attrs = []
+    who = {}; motion = False; inst_attrs = []; vols = {}; volbox = {}; flows = False
     def scan(o, hidden=False):
         """Instances of the current frame -> record array, mesh datablock per package mesh. hidden: also what is hidden now but animated (may appear later)."""
         st = o.object_state(); F = None if hidden else o.scan_fast(st)
@@ -593,7 +593,7 @@ class Exporter:
             if c is None or c[2]:                                            # c[2]: data can be re-created every frame
                 nm = o.names[k] = ob.name; o.who[k] = (ob.original, i.parent.original if inst else None, i.particle_system.settings.original if inst and i.particle_system else None)
                 if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); continue
-                if ty not in ('MESH', 'META'):
+                if ty not in ('MESH', 'META', 'VOLUME'):
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob); o.checked.add(k)
                 g, own = o.geometry_key(ob, inst, i, frame_seen)
@@ -614,11 +614,39 @@ class Exporter:
         mesh = ob.type == 'MESH'; me = ob.data if mesh else None; L = dict(me=me, name=ob.name, org=ob.original, ob=None if mesh else ob.original.evaluated_get(o.dg))
         if g not in o.key2mesh:
             sl = ob.material_slots; dm = ob.data.materials; L['slots'] = [sl[i].material if i < len(sl) and (sl[i].link == 'OBJECT' or i >= len(dm)) else dm[i] for i in range(max(len(sl), len(dm)))] or [None]
+        if g[0] == 'vol': L['me'] = L['ob'] = None; L['vol'] = o.volume(g, ob, L)
         return L
+    def volume(o, g, ob, L):
+        """The grids of a Volume object or a gas domain in this frame, for a box that stands in for its mesh (volume_grids.package). Between two frames: those of the frame."""
+        r = o.vols.get(g)
+        if r is None:
+            J = [o.mats[o.material(x)] for x in L['slots'][:1]]; r = o.vols[g] = dict(names=sorted({n for d in J for n in VG.names_read(d['tree'])}), pad=2 if J[0]['cycles'].get('volume_interpolation') == 'CUBIC' else 1, me=None, frame=None, key=None)
+            if any(l[3] == 'Surface' for d in J for l in d['tree']['links']): raise Unsupported(f'{ob.name}: a volume object with a surface shader')
+            for d in J: d['grids'] = sorted({*d.get('grids', ()), *r['names'], *['*velocity']*o.blurs()})
+        if r['frame'] is not None and r['frame'] == o.cur or o.cur is None and r['key']: return r
+        V = ob.data if ob.type == 'VOLUME' else None; m = o.s.render; blur = dict(on=ob.original.cycles.use_motion_blur, seconds=m.motion_blur_shutter*m.fps_base/m.fps) if o.blurs() else None; key = (V.grids.frame_filepath, V.render.clipping, V.render.space, *((V.velocity_scale, V.velocity_unit, V.velocity_grid, *blur.values()) if blur else ())) if V and ob.original.type == 'VOLUME' and not ob.modifiers and V.filepath else object()
+        if key != r['key']:
+            try:
+                q = VG.grids_of(ob, o.dg, r['names'], blur)
+                if q is not None and q.has_velocity and m.use_motion_blur and not blur and not o.a.allow_object_motion: raise Unsupported(f'{ob.name}: motion blur of a volume that brings velocities, with a hook')
+                r['corners'], r['blocks'] = VG.package(q or VG.VolumeData({}, 0, False), r['pad'], r['names'], o.s.cycles.volume_biased)
+            except VG.UnsupportedVolume as e: raise Unsupported(f'{ob.name}: {e}')
+            r['hash'] = np.array(o.hash_many([[(b['name'], b['data'].ctypes.data, b['data'].nbytes) for b in r['blocks']]])[0]+[D.hy_hash(cp(m), m.nbytes) for m in [np.stack([b['m'] for b in r['blocks']]).astype('f4')]], 'u8'); r['space'] = V is not None and V.render.space == 'OBJECT'
+            b = np.array([c[:] for c in ob.bound_box], 'f8'); r['tex'] = (tuple((b.max(0)-b.min(0))/2), tuple((b.max(0)+b.min(0))/2)) if V else (tuple(ob.data.texspace_size), tuple(ob.data.texspace_location))      # what Generated coordinates refer to
+            r['fresh'] = True; r['key'] = key; o.flows |= any(b['name'] == '*velocity' for b in r['blocks'])
+        r['frame'] = o.cur; return r
+    def volume_mesh(o, r, name):
+        if r['me'] is None:
+            me = r['me'] = bpy.data.meshes.new('__hayate_vol_'+name); me.from_pydata(r['corners'].tolist(), [], VG.BOX); me.use_auto_texspace = False; r['fresh'] = True
+        if r['fresh']: me = r['me']; me.vertices.foreach_set('co', r['corners'].ravel()); me.texspace_size, me.texspace_location = r['tex']; me.update(); r['fresh'] = False
+        o.volbox[r['me'].as_pointer()] = r; return r['me']
+    def grid_table(o, r, put):
+        z = np.array(r['tex'][0], 'f'); z = np.where(z != 0, .5/np.where(z != 0, z, 1), 0); return dict(space=bool(r['space']), tex=[*z.tolist(), *(np.array(r['tex'][1], 'f')*z-.5).tolist()], blocks=[dict(name=b['name'], dims=[int(x) for x in b['dims']], format=b['format'], channels=b['channels'], alpha=b.get('alpha', False), m=[float(x) for x in b['m'].ravel()], offset=put(b['data'])) for b in r['blocks']])
     def geometry_key(o, ob, inst, i, seen):
         """Key of the geometry that stays the same over the frames. Second value: look it up again every frame."""
         mats = tuple((sl.material.original.as_pointer() if sl.material else 0, sl.link) for sl in ob.material_slots); objmat = any(m[1] == 'OBJECT' for m in mats); objmat and not inst and o.objmat.add(ob.original); mk = tuple(m[0] for m in mats) if objmat else ()
         org = ob.original
+        if ob.type == 'VOLUME' or VG.smoke_modifier(ob): return ('vol', org.session_uid, mk), True
         if org.session_uid in o.adapt and ob.type == 'MESH': return ('ad', org.session_uid, mk), True
         if ob.type != 'MESH': return ('ob', org.session_uid, mk), True
         if org.type == 'MESH' and org.data is not None and not org.modifiers and not org.data.shape_keys: return ('me', org.data.session_uid, mk), False
@@ -629,6 +657,7 @@ class Exporter:
     # ------------------------------------------------ meshes
     def open_mesh(o, lv):
         """Evaluated mesh datablock of a geometry (curves etc. are converted like Cycles does)."""
+        if 'vol' in lv: return o.volume_mesh(lv['vol'], lv['name']), None
         u = lv['org'].session_uid
         if u in o.adapt and lv['me'] is not None:
             if u in o.diced: return o.diced[u].follow(lv['me']), None
@@ -640,14 +669,17 @@ class Exporter:
         nv = len(me.vertices); nl = len(me.loops); L = [('position', ptr(me.vertices), nv*12), ('corner_vert', ptr(me.loops), nl*4)]
         for nm, sz in m.src:
             p, a = attr_ptr(me, nm); L.append((nm, p, len(a.data)*sz if p else 0))
+        r = o.volbox.get(me.as_pointer())
+        if r: L.append(('grids', r['hash'].ctypes.data, r['hash'].nbytes))
         return L
     def static_mesh(o, g, lv, name):
         me, tmp = o.open_mesh(lv); m = Mesh(); m.key = g; m.name = name; nv = len(me.vertices); me.calc_loop_triangles(); nt = len(me.loop_triangles)
         m.nv, m.nt, m.nl, m.npoly = nv, nt, len(me.loops), len(me.polygons); m.index = len(o.meshes); m.dynamic = False; m.streams = {}; m.tan = {}
         ms = [o.material(x) for x in lv['slots']]
         m.mat_names = [o.mats[i]['name'] for i in ms]
-        if nt == 0: m.empty = True; tmp and tmp.to_mesh_clear(); return m
-        m.empty = False; tris = ptr(me.loop_triangles); tf = ptr(me.loop_triangle_polygons); pos = ptr(me.vertices); cv = ptr(me.loops); m.mode = normals_mode(me)
+        if nt == 0 or 'vol' in lv and not lv['vol']['names']: m.empty = True;      # Cycles builds nothing for a volume whose shader reads no grid
+        if m.empty: tmp and tmp.to_mesh_clear(); return m
+        tris = ptr(me.loop_triangles); tf = ptr(me.loop_triangle_polygons); pos = ptr(me.vertices); cv = ptr(me.loops); m.mode = normals_mode(me)
         idx = np.empty(nt*3, 'u4'); D.hy_tri_index(cv, tris, nt, cp(idx)); m.idx_hash = D.hy_hash(cp(idx), idx.nbytes)
         mat = np.empty(nt, 'u2'); bad = D.hy_tri_mat(tf, attr_ptr(me, 'material_index')[0], nt, len(ms), cp(mat)); bad and log(f'note: {name}: {bad} triangles point to a missing material slot (clamped like Cycles)')
         used = np.unique(mat); m.materials = ms; need = set().union(*[o.mats[ms[int(u)]]['_needs'] for u in used])
@@ -658,6 +690,8 @@ class Exporter:
         bb = np.empty(6, 'f'); D.hy_bounds(pos, nv, cp(bb)); m.bounds = [bb[:3].tolist(), bb[3:].tolist()]
         if any(l[3] == 'Volume' for u in used for l in o.mats[ms[int(u)]]['tree']['links']):   # Generated coordinates inside of a volume, ATTR_STD_GENERATED_TRANSFORM
             z = np.array(me.texspace_size, 'f'); z = np.where(z != 0, .5/np.where(z != 0, z, 1), 0); m.texspace = [z.tolist(), (np.array(me.texspace_location, 'f')*z-.5).tolist()]
+        if 'vol' in lv:
+            q = Mesh(); q.streams = {}; m.grids = o.grid_table(lv['vol'], lambda a: (o.put(q, 'g', a, '', ''), q.streams['g']['offset'])[1])
         o.put(m, 'pos', view(pos, 'f', nv*3), 'f32x3', 'POINT'); o.put(m, 'idx', idx, 'u32x3', 'TRI'); o.put(m, 'mat', mat, 'u16', 'TRI')
         m.disp = [int(u) for u in used if o.mats[ms[int(u)]]['_moves']]
         if m.disp:                                                           # vertices move along the vertex normal, or the normal of the first corner that uses them
@@ -669,6 +703,7 @@ class Exporter:
         for q in sorted(need):
             if q == 'island':
                 v = np.empty(nt, 'f'); D.hy_islands(ptr(me.edges), len(me.edges), nv, cv, tris, nt, cp(v)); o.put(m, 'island', v, 'f32', 'TRI'); continue
+            if q == 'attr:generated' and 'vol' in lv: continue                       # only inside of the volume: a transform, not an attribute
             if q == 'attr:generated': o.put(m, q, o.generated(lv, me), 'f32x3', 'POINT'); continue
             kind, nm = q.split(':', 1)
             if kind in ('uv', 'tan'):
@@ -743,7 +778,7 @@ class Exporter:
             if q is None: raise Stale(f'new mesh {nm}')
             m = Mesh(); m.key = g; m.streams = {}; m.tan = {}; [setattr(m, k, v) for k, v in q.items()]; o.key2mesh[g] = m; ms = [o.material(x) for x in live[g]['slots']]; m.src = [tuple(x) for x in m.src or []]; m.tans = [tuple(x) for x in m.tans or []]
             if [o.mats[i]['name'] for i in ms] != m.mat_names: raise Stale(f'materials of {nm}')
-            if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.texspace = j.get('texspace'); m.dynamic = j['dynamic']; o.meshes.append(m)
+            if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.texspace = j.get('texspace'); m.dynamic = j['dynamic']; m.grids = j.get('grids'); o.meshes.append(m)
         if B: raise Stale(f'missing meshes {sorted(B)[:5]}')
         o.meshes.sort(key=lambda m: m.index)
         def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] != 'VALUE'} for n in m['tree']['nodes']], m['tree']['links']
@@ -758,7 +793,7 @@ class Exporter:
             if not m.dynamic: raise Stale(f'shape of {m.name}')
         o.world = J['world']; o.setup_dynamic(); log(f'attached to the package in {time.time()-t0:.1f}s, {len(o.meshes)} meshes checked')
     def reset(o):
-        o.mats_out = None; o.meshes = []; o.key2mesh = {}; o.mats = []; o.mat_i = {}; o.trees = []; o.quick = None; o.world_tree = None; o.prev = o.prev_frame = None; z = bpy.data.scenes.get('__hayate_cam__')
+        [bpy.data.meshes.remove(r['me']) for r in o.vols.values() if r['me']]; o.vols = {}; o.volbox = {}; o.flows = False; o.mats_out = None; o.meshes = []; o.key2mesh = {}; o.mats = []; o.mat_i = {}; o.trees = []; o.quick = None; o.world_tree = None; o.prev = o.prev_frame = None; z = bpy.data.scenes.get('__hayate_cam__')
         if z: bpy.data.scenes.remove(z)
         for f in ('scene.json', 'export_state.json'): p = os.path.join(o.out, f); os.path.exists(p) and os.remove(p)
 
@@ -797,7 +832,7 @@ class Exporter:
             m.now = h; m.now_frame = o.cur
             if h == m.hash: continue
             d = {n for n, x, y in zip(m.arrays, h, m.hash) if x != y}
-            if d <= {'position', 'custom_normal', 'sharp_edge', 'sharp_face'}: out.append(m)
+            if d <= {'position', 'custom_normal', 'sharp_edge', 'sharp_face', 'grids'}: out.append(m)
             else: raise Unsupported(f'mesh {m.name}: {sorted(d)} changes at frame {o.cur} (only positions and normals may be animated)')
         o.tick('hash_all', t); return out
     def probe_dynamic(o, frames):
@@ -819,7 +854,7 @@ class Exporter:
         if n: log('probe: put back', n, 'objects')
         if o.blurs(): o.set_frame(frames[0])
     def motion_probe(o, f, *S):
-        T, D_ = o.motion_samples(f, *S); o.motion |= bool(T or D_)
+        T, D_ = o.motion_samples(f, *S); o.motion |= bool(T or D_ or o.flows)
         for m in o.meshes: m.dynamic |= m.index in D_
     def setup_dynamic(o):
         _, _, _, live = o.scan(hidden=True)
@@ -842,7 +877,7 @@ class Exporter:
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
         ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
-        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(texspace=m.texspace) if m.texspace else {}), **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
+        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(texspace=m.texspace) if m.texspace else {}), **(dict(move=m.mode) if m.disp else {}), **(dict(grids=m.grids) if m.grids else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world
@@ -976,7 +1011,7 @@ class Exporter:
         own = {}                                                             # meshes that can change their shape: steps, hash of the positions
         for g in live:
             m = o.key2mesh.get(g); st = first.get(g, (0, False))
-            if m is None or m.empty or not st[0] or not st[1]: continue
+            if m is None or m.empty or not st[0] or not st[1] or g[0] == 'vol': continue
             me, tmp = o.open_mesh(live[g]); a = me.attributes.get('velocity')
             if a is not None and a.domain == 'POINT' and a.data_type == 'FLOAT_VECTOR':      # simulations bring their own motion, half a shutter to both sides
                 v = np.empty(m.nv*3, 'f'); a.data.foreach_get('vector', v); p = np.array(view(ptr(me.vertices), 'f', m.nv*3)); v *= .5*sh*r.fps_base/r.fps
@@ -1052,6 +1087,11 @@ class Exporter:
             if m.disp: L.append(('dnrm', displace_normals(me, m.mode, m.tris.ctypes.data, m.dcorner)))
             if m.tan and not o.a.static_tangents:
                 for k, h in m.tan.items(): jobs.append(('hy_tan_eval', h, src, cp(B['tan', k]))); L.append((('tan', k), B['tan', k]))
+            if m.grids is not None:
+                def add_grid(a):
+                    nonlocal off
+                    p = off; bufs.append(a); off += a.nbytes+(-a.nbytes % 16); return p
+                e['grids'] = o.grid_table(o.volbox[me.as_pointer()], add_grid)
             for k, a in L:
                 if isinstance(k, tuple): e.setdefault('tan', {})[k[1]] = off
                 else: e[k] = off
@@ -1059,7 +1099,7 @@ class Exporter:
             out.append(e); tmp and tmp.to_mesh_clear()
         moving = []
         if sh > 0 and o.blurs():
-            t = time.perf_counter(); T, S_ = o.motion_samples(f, full, mi, keys, live); row = np.cumsum(ok)-1; late = [m.name for m in o.meshes if m.index in S_ and not m.dynamic]+['*motion*']*bool((T or S_) and not o.motion)
+            t = time.perf_counter(); T, S_ = o.motion_samples(f, full, mi, keys, live); row = np.cumsum(ok)-1; late = [m.name for m in o.meshes if m.index in S_ and not m.dynamic]+['*motion*']*bool((T or S_ or o.flows) and not o.motion)
             if late: raise LateDynamic(late)
             def add(a):
                 nonlocal off

@@ -107,6 +107,10 @@ class Mat:
                 raise Unsupported(f'{name}/{c}: several links into {d}')
             self.src[c, d] = (a, b)
         self.memo, self.mode = {}, 'surface'
+        self.grids = opt.get('grids', {}).get(name, ())          # attributes that are grids of a volume
+        if self.grids:                                           # a node of its own for every reader, see linear()
+            for i, (k, (a, b)) in enumerate(list(self.src.items())):
+                if self.nodes[a]['type'] == 'ATTRIBUTE': n = dict(self.nodes[a], name='%s#%d' % (a, i)); self.nodes[n['name']] = n; self.src[k] = (n['name'], b)
         self.attrs, self.uvs, self.tangents, self.images, self.values, self.rgb = [], [], [], [], [], []
         self.decls, self.flags, self.etas, self.glass = [], set(), [], []
         self.colors = set()          # values that are colours >= 0 (stored with a shared exponent in the material cache)
@@ -242,6 +246,20 @@ class Mat:
     def generated(self, var):
         if self.mode == 'volume': return self.mk('v', 'Pg', cost=0, reads=('Pg',))            # volume_normalized_position()
         return self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(var), cost=20, reads=('attr',))
+    def grid(self, name): return '%du, Po, %s' % (self.opt['grid_names'].index(name) + 1, str(self.opt['grid_cubic'].get(self.name, False)).lower())
+    def grid_index(self, name): return self.opt['grid_names'].index(name) + 1
+    def linear(self, k):
+        """How Cycles mixes the voxels of a grid for the node k. Where the value is only scaled, shifted and split on its way to an input of a closure it takes one voxel at random: 1 if the closure
+        is proportional to that input, so that the mean of the voxels does the same, 2 if not. Everywhere else it mixes them first, 0. (For colours with alpha this differs: they are divided by it after they are mixed.)"""
+        def one(c, s):
+            n = self.nodes[c]; t, p = n['type'], n['props']; const = lambda i: not self.linked(n, i) and np.all(np.asarray(n['ins'].get(i, 0.0), float) == 1)
+            if t in ('VECT_MATH', 'MATH'): ok = p.get('operation') in ('ADD', 'SUBTRACT', 'MULTIPLY', 'SCALE', 'DIVIDE') and sum(x == c for x, _ in self.src) == 1 and not p.get('use_clamp')
+            elif t in ('SEPARATE_COLOR', 'COMBINE_COLOR', 'SEPXYZ', 'COMBXYZ'): ok = p.get('mode', 'RGB') == 'RGB'
+            elif t == 'GAMMA': ok = const('Gamma')                # Cycles drops the node
+            elif t in ('PRINCIPLED_VOLUME', 'VOLUME_SCATTER', 'VOLUME_ABSORPTION', 'VOLUME_COEFFICIENTS', 'EMISSION'): return 2 if s in ('Absorption Color', 'Temperature', 'Anisotropy', 'IOR', 'Backscatter', 'Alpha', 'Diameter') else 1
+            else: ok = t == 'REROUTE'
+            return self.linear(c) if ok else 0
+        r = [one(c, d) for (c, d), (a, _) in self.src.items() if a == k]; return 0 if 0 in r or not r else max(r)
     def attr(self, name): return self.slot(self.attrs, 'attr:' + name)
     def uv(self, name, var): return self.mk('d', 'hy_uv(c, %du, {0})' % self.slot(self.uvs, 'uv:' + name), self.bary(var), cost=15, reads=('uv',))
 
@@ -721,6 +739,11 @@ class Mat:
         return self.mk('v', 'float3({0}, 0.0f)', self.uv(p['uv_map'], var), cost=0), 'v'
 
     def any_attr(self, n, name, s, var):
+        if self.mode == 'volume' and name in self.grids:
+            how = self.linear(n['name']) and max(self.linear(x['name']) for x in self.nodes.values() if x['type'] == 'ATTRIBUTE' and x['props'].get('attribute_name') == name)      # Cycles makes one node of equal ones: the same voxel
+            q = self.mk('q', 'hy_grid_attr(%s, %du)' % (self.grid(name), how), cost=30, reads=('grid',))
+            if s in ('Fac', 'Alpha'): return self.mk('f', '{0}.w' if s == 'Alpha' else 'hy_average({0}.xyz)', q, cost=1), 'f'
+            return self.mk('v', '{0}.xyz', q, cost=0), 'c' if s == 'Color' else 'v'
         if self.mode == 'volume': return (self.c(0), 'f') if s in ('Fac', 'Alpha') else (self.c([0, 0, 0]), 'c' if s == 'Color' else 'v')      # a point inside is on no face
         i, b = self.attr(name), self.bary(var)
         if s == 'Fac': return self.mk('f', 'hy_attr_f(c, %du, {0})' % i, b, cost=15, reads=('attr',), zero=True, one=True), 'f'
@@ -859,7 +882,7 @@ class Mat:
                 l = self.src.get((n['name'], k))
                 if l: walk(l, x)
         l = self.src.get((o['name'], socket))
-        if l: walk(l, self.c(1))
+        if l: walk(l, self.mk('f', 'hy_gw', cost=0, zero=True, reads=('gw',)) if socket == 'Volume' and self.grids else self.c(1))
         return [(self.nodes[k], w) for k, w in R.items()]
 
     def volume_code(self):
@@ -889,17 +912,24 @@ class Mat:
                 st += [Stmt('v.sigma_t += {0};', (self.add(s, self.splat(self.mul(v('Absorption Coefficients'), w))),)), Stmt('v.emission += {0};', (self.splat(self.mul(v('Emission Coefficients'), w)),))]
             elif t == 'PRINCIPLED_VOLUME':
                 phases += 1
-                st.append(Stmt('hy_vol_principled(v, {0}, {1}, {2}, {3}, {4});', (w, f('Density'), v('Color'), v('Absorption Color'), f('Anisotropy'))))
+                D, C, T = f('Density'), v('Color'), f('Temperature')
+                at = [n['ins'].get(a) if n['ins'].get(a) in self.grids else None for a in ('Density Attribute', 'Color Attribute', 'Temperature Attribute')]
+                if at[0]: D = self.mul(self.maxv(D, 0), self.mk('f', 'hy_grid_f(%s)' % self.grid(at[0]), cost=20, reads=('gw',)))
+                if at[1]: C = self.mul(C, self.mk('v', 'hy_grid_rgb(%s)' % self.grid(at[1]), cost=20, reads=('gw',)))
+                if at[2]: T = self.mul(T, self.maxv(self.mk('f', 'hy_grid_pick(%s)' % self.grid(at[2]), cost=20, reads=('gw',)), 0))
+                st.append(Stmt('hy_vol_principled(v, {0}, {1}, {2}, {3}, {4});', (w, D, C, v('Absorption Color'), f('Anisotropy'))))
                 e, b = f('Emission Strength'), f('Blackbody Intensity')
                 if not self.isv(e, 0): st.append(Stmt('v.emission += {0};', (self.splat(self.mul(v('Emission Color'), self.mul(self.maxv(e, 0), w))),)))
-                if not self.isv(b, 0): st.append(Stmt('v.emission += hy_vol_glow({0}, {1}, {2}) * {3};', (b, f('Temperature'), v('Blackbody Tint'), w)))
+                if not self.isv(b, 0): st.append(Stmt('v.emission += hy_vol_glow({0}, {1}, {2}) * {3};', (b, T, v('Blackbody Tint'), w)))
             elif t == 'EMISSION': st.append(Stmt('v.emission += {0};', (self.splat(self.mul(self.mul(v('Color'), f('Strength')), w)),)))
             else: self.bad(n, 'shader node in the volume is not supported')
         used = set().union(*(x.reads for s in st for x in reach(s.args))) if st else set()
-        if used - {'vis', 'particle', 'P', 'Po', 'Pg', 'img'}: raise Unsupported(f'material "{self.name}": input of the volume ({", ".join(sorted(used - {"vis", "particle", "P", "Po", "Pg", "img"}))})')
+        ok = {'vis', 'particle', 'P', 'Po', 'Pg', 'img', 'grid', 'gw'}
+        if used - ok: raise Unsupported(f'material "{self.name}": input of the volume ({", ".join(sorted(used - ok))})')
         body = emit(self.ir, st)
+        if self.grids: body = '  const float hy_gw = hy_grid_weight(c, Po);\n  if (!(hy_gw > 0.0f)) return;\n' + ('  hy_grid_move(%du, c, Po, Pg);\n' % self.grid_index('*velocity') if '*velocity' in self.grids else '') + body
         self.ir, self.memo, self.mode, self.flags, self.attrs, self.uvs, self.tangents = saved
-        return body, phases, 'vis' in used, used & {'P', 'Po', 'Pg'}
+        return body, phases, 'vis' in used, used & {'P', 'Po', 'Pg', 'grid', 'gw'}
 
     def zero_in(self, n, name):
         """The feature is off: unlinked and exactly 0."""
@@ -1388,7 +1418,7 @@ def compile_one(index, name, tree, opt):
     nd = len(m.decls)
     vol = m.volume_code()
     if vol:                                                      # its tables go to volume_mat.hlsli
-        volume = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls) if i >= nd or 'hy_ramp%d(' % i in vol[0]) + 'void hy_volume_%d(ShadeCtx c, float3 Po, float3 Pg, inout HyVolume v)\n{\n%s}\n' % (index, vol[0])
+        volume = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls) if i >= nd or 'hy_ramp%d(' % i in vol[0]) + 'template<typename V> void hy_volume_%d(ShadeCtx c, float3 Po, float3 Pg, inout V v)\n{\n%s}\n' % (index, vol[0])
         volume = volume.replace('hy_ramp', 'hy_vol%d_ramp' % index)
         check_tables(m.decls, f'material "{name}"')
         del m.decls[nd:]
@@ -1451,7 +1481,7 @@ def compile_one(index, name, tree, opt):
                 uses_ao='ao' in m.flags, subsurface='sss' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, displaces=bool(move), max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
-    if vol: meta['volume'] = dict(phases=vol[1], by_ray=vol[2], varies=bool(vol[3]), generated='Pg' in vol[3], emits='v.emission' in vol[0] or 'hy_vol_glow' in vol[0], own=bool(re.search(r'\bc\.(P|o2w|w2o|obj_\w+|particle|inst)\b|hy_inst_attr|hy_\w*particle\w*\(c', vol[0])), surface=m.linked(m.output(), 'Surface'), code=volume)
+    if vol: meta['volume'] = dict(phases=vol[1], by_ray=vol[2], varies=bool(vol[3]) or bool(m.grids), grids=[opt['grid_names'].index(x) for x in m.grids if x != '*velocity'], moves='*velocity' in m.grids, exact='*velocity' not in m.grids and vol[3] == {'gw'} and vol[0].count('hy_grid_f(') == 1 and 'hy_grid_rgb' not in vol[0] and not opt['grid_cubic'].get(name), generated='Pg' in vol[3], emits='v.emission' in vol[0] or 'hy_vol_glow' in vol[0], own=bool(re.search(r'\bc\.(P|o2w|w2o|obj_\w+|particle|inst)\b|hy_inst_attr|hy_\w*particle\w*\(c', vol[0])), surface=m.linked(m.output(), 'Surface'), code=volume)
     if cut:
         meta['cut_table_bytes'] = cut_bytes
         ren = lambda s: s.replace('hy_ramp', 'hy_cut%d_ramp' % index)
@@ -1528,6 +1558,8 @@ def load(path):
                    bump_correction={m['name']: int(m.get('use_bump_map_correction', True)) for m in j['materials']})
         opt['displacement'] = {m['name']: m['displacement'] for m in j['materials'] if m.get('displacement', 'BUMP') != 'BUMP'}
         opt['displaced'] = {j['materials'][i]['name'] for x in j.get('meshes', []) if 'move' in x for i in x['materials']}      # on a mesh whose vertices move
+        opt['grids'] = {m['name']: m['grids'] for m in j['materials'] if m.get('grids')}; opt['grid_names'] = sorted(set().union(*opt['grids'].values()))      # materials of volumes that bring grids
+        opt['grid_cubic'] = {m['name']: m.get('cycles', {}).get('volume_interpolation') == 'CUBIC' for m in j['materials']}
         if r.get('rgb_to_y'): opt['rgb_to_y'] = r['rgb_to_y']
     return mats, opt
 
@@ -1570,14 +1602,14 @@ def build(src, out, only=None, quiet=False, batch=True):
     s += '  return true;\n}\n#endif\n'
     write(os.path.join(out, 'cutout.hlsli'), s)
     if vols:
-        s = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py: volumes. */\n#ifndef HAYATE_VOLUME_MAT_HLSLI\n#define HAYATE_VOLUME_MAT_HLSLI\n#include "nodes.hlsli"\n#include "volume.hlsli"\n\n'
+        s = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py: volumes. */\n#ifndef HAYATE_VOLUME_MAT_HLSLI\n#define HAYATE_VOLUME_MAT_HLSLI\n#include "nodes.hlsli"\n#include "volume.hlsli"\n%s\n' % ('#define HY_GRIDS 1\n#include "grids.hlsli"\n' if opt.get('grid_names') else '')
         vary = {m['index'] for m in metas if m.get('volume', {}).get('varies')}
         s += '\n'.join(c for _, c in vols) + '\n/* Adds what the volume of a material absorbs, scatters and emits at c.P. Needs the transforms and object data of c. Po, Pg: the point in object space and in Generated coordinates.\n * One function for the volumes that are the same everywhere, one for those that vary in space. */\n'
         for nm, pick in ('even', lambda i: i not in vary), ('vary', lambda i: i in vary):
-            s += 'void hy_volume_%s(uint mat, ShadeCtx c, float3 Po, float3 Pg, inout HyVolume v)\n{\n  switch (mat) {\n' % nm + ''.join('    case %du: hy_volume_%d(c, Po, Pg, v); break;\n' % (i, i) for i, _ in vols if pick(i)) + '    default: break;\n  }\n}\n'
+            s += 'template<typename V> void hy_volume_%s(uint mat, ShadeCtx c, float3 Po, float3 Pg, inout V v)\n{\n  switch (mat) {\n' % nm + ''.join('    case %du: hy_volume_%d(c, Po, Pg, v); break;\n' % (i, i) for i, _ in vols if pick(i)) + '    default: break;\n  }\n}\n'
         s += '#endif\n'
         write(os.path.join(out, 'volume_mat.hlsli'), s)
-    J = dict(version=1, materials=metas, values=opt['values'], shared=share(units, metas, out, lib))
+    J = dict(version=1, materials=metas, **(dict(grids=opt['grid_names']) if opt.get('grid_names') else {}), values=opt['values'], shared=share(units, metas, out, lib))
     if opt.get('image_names') is not None: J['probe_image_names'] = opt['image_names']
     write(os.path.join(out, 'materials_meta.json'), json.dumps(J, indent=1, ensure_ascii=False))
     if not quiet: print('%d materials, %d cutouts, %.1f s -> %s' % (len(metas), len(cuts), time.time() - t0, out))

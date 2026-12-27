@@ -16,12 +16,19 @@
 
 struct HyPhase { uint type; float w; float a, b, c; };   /* w: sample weight. a, b, c: HG g; Draine g, alpha; Fournier-Forand IOR, v, coefficient */
 struct HyVolume { float3 sigma_t, sigma_s, emission; uint n; HyPhase ph[HY_MAX_PHASES]; };
+struct HyCoef { float3 sigma_t, sigma_s, emission; };    /* the same without the phase functions, for points where nothing is scattered: that array is slow on a GPU. Functions with V take both */
 
 void hy_volume_init(out HyVolume v)
 {
   v = (HyVolume)0;
 }
+void hy_volume_init(out HyCoef v) { v = (HyCoef)0; }
 
+void hy_vol_phase(inout HyCoef v, uint type, float3 weight, float a, float b, float c)
+{
+  weight = max(weight, 0.0f);
+  if ((weight.x + weight.y + weight.z) * (1.0f / 3.0f) > 0.0f) v.sigma_s += weight;
+}
 /* closures with the same phase function are merged, as in volume_shader_merge_closures() */
 void hy_vol_phase(inout HyVolume v, uint type, float3 weight, float a, float b, float c)
 {
@@ -38,19 +45,19 @@ void hy_vol_phase(inout HyVolume v, uint type, float3 weight, float a, float b, 
 }
 
 float hy_clamp_g(float g) { return clamp(g, -0.999f, 0.999f); }
-void hy_vol_hg(inout HyVolume v, float3 w, float g) { hy_vol_phase(v, HY_PHASE_HG, w, hy_clamp_g(g), 0.0f, 0.0f); }
-void hy_vol_rayleigh(inout HyVolume v, float3 w) { hy_vol_phase(v, HY_PHASE_RAYLEIGH, w, 0.0f, 0.0f, 0.0f); }
-void hy_vol_draine(inout HyVolume v, float3 w, float g, float alpha) { hy_vol_phase(v, HY_PHASE_DRAINE, w, hy_clamp_g(g), alpha, 0.0f); }
+template<typename V> void hy_vol_hg(inout V v, float3 w, float g) { hy_vol_phase(v, HY_PHASE_HG, w, hy_clamp_g(g), 0.0f, 0.0f); }
+template<typename V> void hy_vol_rayleigh(inout V v, float3 w) { hy_vol_phase(v, HY_PHASE_RAYLEIGH, w, 0.0f, 0.0f, 0.0f); }
+template<typename V> void hy_vol_draine(inout V v, float3 w, float g, float alpha) { hy_vol_phase(v, HY_PHASE_DRAINE, w, hy_clamp_g(g), alpha, 0.0f); }
 
 float hy_ff_delta(float n, float s2) { return 4.0f * s2 / (3.0f * (n - 1.0f) * (n - 1.0f)); }
-void hy_vol_ff(inout HyVolume v, float3 w, float ior, float B)
+template<typename V> void hy_vol_ff(inout V v, float3 w, float ior, float B)
 {
   B = min(abs(B), 0.5f - 1e-3f); ior = max(ior, 1.0f + 1e-3f);   /* no delta function */
   const float d90 = hy_ff_delta(ior, 0.5f), d180 = hy_ff_delta(ior, 1.0f), e = -log(2.0f * B * (d90 - 1.0f) + 1.0f) / log(d90);
   hy_vol_phase(v, HY_PHASE_FF, w, ior, e, (pow(d180, -e) - 1.0f) / (d180 - 1.0f));
 }
 /* water droplets: mixture of Henyey-Greenstein and Draine, phase_mie_fitted_parameters() */
-void hy_vol_mie(inout HyVolume v, float3 weight, float d)
+template<typename V> void hy_vol_mie(inout V v, float3 weight, float d)
 {
   float g, gd, alpha, w;
   d = max(d, 0.0f);
@@ -78,7 +85,7 @@ void hy_vol_mie(inout HyVolume v, float3 weight, float d)
 
 /* ---- nodes: svm_node_closure_volume(), svm_node_principled_volume(), svm_node_volume_coefficients() */
 float3 hy_vol_absorption_weight(float3 color) { return 1.0f - color; }
-void hy_vol_principled(inout HyVolume v, float weight, float density, float3 color, float3 absorption_color, float g)
+template<typename V> void hy_vol_principled(inout V v, float weight, float density, float3 color, float3 absorption_color, float g)
 {
   density = weight * max(density, 0.0f);
   if (!(density > 0.0f)) return;

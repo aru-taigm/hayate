@@ -77,6 +77,7 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - Point, spot, area (square, rectangle, disk, ellipse, spread) and sun lamps, up to 256 per frame: size, soft falloff, colour, temperature, exposure, animation, instances, ray visibility, max bounces, cast shadow and multiple importance switches. Lamp nodes: an Emission shader with constant colour and strength, Blackbody included
 - Principled BSDF (base, metallic, specular, coat, sheen, anisotropy, subsurface, emission, alpha, transmission, thin wall), Glass, Refraction, Diffuse, Glossy (GGX, Beckmann, anisotropic), Metallic (F82 and physical conductor), Sheen (microfiber), Translucent, Transparent, Emission, Mix and Add Shader, Subsurface Scattering (Random Walk, Skin, Legacy and Christensen-Burley)
 - Volumes in objects and in the world (fog, haze, murky glass and water), also overlapping, nested and with the camera inside: Volume Scatter with all phase functions, Volume Absorption, Principled Volume, Volume Coefficients, emission and blackbody. Inside objects the density can vary (noise and other textures)
+- Smoke and fire simulations, OpenVDB files and sequences, volumes made by geometry nodes; also with motion blur, by the velocity that they bring
 - Ray visibility of objects (camera, diffuse, glossy, transmission, shadow) and of the world for the camera; worlds that differ per kind of ray (the `Is ... Ray` outputs of Light Path)
 - Textures: Image, Noise, Voronoi, White Noise, Wave, Gradient, Checker, Brick, Magic. Bump, Normal Map, Bevel, Ambient Occlusion, and the usual maths, colour, ramp, attribute and geometry nodes
 - RGB, Vector and Float Curves, Blackbody, Wavelength, Vector Rotate, Vector Transform, Normal, Tangent, Wireframe, Radial Tiling, Particle Info (Index and Random)
@@ -88,7 +89,7 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 
 - Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame.
 - Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
-- Smoke simulations and VDB files, a volume of the world that varies in space, volumes that move inside the shutter, shadow caustics, thin film, the Ashikhmin variants of Glossy and Sheen
+- A volume of the world that varies in space, VDB level sets, shadow caustics, thin film, the Ashikhmin variants of Glossy and Sheen
 - Hair, point clouds, shadow catchers, light linking
 - Gabor Texture, IES Texture, the other outputs of Particle Info
 - Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, animated worlds, UDIM and video textures
@@ -101,7 +102,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds thirty small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (555 node setups against Cycles) and [export](export/README.md).
+This builds 32 small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (555 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 

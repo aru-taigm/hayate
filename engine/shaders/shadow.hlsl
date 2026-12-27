@@ -12,8 +12,14 @@
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], q = ResourceDescriptorHeap[U_SQUEUE];
+#if HY_VOLUME && ENTRY == 1
+  RWStructuredBuffer<uint> vq = ResourceDescriptorHeap[U_VOLQ]; const uint at = queue_index(id); if (at >= cnt[CNT_VOLQ]) return;
+  uint slot = vq[at];
+#else
   const uint at = queue_index(id); if (at >= cnt[CNT_SHADOW]) return;
-  uint slot = q[at]; RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec s = sb[slot];
+  uint slot = q[at];
+#endif
+  RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec s = sb[slot];
 #if HY_VOLUME
   const uint rec = slot; const bool of_volume = rec >= F.nslots; slot = rec % F.nslots;
 #endif
@@ -23,6 +29,13 @@ void main(uint3 id : SV_DispatchThreadID) {
 #else
   int bounce = int(s.pad);
 #endif
+#if HY_VOLUME && ENTRY == 1
+  const bool blocked = false; uint mat = 0; HitRec h; h.t = HY_FLT_MAX; h.u = h.v = 0; h.inst = h.prim = 0;
+  if (F.has_semi) { RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; h = hb[rec]; }
+#if HY_MOTION
+  { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
+#endif
+#else
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
   RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq; rq.TraceRayInline(as, 0, HY_VIS_SHADOW, d);
   HitRec h; h.t = HY_FLT_MAX; h.u = h.v = 0; h.inst = h.prim = 0; uint mat = 0;
@@ -38,6 +51,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     else if (k == 2 && t < h.t) { h.t = t; h.inst = rq.CandidateInstanceID(); h.prim = rq.CandidatePrimitiveIndex(); float2 b = rq.CandidateTriangleBarycentrics(); h.u = b.x; h.v = b.y; mat = m; }
   }
   bool blocked = rq.CommittedStatus() != COMMITTED_NOTHING;
+#endif
 #if HY_VOLUME
   RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; const uint bit = of_volume ? KEY_NOWAIT2 : KEY_NOWAIT; uint was; bool on = !blocked;
   [branch] if (on) {
@@ -45,8 +59,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_VARY
     vt_seed(rec, pr[slot].sample * 64u + uint(bounce), asuint(s.D.x) ^ asuint(s.P.y));
 #endif
-    VStack st = vs_load(F.nslots + rec); s.L *= vol_transmittance(s.P, s.D, s.tmin, min(h.t, d.TMax), r, st); on = max3(s.L) > 0.0f;
+    VStack st = vs_load(F.nslots + rec);
+#if ENTRY == 0
+    vx_find(s.P, s.D, s.tmin, min(h.t, d.TMax), r.vis);
+    if (vx_n > 0 || st.e[0] != VS_NONE) { if (F.has_semi) { RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; hb[rec] = h; } vol_queue(rec); return; }
+#else
+    if (h.t < HY_FLT_MAX) { StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND]; g_mesh = mb[ib[h.inst].mesh]; mat = bb[g_mesh.bind + tri_slot(h.prim)].x; }
+    s.L *= vol_transmittance(s.P, s.D, s.tmin, min(h.t, d.TMax), r, st); on = max3(s.L) > 0.0f;
     if (on && h.t < HY_FLT_MAX) { sb[rec].L = s.L; vs_store(F.nslots + rec, st); }
+#endif
   }
   if (F.has_semi && (!on || h.t == HY_FLT_MAX)) InterlockedOr(key[slot], bit, was);   // done: free the slot
   if (!on) return;
