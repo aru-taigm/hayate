@@ -113,6 +113,11 @@ Compiled only with `HY_LAMPS=1` (package has lamps), so other scenes keep their 
 - The bump shadowing term is applied to translucent lobes when they are evaluated, not when they are sampled. Only the MIS mix gives the value Cycles converges to.
 - Colour ramps are tables of 257 entries. Color Attribute nodes have no bump derivative, Attribute nodes do.
 
+## Closures
+- The layers of the Principled BSDF (sheen, then coat) also attenuate emission, so emission of a coated or sheened material depends on the view direction.
+- Features are compiled in only where a material uses them (`HY_SHEEN`, `HY_ANISOTROPIC`); Beckmann is a bit of the closure type.
+- The unlinked Coat Normal is the shading normal, not the bumped Normal of the base.
+
 ## Known differences
 - Lamps: chosen differently from Cycles' light tree, so the noise differs (same mean). A lamp hit does not count as a transparent bounce. From inside a sphere lamp all directions are sampled, not the hemisphere around the normal. Lamps do not appear in the denoiser features. Motion of lamps inside the shutter is not drawn.
 - A bias of +.1 to +.4 % in mean colour remains in dark foliage. Its cause is unknown. It is below the noise of a normal render.

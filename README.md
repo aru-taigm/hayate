@@ -75,14 +75,14 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 
 - Meshes, instances, deforming meshes with constant topology, cameras with depth of field and motion blur, sky and image environments with a sun disc
 - Point, spot, area (square, rectangle, disk, ellipse, spread) and sun lamps, up to 256 per frame: size, soft falloff, colour, temperature, exposure, animation, instances, ray visibility, max bounces, cast shadow and multiple importance switches. Lamp nodes: an Emission shader with constant colour and strength, Blackbody included
-- Principled BSDF (base, metallic, specular, emission, alpha), Diffuse, Glossy, Translucent, Transparent, Emission, Mix and Add Shader
+- Principled BSDF (base, metallic, specular, coat, sheen, anisotropy, emission, alpha), Diffuse, Glossy (GGX, Beckmann, anisotropic), Metallic (F82 and physical conductor), Sheen (microfiber), Translucent, Transparent, Emission, Mix and Add Shader
 - Textures: Image, Noise, Voronoi (2D, 3D), White Noise, Wave, Gradient, Checker. Bump, Normal Map, Bevel, Ambient Occlusion, and the usual maths, colour, ramp, attribute and geometry nodes
 
 ## What does not work yet
 
 - Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame. Motion blur of lamps
 - Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
-- Glass and transmission, subsurface scattering, volumes, coat, sheen, anisotropy
+- Glass and transmission, subsurface scattering, volumes, thin film, the Ashikhmin variants of Glossy and Sheen
 - Hair, point clouds, displacement, shadow catchers, light linking
 - Motion blur of objects (only the camera), animated worlds, UDIM and video textures
 - Viewport rendering

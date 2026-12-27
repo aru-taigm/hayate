@@ -152,7 +152,34 @@ def bigfloor():
     obj(s, 'floor', prim('plane', size=800), mat=f); obj(s, 'slope', prim('plane', size=8000), loc=(3000, 2500, 40), rot=(.013, -.012, .3), mat=f)
     q = M('ball'); me = prim('uv_sphere', radius=1, segments=48, ring_count=24); shade(me, True); obj(s, 'ball', me, (0, 0, 1), mat=q.end(q.pbr(Base_Color=(.5, .3, .2, 1), Roughness=.4).outputs[0]))
     return [1]
-S = dict(bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def coat_sheen():
+    """Coat, sheen, anisotropy, the Metallic node and Beckmann: balls on a floor with a textured coat."""
+    s = reset(320, 240); cam(s, (0, -7.4, 4.6), (0, .1, .35), 42)
+    def noise(q, scale, lo=0., hi=1.):
+        t = q.n('TexNoise', {'Vector': q.n('NewGeometry').outputs['Position'], 'Scale': scale, 'Detail': 2.}); r = q.n('MapRange', {'Value': t.outputs['Fac'], 'From Min': .4, 'From Max': .6, 'To Min': lo, 'To Max': hi}); return r.outputs[0]
+    def bump(q, scale, d): return q.n('Bump', {'Height': noise(q, scale), 'Distance': d}).outputs[0]
+    g = M('ground'); obj(s, 'plane', prim('plane', size=30), mat=g.end(g.pbr(Base_Color=(.3, .28, .26, 1), Roughness=.7, Coat_Weight=noise(g, 1.3), Coat_Roughness=noise(g, 2.1, .02, .4)).outputs[0]))
+    node = lambda t, ins, **k: lambda q: q.n(t, {a: (v(q) if callable(v) else v) for a, v in ins.items()}, **k)
+    pbr = lambda **k: node('BsdfPrincipled', {a.replace('_', ' '): v for a, v in k.items()})
+    E = dict(Emission_Color=(.2, .5, .9, 1), Emission_Strength=.5)
+    around_z = lambda q: q.n('VectorMath', {0: q.n('NewGeometry').outputs['Normal'], 1: (.3, 0, 1)}, operation='CROSS_PRODUCT').outputs[0]
+    balls = (
+        pbr(Base_Color=(.5, .03, .02, 1), Roughness=.5, Metallic=.5, Coat_Weight=1., Coat_Roughness=.05),
+        pbr(Base_Color=(.8, .6, .3, 1), Roughness=.4, Metallic=1., Coat_Weight=1., Coat_Roughness=.2, Coat_IOR=2., Coat_Tint=(.4, .8, .6, 1)),
+        pbr(Base_Color=(.05, .2, .5, 1), Roughness=.4, Coat_Weight=lambda q: noise(q, 3.), Coat_Roughness=.15, Coat_Normal=lambda q: bump(q, 7., .08)),
+        pbr(Base_Color=(.25, .04, .3, 1), Roughness=.8, Sheen_Weight=lambda q: noise(q, 3.), Sheen_Roughness=.3, Sheen_Tint=(.9, .7, 1, 1)),
+        node('BsdfSheen', {'Color': (.7, .5, .3, 1), 'Roughness': lambda q: noise(q, 4., .2, .8)}, distribution='MICROFIBER'),
+        pbr(Base_Color=(.3, .3, .3, 1), Roughness=.5, Sheen_Weight=1., Sheen_Roughness=.4, Coat_Weight=.7, Coat_Tint=(.9, .5, .4, 1), Coat_Normal=lambda q: bump(q, 5., .08), **E),
+        pbr(Base_Color=(.9, .7, .4, 1), Roughness=.35, Metallic=1., Anisotropic=.9, Anisotropic_Rotation=lambda q: noise(q, 2., 0., .5)),
+        node('BsdfAnisotropic', {'Color': (.7, .75, .8, 1), 'Roughness': .35, 'Anisotropy': -.7, 'Tangent': around_z}, distribution='MULTI_GGX'),
+        node('BsdfMetallic', {'Base Color': (.9, .5, .3, 1), 'Edge Tint': (.9, .8, .6, 1), 'Roughness': .35, 'Anisotropy': .8, 'Rotation': .25}, fresnel_type='F82', distribution='MULTI_GGX'),
+        node('BsdfMetallic', {'IOR': (.3, .9, 1.4), 'Extinction': (3., 2.4, 1.9), 'Roughness': .4}, fresnel_type='PHYSICAL_CONDUCTOR', distribution='BECKMANN'),
+        node('BsdfAnisotropic', {'Color': (.3, .7, .4, 1), 'Roughness': .3}, distribution='BECKMANN'))
+    me = prim('uv_sphere', radius=.55, segments=48, ring_count=24); shade(me, True)
+    for i, f in enumerate(balls):
+        row = i//4; q = M(f'ball{i:02d}'); b = me.copy(); obj(s, f'ball{i:02d}', b, ((i % 4-1.5)*1.3+(.0 if row < 2 else .65), (1-row)*1.35, .55), mat=q.end(f(q).outputs[0]))
+    return [1]
+S = dict(coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
