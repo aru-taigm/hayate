@@ -24,6 +24,7 @@ static const uint hy_cl_types[HY_MAX_CLOSURES] = {HY_CL_TYPES};
 #endif
 
 bool hy_cl_is_ggx(uint type) { return type >= HY_CL_GGX; }
+/* Sheen lies in this range, as in Cycles (bump shadowing, lamp visibility). */
 bool hy_cl_is_diffuse(uint type) { return type >= HY_CL_DIFFUSE && type <= HY_CL_TRANSLUCENT; }
 
 /* ---- closure/bsdf_util.h -------------------------------------------------- */
@@ -474,6 +475,88 @@ float3 hy_under_coat(ShadeCtx c, float3 weight, float coat, float rough, float e
   return weight;
 }
 
+#ifdef HY_SHEEN
+/* ---- closure/bsdf_sheen.h -------------------------------------------------------------- */
+
+float hy_sheen_ltc(uint table, float rough, float mu)
+{
+  const float2 p = saturate(float2(mu, rough)) * 31.0f;
+  const uint2 i = min((uint2)p, 31u);
+  const uint2 n = min(i + 1u, 31u);
+  const float2 t = p - (float2)i;
+  const uint o = table * 1024u;
+  const float a = hy_mix(hy_sheen_ltc_table[o + i.y * 32u + i.x], hy_sheen_ltc_table[o + i.y * 32u + n.x], t.x);
+  const float b = hy_mix(hy_sheen_ltc_table[o + n.y * 32u + i.x], hy_sheen_ltc_table[o + n.y * 32u + n.x], t.x);
+  return hy_mix(a, b, t.y);
+}
+/* cl.fb.xy: the transform. */
+void hy_setup_sheen(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float roughness)
+{
+  if (!hy_bsdf_alloc(cl, weight)) {
+    return;
+  }
+  cl.N = N;
+  const float rough = clamp(roughness, 1e-3f, 1.0f);
+  const float mu = dot(N, c.I);
+  const float a = hy_sheen_ltc(0u, rough, mu);
+  const float albedo = hy_sheen_ltc(2u, rough, mu);
+  if (abs(a) < 1e-5f || albedo < 1e-5f) {
+    cl.weight = 0.0f;
+    cl.sample_weight = 0.0f;
+    return;
+  }
+  cl.weight *= albedo;
+  cl.sample_weight *= albedo;
+  cl.fb = float3(a, hy_sheen_ltc(1u, rough, mu), 0.0f);
+}
+/* The weight below the Principled sheen. */
+float3 hy_under_sheen(ShadeCtx c, float3 weight, float sheen, float3 tint, float rough, float3 N)
+{
+  if (!(sheen > HY_CLOSURE_WEIGHT_CUTOFF)) {
+    return weight;
+  }
+  Closure cl;
+  hy_closure_init(cl);
+  hy_setup_sheen(cl, c, sheen * tint * weight, N, rough);
+  return (cl.sample_weight > 0.0f) ? hy_layering_weight(cl.weight, weight) : weight;
+}
+/* make_orthonormals_safe_tangent(N, wi) */
+void hy_sheen_frame(float3 N, float3 I, out float3 T, out float3 B)
+{
+  B = cross(N, I);
+  const float len = length(B);
+  if (len > 0.0f) {
+    B /= len;
+    T = cross(B, N);
+  }
+  else {
+    hy_make_orthonormals(N, T, B);
+  }
+}
+float hy_sheen_value(Closure cl, float3 local_O)
+{
+  const float a = cl.fb.x, b = cl.fb.y;
+  const float len_sq = hy_sqr(a * local_O.x + b * local_O.z) + hy_sqr(a * local_O.y) + hy_sqr(local_O.z);
+  return HY_1_PI * max(local_O.z, 0.0f) * hy_sqr(a / len_sq);
+}
+float hy_sheen_eval(Closure cl, float3 I, float3 wo)
+{
+  float3 T, B;
+  hy_sheen_frame(cl.N, I, T, B);
+  return hy_sheen_value(cl, float3(dot(wo, T), dot(wo, B), dot(wo, cl.N)));
+}
+float3 hy_sheen_sample(Closure cl, float3 I, float2 u, out float pdf)
+{
+  float3 T, B;
+  hy_sheen_frame(cl.N, I, T, B);
+  const float2 d = hy_sample_uniform_disk(u);
+  const float z = sqrt(max(1.0f - dot(d, d), 0.0f));
+  const float3 l = normalize(float3(d.x - z * cl.fb.y, d.y, z * cl.fb.x));
+  pdf = hy_sheen_value(cl, l);
+  return l.x * T + l.y * B + l.z * cl.N;
+}
+#endif
+
 /* ---- closure/bsdf.h: evaluation -------------------------------------------------------------------- */
 
 /* bump_shadowing_term() */
@@ -521,6 +604,12 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
     pdf = max(-dot(cl.N, wo), 0.0f) * HY_1_PI;
     f = (float3)pdf;
   }
+#ifdef HY_SHEEN
+  else if (type == HY_CL_SHEEN) {
+    pdf = hy_sheen_eval(cl, c.I, wo);
+    f = (float3)pdf;
+  }
+#endif
   else if (type == HY_CL_OREN_NAYAR) {
     const float cosNO = dot(cl.N, wo);
     if (cosNO > 0.0f) {
@@ -661,6 +750,18 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       bump = hy_bump_shadowing(HY_CL_GGX, c, cl.N, wi, false);
       sampled_rough = cl.alpha * cl.alpha;
     }
+#ifdef HY_SHEEN
+    else if (type == HY_CL_SHEEN) {
+      wi = hy_sheen_sample(cl, c.I, u.xy, p);
+      if (!(dot(c.Ng, wi) > 0.0f)) {
+        return false;
+      }
+      f = (float3)p;
+      label = HY_LABEL_DIFFUSE | HY_LABEL_REFLECT;
+      bump = hy_bump_shadowing(HY_CL_DIFFUSE, c, cl.N, wi, false);
+      sampled_rough = 1.0f;
+    }
+#endif
     else {
       const bool transmit = (type == HY_CL_TRANSLUCENT);
       wi = hy_sample_cos_hemisphere(transmit ? -cl.N : cl.N, u.xy, p);

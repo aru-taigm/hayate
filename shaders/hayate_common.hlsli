@@ -48,10 +48,11 @@
 #define HY_CL_NONE         0u
 #define HY_CL_DIFFUSE      1u
 #define HY_CL_OREN_NAYAR   2u
-#define HY_CL_TRANSLUCENT  3u
-#define HY_CL_GGX          4u  /* GGX reflection, generalized Schlick with exponent < 0 (Principled specular) */
-#define HY_CL_GGX_F82      5u  /* GGX reflection, F82 tint (Principled metallic, Metallic BSDF) */
-#define HY_CL_GGX_PLAIN    6u  /* GGX reflection, no Fresnel (Glossy BSDF) */
+#define HY_CL_SHEEN        3u  /* microfiber sheen (linearly transformed cosines) */
+#define HY_CL_TRANSLUCENT  4u
+#define HY_CL_GGX          5u  /* GGX reflection, generalized Schlick with exponent < 0 (Principled specular) */
+#define HY_CL_GGX_F82      6u  /* GGX reflection, F82 tint (Principled metallic, Metallic BSDF) */
+#define HY_CL_GGX_PLAIN    7u  /* GGX reflection, no Fresnel (Glossy BSDF) */
 
 /* ---- Per material settings -------------------------------------------- */
 /* The generated material file defines these before including closures.hlsli:

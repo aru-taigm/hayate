@@ -66,6 +66,15 @@ case('coat bump', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=1.,
 case('coat over bumped base', lambda b: PR(b, Base_Color=base, Roughness=.3, Metallic=.5, Coat_Weight=1., Coat_Roughness=.15, Normal=nz(b, .3), **E))
 case('coat textured', lambda b: PR(b, Base_Color=base, Roughness=.45, Coat_Weight=b.xyz(0), Coat_Roughness=b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(2)}), 'Fac'), Coat_IOR=b.o(b.n('ShaderNodeMath', {0: b.xyz(0, .3), 1: 1.6}, operation='ADD')), Coat_Tint=b.rgb(1), **E))
 case('coat GGX alpha', lambda b: PR(b, Base_Color=base, Roughness=.5, Coat_Weight=.8, distribution='GGX'))
+SH = lambda b, **k: b.o(b.n('ShaderNodeBsdfSheen', dict({'Color': base}, **k), distribution='MICROFIBER'))
+for r in (.1, .5, 1.):
+    case(f'sheen bsdf {r}', lambda b, r=r: SH(b, Roughness=r))
+case('sheen bsdf bump', lambda b: SH(b, Roughness=.4, Normal=nz(b, .3)))
+case('sheen principled', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1.))
+case('sheen metal tint', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=1., Sheen_Weight=.7, Sheen_Tint=(.3, .9, .5, 1), Sheen_Roughness=.2))
+case('sheen under coat emission', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1., Sheen_Roughness=.3, Coat_Weight=.6, Coat_Normal=nz(b, .3), **E))
+case('sheen emission bump', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1., Normal=nz(b, .3), **E))
+case('sheen textured', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=b.xyz(0), Sheen_Roughness=b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(2)}), 'Fac'), Sheen_Tint=b.rgb(1), **E))
 if os.environ.get('BSDF_TEST'): C = [c for c in C if os.environ['BSDF_TEST'] in c[0]]
 
 s, ob, cam = scene(); ob.scale = (1, 1, 1); vl = s.view_layers[0]; vl.cycles.denoising_store_passes = True; s.cycles.light_sampling_threshold = 0; s.cycles.caustics_reflective = True; s.cycles.blur_glossy = 0.; s.cycles.sample_clamp_indirect = 0

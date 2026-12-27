@@ -705,6 +705,11 @@ class Mat:
                     N, r, col = self.norm(n), i('Roughness', 'f'), i('Color', 'v')
                     if self.isv(r, 0): body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('DIFFUSE'), (self.mul(col, w), N))]
                     else: body = [Stmt('hy_setup_oren_nayar(s.cl[%d], c, {0}, {1}, {2}, {3});' % self.new_slot('OREN_NAYAR'), (self.mul(col, w), N, r, col), 40)]
+            elif t == 'BSDF_SHEEN':
+                if p['distribution'] != 'MICROFIBER': self.bad(n, f'distribution {p["distribution"]}')
+                if what == 'surface':
+                    self.flags.add('sheen')
+                    body = [Stmt('hy_setup_sheen(s.cl[%d], c, {0}, {1}, {2});' % self.new_slot('SHEEN'), (self.mul(i('Color', 'v'), w), self.norm(n), self.sat(i('Roughness', 'f'))), 60)]
             elif t == 'BSDF_TRANSLUCENT':
                 if what == 'surface': body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('TRANSLUCENT'), (self.mul(i('Color', 'v'), w), self.validN(self.norm(n))))]
             elif t in ('BSDF_GLOSSY', 'BSDF_ANISOTROPIC'):
@@ -745,9 +750,21 @@ class Mat:
     def layers(self, n, what, w, body):
         """Sheen and coat of the Principled BSDF: their closures go to body, returns the weight left for what is below."""
         i = lambda k, ty: self.inp(n, k, ty, None)
-        if self.zero_in(n, 'Coat Weight'): return w
-        coat = self.maxv(i('Coat Weight', 'f'), 0)
-        lw, N = self.splat(w), self.validN(self.norm(n, 'Coat Normal'))
+        coated = not self.zero_in(n, 'Coat Weight')
+        coat = self.maxv(i('Coat Weight', 'f'), 0) if coated else self.c(0)
+        lw = w
+        if not self.zero_in(n, 'Sheen Weight'):
+            self.flags.add('sheen')
+            lw = self.splat(w)
+            sheen, tint, rough = self.maxv(i('Sheen Weight', 'f'), 0), self.maxv(i('Sheen Tint', 'v'), 0), self.sat(i('Sheen Roughness', 'f'))
+            N = self.norm(n)
+            if coated:      # the sheen lies on the coat
+                N = self.mk('v', 'hy_safe_normalize_fallback(lerp({0}, {1}, saturate({2})), c.N)', N, self.norm(n, 'Coat Normal'), coat, cost=10, reads=('N',))
+            if what == 'surface':
+                body.append(Stmt('if ({1} > 1e-5f) {{\n  hy_setup_sheen(s.cl[%d], c, {1} * {2} * {0}, {3}, {4});\n}}' % self.new_slot('SHEEN'), (lw, sheen, tint, N, rough), 60))
+            lw = self.mk('v', 'hy_under_sheen(c, {0}, {1}, {2}, {3}, {4})', lw, sheen, tint, rough, N, cost=60, reads=('I',))
+        if not coated: return lw
+        lw, N = self.splat(lw), self.validN(self.norm(n, 'Coat Normal'))
         rough, eta, tint = self.sat(i('Coat Roughness', 'f')), self.maxv(i('Coat IOR', 'f'), 1), self.maxv(i('Coat Tint', 'v'), 0)
         al = self.c(0) if self.isv(eta, 1) else self.schlick_s(eta, rough, N)
         if what == 'surface' and not self.isv(eta, 1):
@@ -757,7 +774,7 @@ class Mat:
     def validN(self, N): return self.mk('v', 'hy_maybe_valid_N(c, {0})', N, cost=30, reads=('Ng', 'I'))
 
     def principled(self, n, p, w, what, tr, em):
-        for k in ('Subsurface Weight', 'Transmission Weight', 'Sheen Weight', 'Anisotropic', 'Thin Film Thickness'):
+        for k in ('Subsurface Weight', 'Transmission Weight', 'Anisotropic', 'Thin Film Thickness'):
             if not self.zero_in(n, k): self.bad(n, f'{k} is not 0')
         if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
         i = lambda k, ty: self.inp(n, k, ty, None)
@@ -1004,6 +1021,7 @@ def compile_one(index, name, tree, opt):
           '#define HY_BUMP_MAP_CORRECTION %d' % opt['bump_correction'].get(name, 1)]
     etas = [e for e in m.etas if e is not None]
     if None in m.etas: d.append('#define HY_NEED_SCHLICK_IOR_3D')
+    if 'sheen' in m.flags: d.append('#define HY_SHEEN')
     if m.etas:
         if etas:
             d.append('#define HY_SCHLICK_DECL ' + ' '.join('static const float hy_schlick_t%d[256] = {%s}; HY_SCHLICK_SLICE(hy_schlick_c%d, hy_schlick_t%d)' % (
