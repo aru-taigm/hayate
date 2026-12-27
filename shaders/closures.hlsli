@@ -437,6 +437,43 @@ void hy_setup_glossy(inout Closure cl, ShadeCtx c, float3 weight, float3 N, floa
   }
 }
 
+/* ---- Layers of the Principled BSDF (svm/closure.h principled_bsdf_emission) ------------------------------- */
+
+/* Coat: a GGX dielectric over the base. s_albedo: ggx_gen_schlick_ior_s lookup for eta. Returns the weight below it. */
+float3 hy_setup_coat(inout Closure cl, ShadeCtx c, float coat, float3 weight, float3 N, float rough, float eta, float s_albedo)
+{
+  /* eta = 1 reflects nothing. */
+  if (!(eta > 1.0f) || !hy_bsdf_alloc(cl, coat * weight)) {
+    return weight;
+  }
+  cl.N = N;
+  cl.alpha = rough * rough;
+  cl.ior = eta;
+  cl.f0 = (float3)hy_F0_from_ior(eta);
+  const float3 albedo = hy_mix(cl.f0, (float3)1.0f, s_albedo);
+  cl.sample_weight *= hy_average(albedo);
+  hy_ggx_preserve_energy(cl, c.I, rough, (float3)hy_fresnel_dielectric_Fss(eta));
+  return hy_layering_weight(cl.weight * albedo, weight);
+}
+/* The weight below the coat: what it reflects and what its tint absorbs are gone. Also attenuates emission. */
+float3 hy_under_coat(ShadeCtx c, float3 weight, float coat, float rough, float eta, float s_albedo, float3 tint, float3 N)
+{
+  if (!(coat > HY_CLOSURE_WEIGHT_CUTOFF)) {
+    return weight;
+  }
+  if (hy_reflective_caustics(c)) {
+    Closure cl;
+    hy_closure_init(cl);
+    weight = hy_setup_coat(cl, c, coat, weight, N, rough, eta, s_albedo);
+  }
+  if (any(tint != 1.0f)) {
+    const float cosNI = dot(c.I, N);
+    const float cosNT = sqrt(1.0f - hy_sqr(1.0f / eta) * (1.0f - hy_sqr(cosNI)));
+    weight *= hy_mix((float3)1.0f, pow(tint, 1.0f / cosNT), coat);
+  }
+  return weight;
+}
+
 /* ---- closure/bsdf.h: evaluation -------------------------------------------------------------------- */
 
 /* bump_shadowing_term() */

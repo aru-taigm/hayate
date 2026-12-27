@@ -729,14 +729,35 @@ class Mat:
         self.types.append(t)
         return len(self.types) - 1
 
-    def norm(self, n):
-        if not self.linked(n, 'Normal'): return self.N()
-        return self.mk('v', 'hy_safe_normalize_fallback({0}, c.N)', self.inp(n, 'Normal', 'v', None), cost=6, reads=('N',))
+    def norm(self, n, s='Normal'):
+        if not self.linked(n, s): return self.N()
+        return self.mk('v', 'hy_safe_normalize_fallback({0}, c.N)', self.inp(n, s, 'v', None), cost=6, reads=('N',))
+
+    def schlick_s(self, eta, rough, N):
+        """ggx_gen_schlick_ior_s at the angle of the incoming ray."""
+        if eta.v is None:
+            self.etas.append(None)
+            return self.mk('f', 'hy_schlick_ior_s({0}, dot(c.I, {1}), {2})', rough, N, eta, cost=20, reads=('I',))
+        if float(eta.v) not in self.etas: self.etas.append(float(eta.v))
+        q = [x for x in self.etas if x is not None].index(float(eta.v))
+        return self.mk('f', 'hy_schlick_c%d({0}, dot(c.I, {1}))' % q, rough, N, cost=10, reads=('I',))
+
+    def layers(self, n, what, w, body):
+        """Sheen and coat of the Principled BSDF: their closures go to body, returns the weight left for what is below."""
+        i = lambda k, ty: self.inp(n, k, ty, None)
+        if self.zero_in(n, 'Coat Weight'): return w
+        coat = self.maxv(i('Coat Weight', 'f'), 0)
+        lw, N = self.splat(w), self.validN(self.norm(n, 'Coat Normal'))
+        rough, eta, tint = self.sat(i('Coat Roughness', 'f')), self.maxv(i('Coat IOR', 'f'), 1), self.maxv(i('Coat Tint', 'v'), 0)
+        al = self.c(0) if self.isv(eta, 1) else self.schlick_s(eta, rough, N)
+        if what == 'surface' and not self.isv(eta, 1):
+            body.append(Stmt('if ({1} > 1e-5f && hy_reflective_caustics(c)) {{\n  hy_setup_coat(s.cl[%d], c, {1}, {0}, {2}, {3}, {4}, {5});\n}}' % self.new_slot('GGX'), (lw, coat, N, rough, eta, al), 90))
+        return self.mk('v', 'hy_under_coat(c, {0}, {1}, {2}, {3}, {4}, {5}, {6})', lw, coat, rough, eta, al, tint, N, cost=90, reads=('Ng', 'I'))
 
     def validN(self, N): return self.mk('v', 'hy_maybe_valid_N(c, {0})', N, cost=30, reads=('Ng', 'I'))
 
     def principled(self, n, p, w, what, tr, em):
-        for k in ('Subsurface Weight', 'Transmission Weight', 'Coat Weight', 'Sheen Weight', 'Anisotropic', 'Thin Film Thickness'):
+        for k in ('Subsurface Weight', 'Transmission Weight', 'Sheen Weight', 'Anisotropic', 'Thin Film Thickness'):
             if not self.zero_in(n, k): self.bad(n, f'{k} is not 0')
         if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
         i = lambda k, ty: self.inp(n, k, ty, None)
@@ -747,9 +768,11 @@ class Mat:
             body += b
         if what == 'transparency': return tr, em, []
         w = self.mul(w, al)
-        em, b = self.gather(what, em, self.mul(i('Emission Color', 'v'), i('Emission Strength', 'f')), w, 's.emission += {0};')
+        if self.isv(w, 0): return tr, em, body
+        lw = self.layers(n, what, w, body)
+        em, b = self.gather(what, em, self.mul(i('Emission Color', 'v'), i('Emission Strength', 'f')), lw, 's.emission += {0};')
         body += b
-        if what == 'emission' or self.isv(w, 0): return tr, em, body
+        if what == 'emission': return tr, em, body
         multi = str(p['distribution'] == 'MULTI_GGX').lower()
         base, metal, rough = self.maxv(i('Base Color', 'v'), 0), self.sat(i('Metallic', 'f')), self.sat(i('Roughness', 'f'))
         self.colors.add(base)
@@ -758,14 +781,15 @@ class Mat:
         VN = self.validN(N)
         if not (metal.v is not None and metal.v <= 1e-5):
             s = Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_f82(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);\n}}' % (self.new_slot('GGX_F82'), multi),
-                     (self.splat(self.mul(metal, w)), VN, rough, self.minv(base, 1), self.minv(tint, 1)), 90)
+                     (self.splat(self.mul(metal, lw)), VN, rough, self.minv(base, 1), self.minv(tint, 1)), 90)
             body.append(s if metal.v is not None else Stmt(cond=self.mk('b', '({0} > 1e-5f)', metal), body=[s]))
-            w = self.mul(w, self.om(metal))
+            lw, w = self.mul(lw, self.om(metal)) if lw is not w else None, self.mul(w, self.om(metal))
+            if lw is None: lw = w
         if self.isv(w, 0): return tr, em, body
         eta = self.mk('f', 'hy_principled_eta({0}, {1})', ior, level, py=principled_eta, cost=6)
         f0 = self.mk('f', 'hy_principled_f0({0}, {1})', ior, level, py=principled_f0, cost=4)
         dr = self.sat(i('Diffuse Roughness', 'f'))
-        txt, a = '{{\nfloat3 rem = {0};\n', [self.splat(w), N, base]
+        txt, a = '{{\nfloat3 rem = {0};\n', [self.splat(lw), N, base]
         if not self.isv(eta, 1):
             if eta.v is None: self.etas.append(None); sl = 'hy_schlick_ior_s({4}, dot(c.I, {3}), {5})'
             else:

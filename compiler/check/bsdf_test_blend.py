@@ -56,6 +56,16 @@ for q in ('front', 'back'):
     case('sheet %s transparent mix' % q, lambda b: mixt(b, b.xyz(2, .3), PR(b, Base_Color=base, Roughness=.4)), q)
     case('sheet %s principled alpha' % q, lambda b: PR(b, Base_Color=base, Roughness=.4, Alpha=.35), q)
     case('sheet %s add translucent principled emission' % q, lambda b: b.o(b.n('ShaderNodeAddShader', {0: b.o(b.n('ShaderNodeMixShader', {0: .35, 1: PR(b, Base_Color=base), 2: b.o(b.n('ShaderNodeBsdfTranslucent', {'Color': base}))})), 1: b.o(b.n('ShaderNodeEmission', {'Color': b.rgb(1), 'Strength': .3}))})), q)
+E = dict(Emission_Color=(.2, .5, .9, 1), Emission_Strength=.7)
+case('coat', lambda b: PR(b, Base_Color=base, Roughness=.5, Coat_Weight=1.))
+case('coat rough .4 metal', lambda b: PR(b, Base_Color=base, Roughness=.3, Metallic=1., Coat_Weight=1., Coat_Roughness=.4))
+case('coat .5 tint', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=.5, Coat_Tint=(.3, .8, .5, 1), Coat_Roughness=.1))
+case('coat ior 2.2 tint emission', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=1., Coat_IOR=2.2, Coat_Tint=(.9, .4, .4, 1), Coat_Roughness=.2, **E))
+case('coat ior 1 tint', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=1., Coat_IOR=1., Coat_Tint=(.5, .9, .5, 1)))
+case('coat bump', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=1., Coat_Roughness=.15, Coat_Normal=nz(b, .3)))
+case('coat over bumped base', lambda b: PR(b, Base_Color=base, Roughness=.3, Metallic=.5, Coat_Weight=1., Coat_Roughness=.15, Normal=nz(b, .3), **E))
+case('coat textured', lambda b: PR(b, Base_Color=base, Roughness=.45, Coat_Weight=b.xyz(0), Coat_Roughness=b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(2)}), 'Fac'), Coat_IOR=b.o(b.n('ShaderNodeMath', {0: b.xyz(0, .3), 1: 1.6}, operation='ADD')), Coat_Tint=b.rgb(1), **E))
+case('coat GGX alpha', lambda b: PR(b, Base_Color=base, Roughness=.5, Coat_Weight=.8, distribution='GGX'))
 if os.environ.get('BSDF_TEST'): C = [c for c in C if os.environ['BSDF_TEST'] in c[0]]
 
 s, ob, cam = scene(); ob.scale = (1, 1, 1); vl = s.view_layers[0]; vl.cycles.denoising_store_passes = True; s.cycles.light_sampling_threshold = 0; s.cycles.caustics_reflective = True; s.cycles.blur_glossy = 0.; s.cycles.sample_clamp_indirect = 0
