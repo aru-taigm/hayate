@@ -1,0 +1,1160 @@
+# SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+# SPDX-FileCopyrightText: 2026 Hayate authors
+# SPDX-License-Identifier: Apache-2.0
+"""Turns the material node trees of scene.json (or out/probe.json) into specialised HLSL.
+
+  python compile_materials.py <package dir | scene.json | probe.json> --out DIR [--only NAME ...]
+
+Writes DIR/mat_NNN.hlsl, DIR/cutout.hlsli and DIR/materials_meta.json (Contract 2 of docs/DESIGN.md).
+Node semantics follow the Cycles 5.2 kernel (kernel/svm). Anything unsupported raises Unsupported and
+names the material and the node."""
+import argparse, hashlib, json, math, os, re, sys, threading, time
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from ir import IR, Stmt, batch_noise, emit, reach, fnum, LAZY_MIN
+import colorband
+
+F = np.float32
+SHADERS = os.path.join(HERE, '..', 'shaders')
+
+
+class Unsupported(Exception):
+    pass
+
+
+# ---- numpy versions used for constant folding ----------------------------------------------
+def sdiv(a, b):
+    b = np.asarray(b, F)
+    return np.where(b != 0, np.asarray(a, F) / np.where(b != 0, b, 1), 0)
+
+
+def smoothstep(a, b, x):
+    if x < a: return F(0)
+    if x >= b: return F(1)
+    t = (x - a) / (b - a)
+    return (3 - 2 * t) * (t * t)
+
+
+def f0_ior(i): return ((i - 1) / (i + 1)) ** 2
+def ior_f0(f):
+    s = np.sqrt(np.clip(f, 0, F(.99)))
+    return (1 + s) / (1 - s)
+
+
+def principled_f0(ior, level):
+    f0 = f0_ior(ior)
+    return f0 * 2 * level if level != F(.5) else f0
+
+
+def principled_eta(ior, level):
+    if level == F(.5): return ior
+    e = ior_f0(principled_f0(ior, level))
+    return 1 / e if ior < 1 else e
+
+
+def euler(r):
+    (cx, cy, cz), (sx, sy, sz) = np.cos(r), np.sin(r)
+    return np.array([[cy*cz, sy*sx*cz - cx*sz, sy*cx*cz + sx*sz], [cy*sz, sy*sx*sz + cx*cz, sy*cx*sz - sx*cz], [-sy, cy*sx, cy*cx]], F)
+
+
+CMP = ('cmp',)
+# operation: (HLSL, numpy or None, cost, flags)   {0} {1} {2} = Value, Value_001, Value_002
+MATH = {
+    'DIVIDE': ('hy_safe_divide({0}, {1})', sdiv, 2, ''), 'POWER': ('hy_safe_pow({0}, {1})', None, 8, ''), 'LOGARITHM': ('hy_safe_log({0}, {1})', None, 6, ''),
+    'SQRT': ('sqrt(max({0}, 0.0f))', lambda a: np.sqrt(max(a, F(0))), 2, ''), 'INVERSE_SQRT': ('hy_math_inverse_sqrt({0})', None, 2, ''), 'ABSOLUTE': ('abs({0})', np.abs, 1, 'z'),
+    'RADIANS': ('({0} * 0.0174532925f)', lambda a: a * F(math.pi / 180), 1, ''), 'DEGREES': ('({0} * 57.2957795f)', lambda a: a * F(180 / math.pi), 1, ''),
+    'MINIMUM': ('min({0}, {1})', np.minimum, 1, 'c'), 'MAXIMUM': ('max({0}, {1})', np.maximum, 1, 'c'),
+    'LESS_THAN': ('(({0} < {1}) ? 1.0f : 0.0f)', lambda a, b: F(a < b), 1, 'zoC'), 'GREATER_THAN': ('(({0} > {1}) ? 1.0f : 0.0f)', lambda a, b: F(a > b), 1, 'zoC'),
+    'ROUND': ('floor({0} + 0.5f)', lambda a: np.floor(a + F(.5)), 1, 'zo'), 'FLOOR': ('floor({0})', np.floor, 1, 'zo'), 'CEIL': ('ceil({0})', np.ceil, 1, 'zo'),
+    'FRACT': ('hy_fract({0})', lambda a: a - np.floor(a), 1, ''), 'MODULO': ('hy_math_modulo({0}, {1})', None, 3, ''), 'FLOORED_MODULO': ('hy_math_floored_modulo({0}, {1})', None, 3, ''),
+    'TRUNC': ('trunc({0})', np.trunc, 1, 'zo'), 'SNAP': ('(floor(hy_safe_divide({0}, {1})) * {1})', None, 3, 'z'), 'WRAP': ('hy_math_wrap({0}, {1}, {2})', None, 4, ''),
+    'PINGPONG': ('hy_math_pingpong({0}, {1})', None, 4, ''), 'SINE': ('sin({0})', np.sin, 2, ''), 'COSINE': ('cos({0})', np.cos, 2, ''), 'TANGENT': ('tan({0})', np.tan, 3, ''),
+    'SINH': ('sinh({0})', np.sinh, 4, ''), 'COSH': ('cosh({0})', np.cosh, 4, ''), 'TANH': ('tanh({0})', np.tanh, 4, ''),
+    'ARCSINE': ('asin(clamp({0}, -1.0f, 1.0f))', None, 4, ''), 'ARCCOSINE': ('acos(clamp({0}, -1.0f, 1.0f))', None, 4, ''), 'ARCTANGENT': ('atan({0})', np.arctan, 4, ''),
+    'ARCTAN2': ('hy_math_atan2({0}, {1})', None, 6, ''), 'SIGN': ('hy_math_sign({0})', np.sign, 1, ''), 'EXPONENT': ('exp({0})', np.exp, 2, ''),
+    'COMPARE': ('hy_math_compare({0}, {1}, {2})', lambda a, b, c: F(a == b or abs(a - b) <= max(c, F(1.1920929e-7))), 2, 'zoC'),
+    'SMOOTH_MIN': ('hy_math_smoothmin({0}, {1}, {2})', None, 6, ''), 'SMOOTH_MAX': ('(-hy_math_smoothmin(-{0}, -{1}, {2}))', None, 6, '')}
+NARG = {'WRAP': 3, 'COMPARE': 3, 'SMOOTH_MIN': 3, 'SMOOTH_MAX': 3}
+VMATH = {  # -> vector
+    'DIVIDE': ('hy_safe_divide({0}, {1})', sdiv), 'CROSS_PRODUCT': ('cross({0}, {1})', np.cross), 'PROJECT': ('hy_vmath_project({0}, {1})', None),
+    'REFLECT': ('hy_vmath_reflect({0}, {1})', None), 'FACEFORWARD': ('((dot({2}, {1}) < 0.0f) ? {0} : -{0})', None), 'NORMALIZE': ('hy_safe_normalize({0})', None),
+    'SNAP': ('(floor(hy_safe_divide({0}, {1})) * {1})', None), 'ROUND': ('floor({0} + 0.5f)', None), 'FLOOR': ('floor({0})', np.floor), 'CEIL': ('ceil({0})', np.ceil),
+    'MODULO': ('hy_vmath_modulo({0}, {1})', None), 'WRAP': ('hy_vmath_wrap({0}, {1}, {2})', None), 'FRACTION': ('({0} - floor({0}))', lambda a: a - np.floor(a)),
+    'ABSOLUTE': ('abs({0})', np.abs), 'POWER': ('hy_vmath_pow({0}, {1})', None), 'SIGN': ('hy_vmath_sign({0})', np.sign), 'MINIMUM': ('min({0}, {1})', np.minimum),
+    'MAXIMUM': ('max({0}, {1})', np.maximum), 'SINE': ('sin({0})', np.sin), 'COSINE': ('cos({0})', np.cos), 'TANGENT': ('tan({0})', np.tan)}
+BLEND = {'MIX': 'blend', 'ADD': 'add', 'MULTIPLY': 'mul', 'SCREEN': 'screen', 'OVERLAY': 'overlay', 'SUBTRACT': 'sub', 'DIVIDE': 'div', 'DIFFERENCE': 'diff', 'EXCLUSION': 'exclusion',
+         'DARKEN': 'dark', 'LIGHTEN': 'light', 'DODGE': 'dodge', 'BURN': 'burn', 'HUE': 'hue', 'SATURATION': 'sat', 'VALUE': 'val', 'COLOR': 'color', 'SOFT_LIGHT': 'soft', 'LINEAR_LIGHT': 'linear'}
+# Modes that return A unchanged when the factor is 0.
+KEEPS_A = {'MIX', 'ADD', 'MULTIPLY', 'SCREEN', 'OVERLAY', 'SUBTRACT', 'DIVIDE', 'DIFFERENCE', 'DARKEN', 'LIGHTEN', 'SOFT_LIGHT', 'LINEAR_LIGHT'}
+NOISE = {'MULTIFRACTAL': 0, 'FBM': 1, 'HYBRID_MULTIFRACTAL': 2, 'RIDGED_MULTIFRACTAL': 3, 'HETERO_TERRAIN': 4}
+MAPR = {'LINEAR': 0, 'STEPPED': 1, 'SMOOTHSTEP': 2, 'SMOOTHERSTEP': 3}
+LP = {'Is Camera Ray': ('vis', 'CAMERA'), 'Is Shadow Ray': ('vis', 'SHADOW'), 'Is Diffuse Ray': ('vis', 'DIFFUSE'), 'Is Glossy Ray': ('vis', 'GLOSSY'), 'Is Transmission Ray': ('vis', 'TRANSMIT'),
+      'Is Volume Scatter Ray': ('vis', 'VOLUME_SCATTER'), 'Is Singular Ray': ('path_flags', 'SINGULAR'), 'Is Reflection Ray': ('path_flags', 'REFLECT')}
+# What hy_cutout() may not read: view dependent or expensive things (P, bary, streams, images and object data are fine).
+NOT_IN_CUTOUT = {'N', 'Ng', 'I', 'vis', 'ao', 'bevel', 'tan', 'cam', 'bf', 'ray'}
+
+
+class Mat:
+    def __init__(self, index, name, tree, opt):
+        self.index, self.name, self.opt = index, name, opt
+        self.ir = IR()
+        self.nodes = {n['name']: n for n in tree['nodes']}
+        self.src = {}
+        for a, b, c, d in tree['links']:
+            if (c, d) in self.src:
+                raise Unsupported(f'{name}/{c}: several links into {d}')
+            self.src[c, d] = (a, b)
+        self.memo, self.mode = {}, 'surface'
+        self.attrs, self.uvs, self.tangents, self.images, self.values, self.rgb = [], [], [], [], [], []
+        self.decls, self.flags, self.etas = [], set(), []
+        self.colors = set()          # values that are colours >= 0 (stored with a shared exponent in the material cache)
+
+    def bad(self, n, why):
+        raise Unsupported(f'material "{self.name}", node "{n["name"]}" ({n["type"]}): {why}')
+
+    # ---- helpers -------------------------------------------------------------------------
+    def c(self, v): return self.ir.const(v)
+    def mk(self, *a, **k): return self.ir.mk(*a, **k)
+
+    def slot(self, table, name):
+        if name not in table: table.append(name)
+        return table.index(name)
+
+    def heavy(self, e):
+        return e.v is None and sum(x.cost for x in reach([e]) if x.v is None) >= LAZY_MIN
+
+    def splat(self, e):
+        if e.t == 'v': return e
+        return self.c([e.v] * 3) if e.v is not None else self.mk('v', '((float3){0})', e)
+
+    def vec(self, a, b, c):
+        if a is b is c: return self.splat(a)
+        return self.mk('v', 'float3({0}, {1}, {2})', a, b, c, py=lambda *x: x)
+
+    def comp(self, e, i):
+        if e.v is not None: return self.c(e.v[i])
+        if e.fmt == 'float3({0}, {1}, {2})': return e.args[i]
+        if e.fmt == '((float3){0})': return e.args[0]
+        if e.fmt == 'float3({0}, 0.0f)': return self.c(0) if i == 2 else self.mk('f', '{0}.' + 'xy'[i], e.args[0], cost=0)
+        return self.mk('f', '{0}.' + 'xyzw'[i], e, cost=0, zero=e.zero, one=e.one)
+
+    def pair(self, a, b):
+        t = 'v' if 'v' in (a.t, b.t) else a.t
+        if t == 'v' and a.t != 'v' and a.v is not None: a = self.splat(a)
+        if t == 'v' and b.t != 'v' and b.v is not None: b = self.splat(b)
+        return t, a, b
+
+    @staticmethod
+    def isv(e, x): return e.v is not None and bool(np.all(e.v == F(x)))
+
+    def mul(self, a, b):
+        t, a, b = self.pair(a, b)
+        for x, y in ((a, b), (b, a)):
+            if self.isv(x, 0): return self.c([0.] * 3 if t == 'v' else 0.)
+            if self.isv(x, 1) and y.t == t: return y
+        # a zero on one side makes the other side irrelevant
+        if a.t == b.t == 'f' and (a.zero or b.zero) and a.v is None and b.v is None and a is not b:
+            z, o = (a, b) if a.zero and (not b.zero or sum(x.cost for x in reach([a])) <= sum(x.cost for x in reach([b]))) else (b, a)
+            if self.heavy(o):
+                o2 = self.ir.choose(self.ne0(z), o, self.c(0))
+                return self.mk('f', '({0} * {1})', z, o2, py=lambda x, y: x * y, zero=True, one=z.one and o.one)
+        return self.mk(t, '({0} * {1})', a, b, py=lambda x, y: x * y, zero=a.zero or b.zero, one=a.one and b.one)
+
+    def add(self, a, b):
+        t, a, b = self.pair(a, b)
+        for x, y in ((a, b), (b, a)):
+            if self.isv(x, 0) and y.t == t: return y
+        return self.mk(t, '({0} + {1})', a, b, py=lambda x, y: x + y, zero=a.zero and b.zero, one=(a.zero and b.one) or (a.one and b.zero))
+
+    def sub(self, a, b):
+        t, a, b = self.pair(a, b)
+        if self.isv(b, 0) and a.t == t: return a
+        return self.mk(t, '({0} - {1})', a, b, py=lambda x, y: x - y, zero=self.isv(a, 1) and b.one, one=self.isv(a, 1) and b.zero,
+                       tags=('unit',) if self.isv(a, 1) and 'unit' in b.tags else ())
+
+    def om(self, a): return self.sub(self.c(1), a)
+    def ne0(self, a): return self.mk('b', '({0} != 0.0f)', a, py=None, tags=('ne0',))
+
+    def sat(self, e):
+        if e.v is not None: return self.c(np.clip(e.v, 0, 1))
+        if 'unit' in e.tags or e.fmt == 'saturate({0})': return e
+        return self.mk(e.t, 'saturate({0})', e, py=lambda x: np.clip(x, 0, 1), zero=True, one=True, tags=('unit',))
+
+    def clampv(self, e, lo, hi):
+        if e.v is not None: return self.c(np.clip(e.v, lo, hi))
+        return self.mk(e.t, 'clamp({0}, %s, %s)' % (fnum(lo), fnum(hi)), e, zero=lo == 0, one=hi == 1)
+
+    def maxv(self, e, lo):
+        if e.v is not None: return self.c(np.maximum(e.v, F(lo)))
+        return self.mk(e.t, 'max({0}, %s)' % fnum(lo), e, py=lambda x: np.maximum(x, F(lo)), zero=lo == 0)
+
+    def minv(self, e, hi):
+        if e.v is not None: return self.c(np.minimum(e.v, F(hi)))
+        return self.mk(e.t, 'min({0}, %s)' % fnum(hi), e, py=lambda x: np.minimum(x, F(hi)), one=hi == 1)
+
+    def neg(self, e): return self.mk(e.t, '(-{0})', e, py=lambda x: -x, cost=0)
+
+    def conv(self, ek, want):
+        e, k = ek
+        if want == 'f':
+            if e.t == 'f': return e
+            if k == 'c':
+                y = self.opt['rgb_to_y']
+                return self.mk('f', 'dot({0}, float3(%s))' % ', '.join(fnum(x) for x in y), e, py=lambda v: F(np.dot(v, np.asarray(y, F))), zero=e.zero, one=e.one)
+            return self.mk('f', 'hy_average({0})', e, py=lambda v: F(sum(v) * F(1 / 3)))
+        return self.splat(e)
+
+    # ---- inputs ----------------------------------------------------------------------------
+    def linked(self, n, s): return (n['name'], s) in self.src
+
+    def inp(self, n, s, want, var):
+        """Input socket as float ('f') or float3 ('v')."""
+        l = self.src.get((n['name'], s))
+        if l: return self.conv(self.ev(l[0], l[1], var), want)
+        if s not in n['ins']: self.bad(n, f'input "{s}" has no value')
+        v = n['ins'][s]
+        if isinstance(v, (list, tuple)):
+            return self.conv((self.c(v[:3]), 'c' if len(v) == 4 else 'v'), want)
+        return self.conv((self.c(float(v)), 'f'), want)
+
+    def normal(self, n, s, var):
+        return self.inp(n, s, 'v', var) if self.linked(n, s) else self.N()
+
+    def N(self): return self.mk('v', 'c.N', cost=0, reads=('N',))
+
+    def P(self, var):
+        if var is None: return self.mk('v', 'c.P', cost=0, reads=('P',))
+        return self.mk('v', '(c.P + c.dPd%s * %s)' % ('xy'[var[0]], fnum(var[1])), cost=2, reads=('P',))
+
+    def bary(self, var):
+        if var is None: return self.mk('d', 'c.bary', cost=0, reads=('bary',))
+        return self.mk('d', '(c.bary + float2(c.du.{0}, c.dv.{0}) * {1})'.format('xy'[var[0]], fnum(var[1])), cost=2, reads=('bary',))
+
+    def Pobj(self, var): return self.mk('v', 'hy_transform_point(c.w2o, {0})', self.P(var), cost=9, reads=('P',))
+    def attr(self, name): return self.slot(self.attrs, 'attr:' + name)
+    def uv(self, name, var): return self.mk('d', 'hy_uv(c, %du, {0})' % self.slot(self.uvs, 'uv:' + name), self.bary(var), cost=15, reads=('uv',))
+
+    # ---- evaluation -------------------------------------------------------------------------
+    def ev(self, name, sock, var=None):
+        k = (name, sock, var, self.mode)
+        r = self.memo.get(k)
+        if r is None:
+            self.memo[k] = 'busy'
+            n = self.nodes[name]
+            if n.get('mute'): self.bad(n, 'muted node (the exporter must resolve it)')
+            fn = getattr(self, 'n_' + n['type'], None)
+            if fn is None: self.bad(n, 'node type is not supported')
+            e, kind = fn(n, n['props'], sock, var)
+            r = self.memo[k] = (e, kind)
+        elif r == 'busy':
+            raise Unsupported(f'material "{self.name}": cycle through node "{name}"')
+        return r
+
+    def n_REROUTE(self, n, p, s, var):
+        l = self.src.get((n['name'], 'Input'))
+        if not l: self.bad(n, 'unconnected reroute')
+        return self.ev(l[0], l[1], var)
+
+    def n_VALUE(self, n, p, s, var):
+        v = n.get('outs', {}).get(s, 0.0)
+        if n['name'].endswith('/const'): return self.c(v), 'f'      # made by the exporter for a constant link
+        T = self.opt['values']
+        i = next((i for i, x in enumerate(T) if x['material'] == self.name and x['node'] == n['name']), None)
+        if i is None:
+            i = len(T)
+            T.append(dict(material=self.name, node=n['name'], socket=s, default=v))
+        if i not in self.values: self.values.append(i)
+        return self.mk('f', 'hy_value(%du)' % i, cost=2), 'f'
+
+    def n_RGB(self, n, p, s, var):
+        if 'outs' not in n: self.bad(n, 'no output value in the package')
+        if not n['name'].endswith('/const'): self.slot(self.rgb, n['name'])
+        return self.c(n['outs'][s][:3]), 'c'
+
+    def n_MATH(self, n, p, s, var):
+        op, ids = p['operation'], ('Value', 'Value_001', 'Value_002')
+        i = lambda k: self.inp(n, ids[k], 'f', var)
+        if op == 'ADD': r = self.add(i(0), i(1))
+        elif op == 'SUBTRACT': r = self.sub(i(0), i(1))
+        elif op == 'MULTIPLY': r = self.mul(i(0), i(1))
+        elif op == 'MULTIPLY_ADD': r = self.add(self.mul(i(0), i(1)), i(2))
+        elif op in MATH:
+            fmt, py, cost, fl = MATH[op]
+            na = NARG.get(op) or (2 if '{1}' in fmt else 1)
+            a = [i(k) for k in range(na)]
+            z, o = 'z' in fl, 'o' in fl
+            if fl == 'z': z = a[0].zero
+            if fl == 'c': z, o = any(x.zero for x in a), any(x.one for x in a)
+            if op == 'POWER' and a[1].v is not None:
+                if self.isv(a[1], 1): a, fmt, cost = a[:1], '{0}', 0
+                z, o = a[0].zero, a[0].one
+            if op == 'DIVIDE' and a[1].v is not None and a[1].v != 0:
+                r = self.mk('f', '({0} / {1})', *a, py=sdiv, zero=a[0].zero)
+            else:
+                r = self.mk('f', fmt, *a, py=py, cost=cost, zero=z, one=o, tags=('cmp', 'unit') if 'C' in fl else ())
+        else: self.bad(n, f'operation {op}')
+        return (self.sat(r) if p.get('use_clamp') else r), 'f'
+
+    def n_VECT_MATH(self, n, p, s, var):
+        op, ids = p['operation'], ('Vector', 'Vector_001', 'Vector_002')
+        i = lambda k: self.inp(n, ids[k], 'v', var)
+        if s == 'Value':
+            if op == 'DOT_PRODUCT': return self.mk('f', 'dot({0}, {1})', i(0), i(1), py=lambda a, b: F(np.dot(a, b)), cost=3), 'f'
+            if op == 'DISTANCE': return self.mk('f', 'distance({0}, {1})', i(0), i(1), cost=5), 'f'
+            if op == 'LENGTH': return self.mk('f', 'length({0})', i(0), py=lambda a: F(np.sqrt(np.dot(a, a))), cost=4), 'f'
+            return self.c(0), 'f'
+        if op == 'ADD': r = self.add(i(0), i(1))
+        elif op == 'SUBTRACT': r = self.sub(i(0), i(1))
+        elif op == 'MULTIPLY': r = self.mul(i(0), i(1))
+        elif op == 'MULTIPLY_ADD': r = self.add(self.mul(i(0), i(1)), i(2))
+        elif op == 'SCALE': r = self.splat(self.mul(i(0), self.inp(n, 'Scale', 'f', var)))
+        elif op == 'REFRACT': r = self.mk('v', 'hy_refract({0}, hy_safe_normalize({1}), {2})', i(0), i(1), self.inp(n, 'Scale', 'f', var), cost=12)
+        elif op in VMATH:
+            fmt, py = VMATH[op]
+            r = self.mk('v', fmt, *[i(k) for k in range(3 if '{2}' in fmt else 2 if '{1}' in fmt else 1)], py=py, cost=5)
+        elif op in ('DOT_PRODUCT', 'DISTANCE', 'LENGTH'): r = self.c([0, 0, 0])
+        else: self.bad(n, f'operation {op}')
+        return r, 'v'
+
+    # ---- converters
+    def n_SEPXYZ(self, n, p, s, var): return self.comp(self.inp(n, 'Vector', 'v', var), 'XYZ'.index(s)), 'f'
+    def n_COMBXYZ(self, n, p, s, var): return self.vec(*[self.inp(n, k, 'f', var) for k in 'XYZ']), 'v'
+
+    def n_SEPARATE_COLOR(self, n, p, s, var):
+        e = self.inp(n, 'Color', 'v', var)
+        if p['mode'] != 'RGB': e = self.mk('v', 'hy_rgb_to_%s({0})' % p['mode'].lower(), e, cost=15)
+        return self.comp(e, ('Red', 'Green', 'Blue').index(s)), 'f'
+
+    def n_COMBINE_COLOR(self, n, p, s, var):
+        e = self.vec(*[self.inp(n, k, 'f', var) for k in ('Red', 'Green', 'Blue')])
+        return (e if p['mode'] == 'RGB' else self.mk('v', 'hy_%s_to_rgb({0})' % p['mode'].lower(), e, cost=15)), 'c'
+
+    def n_RGBTOBW(self, n, p, s, var): return self.conv((self.inp(n, 'Color', 'v', var), 'c'), 'f'), 'f'
+
+    def n_CLAMP(self, n, p, s, var):
+        a = [self.inp(n, k, 'f', var) for k in ('Value', 'Min', 'Max')]
+        return self.mk('f', 'clamp({0}, {1}, {2})' if p.get('clamp_type', 'MINMAX') == 'MINMAX' else 'hy_clamp_range({0}, {1}, {2})', *a, zero=self.isv(a[1], 0), one=self.isv(a[2], 1)), 'f'
+
+    def n_MAP_RANGE(self, n, p, s, var):
+        t = p['interpolation_type']
+        if p['data_type'] == 'FLOAT':
+            a = [self.inp(n, k, 'f', var) for k in ('Value', 'From Min', 'From Max', 'To Min', 'To Max')]
+            z = self.isv(a[3], 0) or self.isv(a[4], 0)
+            o = self.isv(a[3], 1) or self.isv(a[4], 1)
+            unit = ('unit',) if all(x.v is not None and 0 <= x.v <= 1 for x in a[3:]) else ()
+            if t == 'STEPPED':
+                r = self.mk('f', 'hy_map_range_stepped({0}, {1}, {2}, {3}, {4}, {5})', *a, self.inp(n, 'Steps', 'f', var), cost=6, zero=z, one=o)
+            elif t == 'LINEAR':
+                r = self.mk('f', 'hy_map_range_linear({0}, {1}, {2}, {3}, {4})', *a, cost=4, zero=z and p['clamp'], one=o and p['clamp'],
+                            py=lambda v, a0, a1, b0, b1: b0 + ((v - a0) / (a1 - a0)) * (b1 - b0) if a1 != a0 else F(0))
+            else:
+                py = None
+                if t == 'SMOOTHSTEP':
+                    py = lambda v, a0, a1, b0, b1: F(0) if a0 == a1 else b0 + (1 - smoothstep(a1, a0, v) if a0 > a1 else smoothstep(a0, a1, v)) * (b1 - b0)
+                return self.mk('f', 'hy_map_range_%s({0}, {1}, {2}, {3}, {4})' % t.lower(), *a, cost=6, zero=z, one=o, tags=unit, py=py), 'f'
+            if p['clamp']:
+                r = self.mk('f', 'hy_clamp_range({0}, {1}, {2})', r, a[3], a[4], cost=2, zero=z, one=o, tags=unit, py=lambda v, l, h: np.clip(v, min(l, h), max(l, h)))
+            return r, 'f'
+        if p['data_type'] != 'FLOAT_VECTOR': self.bad(n, f'data type {p["data_type"]}')
+        a = [self.inp(n, k, 'v', var) for k in ('Vector', 'From_Min_FLOAT3', 'From_Max_FLOAT3', 'To_Min_FLOAT3', 'To_Max_FLOAT3', 'Steps_FLOAT3')]
+        return self.mk('v', 'hy_vmap_range({0}, {1}, {2}, {3}, {4}, {5}, %du, %s)' % (MAPR[t], 'true' if p['clamp'] else 'false'), *a, cost=16), 'v'
+
+    # ---- colour
+    def lerp_flags(self, t, a, b):
+        return dict(zero=(a.zero and b.zero) or (t.one and b.zero) or (t.zero and a.zero), one=(a.one and b.one) or (t.one and b.one) or (t.zero and a.one))
+
+    def blend(self, mode, t, a, b):
+        """a, b float3 or (MIX only) float; the factor is already clamped."""
+        if self.isv(t, 0) and mode in KEEPS_A: return a
+        if mode == 'MIX' and self.isv(t, 1): return b
+        if mode == 'MIX' and a is b: return a
+        fl = self.lerp_flags(t, a, b) if mode == 'MIX' else {}
+        z = self.c(0) if a.t == 'f' else self.c([0, 0, 0])
+        if t.v is None:
+            if mode in KEEPS_A and t.zero and self.heavy(b): b = self.ir.choose(self.ne0(t), b, z)
+            if mode == 'MIX' and t.one and self.heavy(a): a = self.ir.choose(self.mk('b', '({0} != 1.0f)', t, tags=('ne1',)), a, z)
+        if a.t == 'f': return self.mk('f', 'hy_mix_float({0}, {1}, {2})', t, a, b, cost=2, py=lambda t, a, b: a * (1 - t) + b * t, **fl)
+        py = {'MIX': lambda t, a, b: a + t * (b - a), 'MULTIPLY': lambda t, a, b: a + t * (a * b - a), 'ADD': lambda t, a, b: a + t * (a + b - a)}.get(mode)
+        return self.mk('v', 'hy_mix_%s({0}, {1}, {2})' % BLEND[mode], t, a, b, cost=8 if mode in KEEPS_A else 25, py=py, **fl)
+
+    def n_MIX(self, n, p, s, var):
+        dt = p['data_type']
+        fac = lambda k, w: (self.sat(self.inp(n, k, w, var)) if p.get('clamp_factor', True) else self.inp(n, k, w, var))
+        if dt == 'FLOAT': return self.blend('MIX', fac('Factor_Float', 'f'), self.inp(n, 'A_Float', 'f', var), self.inp(n, 'B_Float', 'f', var)), 'f'
+        if dt == 'VECTOR':
+            a, b = self.inp(n, 'A_Vector', 'v', var), self.inp(n, 'B_Vector', 'v', var)
+            if p.get('factor_mode', 'UNIFORM') == 'UNIFORM': return self.blend('MIX', fac('Factor_Float', 'f'), a, b), 'v'
+            return self.mk('v', 'hy_mix_vector_nu({0}, {1}, {2})', fac('Factor_Vector', 'v'), a, b, cost=6), 'v'
+        if dt != 'RGBA': self.bad(n, f'data type {dt}')
+        r = self.blend(p['blend_type'], fac('Factor_Float', 'f'), self.inp(n, 'A_Color', 'v', var), self.inp(n, 'B_Color', 'v', var))
+        return (self.sat(r) if p.get('clamp_result') else r), 'c'
+
+    def n_MIX_RGB(self, n, p, s, var):
+        r = self.blend(p['blend_type'], self.sat(self.inp(n, 'Fac', 'f', var)), self.inp(n, 'Color1', 'v', var), self.inp(n, 'Color2', 'v', var))
+        return (self.sat(r) if p.get('use_clamp') else r), 'c'
+
+    def n_HUE_SAT(self, n, p, s, var):
+        return self.mk('v', 'hy_node_hsv({0}, {1}, {2}, {3}, {4})', self.inp(n, 'Color', 'v', var), *[self.inp(n, k, 'f', var) for k in ('Hue', 'Saturation', 'Value', 'Fac')], cost=35), 'c'
+
+    def n_BRIGHTCONTRAST(self, n, p, s, var):
+        return self.mk('v', 'hy_node_bright_contrast({0}, {1}, {2})', self.inp(n, 'Color', 'v', var), self.inp(n, 'Bright', 'f', var), self.inp(n, 'Contrast', 'f', var), cost=6), 'c'
+
+    def n_GAMMA(self, n, p, s, var): return self.mk('v', 'hy_node_gamma({0}, {1})', self.inp(n, 'Color', 'v', var), self.inp(n, 'Gamma', 'f', var), cost=12), 'c'
+    def n_INVERT(self, n, p, s, var): return self.mk('v', 'hy_node_invert({0}, {1})', self.inp(n, 'Color', 'v', var), self.inp(n, 'Fac', 'f', var), cost=6), 'c'
+
+    def n_VALTORGB(self, n, p, s, var):
+        r = n.get('ramp') or self.opt.get('stub_ramp')
+        if not r: self.bad(n, 'no "ramp" data in the package')
+        try: T = colorband.table(r)
+        except ValueError as e: self.bad(n, str(e))
+        i = self.slot(self.decls, (np.asarray(T, F).tobytes(), r['interpolation'] != 'CONSTANT'))
+        q = self.mk('q', 'hy_ramp%d({0})' % i, self.inp(n, 'Fac', 'f', var), cost=12)
+        return (self.mk('v', '{0}.xyz', q, cost=0), 'c') if s == 'Color' else (self.comp(q, 3), 'f')
+
+    # ---- textures
+    def coord(self, n, var):
+        """Vector input of a procedural texture, Generated when unlinked."""
+        if self.linked(n, 'Vector'): return self.inp(n, 'Vector', 'v', var)
+        return self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(var), cost=20, reads=('attr',))
+
+    def n_TEX_NOISE(self, n, p, s, var):
+        f = lambda k: self.inp(n, k, 'f', var)
+        dim, scale = int(p['noise_dimensions'][0]), f('Scale')
+        if dim == 1: x = self.mul(f('W'), scale)
+        else:
+            v = self.mul(self.coord(n, var), scale)
+            x = {2: lambda: self.mk('d', '{0}.xy', v, cost=0), 3: lambda: v, 4: lambda: self.mk('q', 'float4({0}, {1})', v, self.mul(f('W'), scale), cost=0)}[dim]()
+        if not self.linked(n, 'Distortion') and n['ins']['Distortion'] == 0: pass
+        else: x = self.mk(x.t, 'hy_noise_distort({0}, {1})', x, f('Distortion'), cost=45 * dim)
+        det, rough = self.clampv(f('Detail'), 0, 15), self.maxv(f('Roughness'), 0)
+        oct_ = (math.floor(det.v) + 1 + (det.v % 1 > 0)) if det.v is not None else 8
+        ty = {1: 'float', 2: 'float2', 3: 'float3', 4: 'float4'}[dim]
+        fmt = 'hy_noise_select<%du, %s, %s>(%%s, {1}, {2}, {3}, {4}, {5})' % (NOISE[p['noise_type']], 'true' if p.get('normalize') else 'false', ty)
+        a = (x, det, rough, f('Lacunarity'), f('Offset'), f('Gain'))
+        if p['noise_type'] in ('FBM', 'MULTIFRACTAL'): a = a[:4] + (self.c(0), self.c(0))
+        val = lambda o: self.mk('f', fmt % ('{0}' + o), *a, cost=22 * 2 ** (dim - 2) * oct_)
+        if s == 'Fac': return val(''), 'f'
+        o = [' + hy_noise_ofs1[%d]' % k for k in (1, 2)] if dim == 1 else [' + hy_noise_ofs[%d]%s' % (dim - 2 + k, {2: '.xy', 3: '.xyz', 4: ''}[dim]) for k in (2, 3)]
+        return self.vec(val(''), val(o[0]), val(o[1])), 'c'
+
+    def n_TEX_VORONOI(self, n, p, s, var):
+        f = lambda k: self.inp(n, k, 'f', var) if k in n['ins'] or self.linked(n, k) else self.c(0)
+        dim, feat = p['voronoi_dimensions'], p['feature']
+        if dim not in ('2D', '3D'): self.bad(n, f'{dim} voronoi')
+        scale = f('Scale')
+        v = self.mul(self.coord(n, var), scale)
+        if dim == '2D': v = self.mk('d', '{0}.xy', v, cost=0)
+        ty = 'float2, int2' if dim == '2D' else 'float3, int3'
+        cells = 9 if dim == '2D' else 27
+        det = f('Detail')
+        k = 1 + (math.ceil(det.v) if det.v is not None else 4)
+        norm = 'true' if p.get('normalize') else 'false'
+        if feat == 'DISTANCE_TO_EDGE':
+            return self.mk('f', 'hy_tex_voronoi_edge<%s, %s>({0}, {1}, {2}, {3}, {4})' % (norm, ty), v, det, f('Roughness'), f('Lacunarity'), f('Randomness'), cost=cells * 24 * k), 'f'
+        if feat == 'N_SPHERE_RADIUS':
+            return self.mk('f', 'hy_voronoi_n_sphere_radius<%s>({0}, saturate({1}))' % ty, v, f('Randomness'), cost=cells * 24), 'f'
+        ft = {'F1': 0, 'F2': 1, 'SMOOTH_F1': 2}[feat]
+        me = {'EUCLIDEAN': 0, 'MANHATTAN': 1, 'CHEBYCHEV': 2, 'MINKOWSKI': 3}[p['distance']]
+        r = self.mk('V', 'hy_tex_voronoi<%du, %du, %s, %s>({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7})' % (ft, me, norm, ty), v, scale, det, f('Roughness'), f('Lacunarity'),
+                    f('Smoothness') if ft == 2 else self.c(0), f('Exponent') if me == 3 else self.c(1), f('Randomness'), cost=cells * k * (60 if ft == 2 else 12) * (5 if ft == 2 else 1))
+        if s == 'Distance': return self.mk('f', '{0}.distance', r, cost=0), 'f'
+        if s == 'Color': return self.mk('v', '{0}.color', r, cost=0), 'c'
+        if s == 'Position': return self.mk('v', '{0}.position', r, cost=0), 'v'
+        self.bad(n, f'output {s}')
+
+    def n_TEX_WHITE_NOISE(self, n, p, s, var):
+        d = int(p['noise_dimensions'][0])
+        a = ([self.coord(n, var)] if d > 1 else []) + ([self.inp(n, 'W', 'f', var)] if d in (1, 4) else [])
+        col = s == 'Color'
+        return self.mk('v' if col else 'f', 'hy_white_noise%d%s(%s)' % (d, '_color' if col else '', ', '.join('{%d}' % i for i in range(len(a)))), *a, cost=45 if col else 15), 'c' if col else 'f'
+
+    def n_TEX_GRADIENT(self, n, p, s, var):
+        t = ['LINEAR', 'QUADRATIC', 'EASING', 'DIAGONAL', 'RADIAL', 'QUADRATIC_SPHERE', 'SPHERICAL'].index(p['gradient_type'])
+        r = self.mk('f', 'hy_tex_gradient({0}, %du)' % t, self.coord(n, var), cost=6, zero=True, one=True, tags=('unit',))
+        return (r, 'f') if s == 'Fac' else (self.splat(r), 'c')
+
+    def n_TEX_CHECKER(self, n, p, s, var):
+        r = self.mk('f', 'hy_tex_checker({0})', self.mul(self.coord(n, var), self.inp(n, 'Scale', 'f', var)), cost=8, zero=True, one=True, tags=('cmp', 'unit'))
+        if s == 'Fac': return r, 'f'
+        return self.blend('MIX', r, self.inp(n, 'Color2', 'v', var), self.inp(n, 'Color1', 'v', var)), 'c'
+
+    def n_TEX_WAVE(self, n, p, s, var):
+        t = 0 if p['wave_type'] == 'BANDS' else 1
+        d = ['X', 'Y', 'Z', 'DIAGONAL' if t == 0 else 'SPHERICAL'].index(p['bands_direction' if t == 0 else 'rings_direction'])
+        pr = ['SIN', 'SAW', 'TRI'].index(p['wave_profile'])
+        f = lambda k: self.inp(n, k, 'f', var)
+        r = self.mk('f', 'hy_tex_wave(%du, %du, %du, {0}, {1}, {2}, {3}, {4}, {5})' % (t, d, pr), self.mul(self.coord(n, var), f('Scale')), f('Distortion'), f('Detail'), f('Detail Scale'),
+                    f('Detail Roughness'), f('Phase Offset'), cost=150)
+        return (r, 'f') if s == 'Fac' else (self.splat(r), 'c')
+
+    def n_TEX_IMAGE(self, n, p, s, var):
+        im = n.get('img')
+        if not im: self.bad(n, 'no image')
+        i = im.get('index', -1)
+        if i < 0:
+            T = self.opt.get('image_names')
+            if T is None: self.bad(n, 'image has no index in the package')
+            i = self.slot(T, im['name'])
+        if im.get('src') not in ('FILE', 'GENERATED', None): self.bad(n, f'image source {im["src"]}')
+        it = {'Linear': 1, 'Closest': 0}.get(p['interpolation'])
+        ex = {'REPEAT': 0, 'EXTEND': 1, 'CLIP': 2, 'MIRROR': 3}.get(p['extension'])
+        if it is None: self.bad(n, f'interpolation {p["interpolation"]}')
+        if ex is None: self.bad(n, f'extension {p["extension"]}')
+        self.slot(self.images, i)
+        lk = self.linked(n, 'Vector')
+        if p['projection'] == 'FLAT':
+            if lk:
+                v = self.inp(n, 'Vector', 'v', var)
+                d = v.args[0] if v.fmt == 'float3({0}, 0.0f)' else self.mk('d', '{0}.xy', v, cost=0)
+            else: d = self.uv('', var)
+            q = self.mk('q', 'hy_tex(%du, {0}, %du, %du)' % (i, ex, it), d, cost=40, reads=('img',))
+        elif p['projection'] == 'BOX':
+            v = self.inp(n, 'Vector', 'v', var) if lk else self.mk('v', 'float3({0}, 0.0f)', self.uv('', var), cost=0)
+            No = self.mk('v', 'hy_normal_w2o(c, c.N)', cost=12, reads=('N',))
+            w = self.mk('v', 'hy_box_weights({0}, %s)' % fnum(p['projection_blend']), No, cost=20)
+            q = self.mk('q', 'hy_tex_box(%du, {0}, {1}, {2}, %du, %du)' % (i, ex, it), v, No, w, cost=90, reads=('img',))
+        else: self.bad(n, f'projection {p["projection"]}')
+        if s == 'Alpha': return self.mk('f', '{0}.w', q, cost=0, zero=True, one=True), 'f'
+        return self.mk('v', '{0}.xyz', q, cost=0), 'c'
+
+    # ---- vectors
+    def n_MAPPING(self, n, p, s, var):
+        t = p['vector_type']
+        v, r, k = (self.inp(n, i, 'v', var) for i in ('Vector', 'Rotation', 'Scale'))
+        l = self.inp(n, 'Location', 'v', var) if t in ('POINT', 'TEXTURE') else None
+
+        def rot(x, inv):
+            if r.v is None: return self.mk('v', 'mul(%s)' % ('{0}, hy_euler_to_matrix({1})' if inv else 'hy_euler_to_matrix({1}), {0}'), x, r, cost=25)
+            if not np.any(r.v): return x
+            m = euler(r.v)
+            if inv: m = m.T
+            return self.mk('v', 'mul(float3x3(%s), {0})' % ', '.join(fnum(y) for y in m.ravel()), x, cost=6)
+        div = lambda a, b: self.mk('v', 'hy_safe_divide({0}, {1})', a, b, py=sdiv, cost=3)
+        if t == 'POINT': e = self.add(rot(self.mul(v, k), False), l)
+        elif t == 'TEXTURE': e = div(rot(self.sub(v, l), True), k)
+        elif t == 'VECTOR': e = rot(self.mul(v, k), False)
+        elif t == 'NORMAL': e = self.mk('v', 'hy_safe_normalize({0})', rot(div(v, k), False), cost=6)
+        else: self.bad(n, f'type {t}')
+        return e, 'v'
+
+    def n_NORMAL_MAP(self, n, p, s, var):
+        if var: self.bad(n, 'normal map inside a bump height is not supported')
+        st = self.maxv(self.inp(n, 'Strength', 'f', None), 0)
+        col = self.mul(self.sub(self.inp(n, 'Color', 'v', None), self.c([.5] * 3)), self.c(2.))
+        if p.get('convention', 'OPENGL') == 'DIRECTX': col = self.mul(col, self.c([1, -1, 1]))
+        if p['space'] == 'TANGENT':
+            self.flags.add('normal_os')
+            return self.mk('v', 'hy_normal_map_tangent(c, %du, {0}, {1})' % self.slot(self.tangents, 'tan:' + p['uv_map']), col, st, cost=60, reads=('tan', 'N', 'bf')), 'v'
+        o, b = p['space'].endswith('OBJECT'), p['space'].startswith('BLENDER')
+        return self.mk('v', 'hy_normal_map_space(c, {0}, {1}, %s, %s)' % (str(o).lower(), str(b).lower()), col, st, cost=25, reads=('N', 'bf')), 'v'
+
+    def n_BUMP(self, n, p, s, var):
+        if var: self.bad(n, 'bump inside a bump height is not supported')
+        if self.mode == 'emission': return self.c([0, 0, 0]), 'v'     # light evaluation has no bump feature in Cycles
+        N = self.normal(n, 'Normal', None)
+        if not self.linked(n, 'Height'): return N, 'v'
+        fw = self.inp(n, 'Filter Width', 'f', None) if 'Filter Width' in n['ins'] or self.linked(n, 'Filter Width') else self.c(.1)
+        if fw.v is None: self.bad(n, 'Filter Width must be constant')
+        w = float(fw.v)
+        h = [self.inp(n, 'Height', 'f', v) for v in (None, (0, w), (1, w))]
+        st, d = self.inp(n, 'Strength', 'f', None), self.inp(n, 'Distance', 'f', None)
+        if h[0] is h[1] is h[2] or self.isv(st, 0) or self.isv(d, 0): return N, 'v'
+        return self.mk('v', 'hy_bump(c, {0}, {1}, {2}, {3}, {4}, {5}, %s, %s)' % (fnum(w), str(bool(p['invert'])).lower()), *h, N, d, st, cost=45, reads=('N', 'Ng')), 'v'
+
+    # ---- inputs
+    def n_NEW_GEOMETRY(self, n, p, s, var):
+        if s == 'Position': return self.P(var), 'v'
+        if s == 'Normal': return self.N(), 'v'
+        if s == 'True Normal': return self.mk('v', 'c.Ng', cost=0, reads=('Ng',)), 'v'
+        if s == 'Incoming':
+            if var: self.bad(n, 'Incoming inside a bump height is not supported')
+            return self.mk('v', 'c.I', cost=0, reads=('I',)), 'v'
+        if s == 'Backfacing': return self.mk('f', '(c.backfacing ? 1.0f : 0.0f)', reads=('bf',), zero=True, one=True, tags=('cmp', 'unit')), 'f'
+        if s == 'Parametric': return self.mk('v', 'float3(1.0f - {0}.x - {0}.y, {0}.x, 0.0f)', self.bary(var)), 'v'
+        if s == 'Random Per Island':
+            self.flags.add('island')
+            return self.mk('f', 'c.island', cost=0, reads=('island',), tags=('unit',)), 'f'
+        self.bad(n, f'output {s}')
+
+    def n_TEX_COORD(self, n, p, s, var):
+        if p.get('from_instancer'): self.bad(n, 'From Instancer')
+        if s == 'Object': return self.Pobj(var), 'v'
+        if s == 'UV': return self.mk('v', 'float3({0}, 0.0f)', self.uv('', var), cost=0), 'v'
+        if s == 'Generated': return self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(var), cost=20, reads=('attr',)), 'v'
+        if s == 'Normal': return self.mk('v', 'hy_texco_normal(c)', cost=12, reads=('N',)), 'v'
+        if s == 'Camera': return self.mk('v', 'hy_texco_camera(c, {0})', self.P(var), cost=9, reads=('cam',)), 'v'
+        if s == 'Reflection' and not var: return self.mk('v', 'hy_texco_reflection(c)', cost=6, reads=('N', 'I')), 'v'
+        self.bad(n, f'output {s}' + (' inside a bump height' if var else ''))
+
+    def n_UVMAP(self, n, p, s, var):
+        if p.get('from_instancer'): self.bad(n, 'From Instancer')
+        return self.mk('v', 'float3({0}, 0.0f)', self.uv(p['uv_map'], var), cost=0), 'v'
+
+    def any_attr(self, n, name, s, var):
+        i, b = self.attr(name), self.bary(var)
+        if s == 'Fac': return self.mk('f', 'hy_attr_f(c, %du, {0})' % i, b, cost=15, reads=('attr',), zero=True, one=True), 'f'
+        if s == 'Alpha': return self.mk('f', '{0}.w', self.mk('q', 'hy_attr4(c, %du, {0})' % i, b, cost=20, reads=('attr',)), cost=0, zero=True, one=True), 'f'
+        return self.mk('v', 'hy_attr3(c, %du, {0})' % i, b, cost=20, reads=('attr',)), 'c' if s == 'Color' else 'v'
+
+    def n_ATTRIBUTE(self, n, p, s, var):
+        if p.get('attribute_type', 'GEOMETRY') != 'GEOMETRY': self.bad(n, f'attribute type {p["attribute_type"]}')
+        if not p['attribute_name']: return (self.c(0), 'f') if s in ('Fac', 'Alpha') else (self.c([0, 0, 0]), 'c' if s == 'Color' else 'v')
+        return self.any_attr(n, p['attribute_name'], s, var)
+
+    # Cycles 5.2 gives this node no bump offset (measured): no derivative inside a height.
+    def n_VERTEX_COLOR(self, n, p, s, var): return self.any_attr(n, p['layer_name'], s, None)
+
+    def n_OBJECT_INFO(self, n, p, s, var):
+        if s == 'Location': return self.mk('v', 'float3(c.o2w[0].w, c.o2w[1].w, c.o2w[2].w)', cost=0), 'v'
+        if s in ('Color', 'Alpha'):
+            self.flags.add('object_color')
+            return (self.mk('v', 'c.obj_color.xyz', cost=0), 'c') if s == 'Color' else (self.mk('f', 'c.obj_color.w', cost=0), 'f')
+        if s == 'Random':
+            self.flags.add('object_random')
+            return self.mk('f', 'c.obj_random', cost=0, tags=('unit',)), 'f'
+        self.bad(n, f'output {s}')
+
+    def n_CAMERA(self, n, p, s, var):
+        r = {'View Distance': ('f', 'hy_view_distance(c)'), 'View Z Depth': ('f', 'hy_view_z(c)'), 'View Vector': ('v', 'hy_view_vector(c)')}[s]
+        return self.mk(*r, cost=12, reads=('cam', 'P')), r[0]
+
+    def n_LIGHT_PATH(self, n, p, s, var):
+        if s in LP:
+            a, b = LP[s]
+            return self.mk('f', '(((c.%s & HY_%s_%s) != 0u) ? 1.0f : 0.0f)' % (a, 'VIS' if a == 'vis' else 'PATH', b), reads=('vis',), zero=True, one=True, tags=('cmp', 'unit')), 'f'
+        if s == 'Ray Length': return self.mk('f', 'c.ray_length', cost=0, reads=('ray',)), 'f'
+        if s == 'Ray Depth': return self.mk('f', '(float)(c.bounce + (((c.vis & HY_VIS_SHADOW) != 0u%s) ? 1u : 0u))' % (' || true' if self.mode == 'emission' else ''), reads=('ray',)), 'f'
+        d = {'Transparent Depth': 'transparent', 'Diffuse Depth': 'diffuse', 'Glossy Depth': 'glossy', 'Transmission Depth': 'transmission'}.get(s)
+        if d is None: self.bad(n, f'output {s}')
+        return self.mk('f', '(float)c.%s_bounce' % d, reads=('ray',)), 'f'
+
+    def n_FRESNEL(self, n, p, s, var):
+        return self.mk('f', 'hy_node_fresnel(c, {0}, {1})', self.normal(n, 'Normal', var), self.inp(n, 'IOR', 'f', var), cost=14, reads=('I', 'bf')), 'f'
+
+    def n_LAYER_WEIGHT(self, n, p, s, var):
+        return self.mk('f', 'hy_node_layer_weight_%s(c, {0}, {1})' % s.lower(), self.normal(n, 'Normal', var), self.inp(n, 'Blend', 'f', var), cost=14, reads=('I', 'bf')), 'f'
+
+    def n_AMBIENT_OCCLUSION(self, n, p, s, var):
+        if self.mode in ('shadow', 'emission'): ao = self.c(1)        # raytrace nodes are off in these kernels
+        else:
+            self.flags.add('ao')
+            N, d = self.normal(n, 'Normal', None), self.inp(n, 'Distance', 'f', None)
+            if self.linked(n, 'Normal'): N = self.mk('v', 'hy_safe_normalize({0})', N, cost=5)
+            ao = self.mk('f', 'hy_ao(c, {0}, {1}, %du, %s, %s)' % (p['samples'], str(p['only_local']).lower(), str(p['inside']).lower()), N, d, cost=3000, reads=('ao',), zero=True, one=True, tags=('unit',))
+        return (ao, 'f') if s == 'AO' else (self.mul(self.inp(n, 'Color', 'v', var), ao), 'c')
+
+    def n_BEVEL(self, n, p, s, var):
+        N = self.normal(n, 'Normal', None)
+        if self.mode in ('shadow', 'emission'): return N, 'v'
+        self.flags.add('bevel')
+        b = self.mk('v', 'hy_bevel(c, {0}, %du)' % p['samples'], self.inp(n, 'Radius', 'f', None), cost=3000, reads=('bevel',))
+        return (self.mk('v', 'hy_bevel_with_normal(c, {0}, {1})', b, N, cost=8, reads=('N',)) if self.linked(n, 'Normal') else b), 'v'
+
+    # ---- closures ------------------------------------------------------------------------------
+    def leaves(self):
+        """Closure nodes reached from the output with their total weight, in evaluation order."""
+        outs = [n for n in self.nodes.values() if n['type'] == 'OUTPUT_MATERIAL']
+        act = [n for n in outs if n['props'].get('is_active_output')] or outs
+        if len(act) > 1: act = [n for n in act if n['props'].get('target') == 'CYCLES'] or [n for n in act if n['props'].get('target') == 'ALL']
+        if len(act) != 1: raise Unsupported(f'material "{self.name}": no unique active output')
+        o = act[0]
+        for k in ('Displacement', 'Volume'):
+            if self.linked(o, k): self.bad(o, f'{k} is linked')
+        R = {}
+
+        def walk(link, w):
+            if self.isv(w, 0): return
+            n = self.nodes[link[0]]
+            t = n['type']
+            if n.get('mute'): self.bad(n, 'muted node (the exporter must resolve it)')
+            if t == 'REROUTE': kids = [('Input', w)]
+            elif t == 'MIX_SHADER':
+                f = self.sat(self.inp(n, 'Fac', 'f', None))
+                kids = [('Shader', self.mul(w, self.om(f))), ('Shader_001', self.mul(w, f))]
+            elif t == 'ADD_SHADER': kids = [('Shader', w), ('Shader_001', w)]
+            else:
+                R[n['name']] = self.add(R[n['name']], w) if n['name'] in R else w
+                return
+            for k, x in kids:
+                l = self.src.get((n['name'], k))
+                if l: walk(l, x)
+        l = self.src.get((o['name'], 'Surface'))
+        if l: walk(l, self.c(1))
+        return [(self.nodes[k], w) for k, w in R.items()]
+
+    def zero_in(self, n, name):
+        """The feature is off: unlinked and exactly 0."""
+        return not self.linked(n, name) and not np.any(np.asarray(n['ins'].get(name, 0.0), float))
+
+    def closures(self, what):
+        """what: 'transparency' / 'emission' -> one float3 value; 'surface' -> statements."""
+        tr, em, st, self.types = self.c([0, 0, 0]), self.c([0, 0, 0]), [], []
+        for n, w in self.leaves():
+            t, p, name = n['type'], n['props'], n['name']
+            i = lambda k, ty: self.inp(n, k, ty, None)
+            body = []
+            if t == 'BSDF_TRANSPARENT':
+                if what != 'emission': tr, body = self.gather(what, tr, i('Color', 'v'), w, 'hy_add_transparent(s, {0});')
+            elif t == 'EMISSION':
+                e = self.mul(i('Color', 'v'), i('Strength', 'f'))
+                if what != 'transparency': em, body = self.gather(what, em, e, w, 's.emission += {0};')
+            elif t == 'BSDF_DIFFUSE':
+                if what == 'surface':
+                    N, r, col = self.norm(n), i('Roughness', 'f'), i('Color', 'v')
+                    if self.isv(r, 0): body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('DIFFUSE'), (self.mul(col, w), N))]
+                    else: body = [Stmt('hy_setup_oren_nayar(s.cl[%d], c, {0}, {1}, {2}, {3});' % self.new_slot('OREN_NAYAR'), (self.mul(col, w), N, r, col), 40)]
+            elif t == 'BSDF_TRANSLUCENT':
+                if what == 'surface': body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('TRANSLUCENT'), (self.mul(i('Color', 'v'), w), self.validN(self.norm(n))))]
+            elif t in ('BSDF_GLOSSY', 'BSDF_ANISOTROPIC'):
+                if not self.zero_in(n, 'Anisotropy'): self.bad(n, 'Anisotropy')
+                if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
+                if what == 'surface':
+                    col = i('Color', 'v')
+                    body = [Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_glossy(s.cl[%d], c, {0}, {1}, {2}, {3}, %s);\n}}' % (self.new_slot('GGX_PLAIN'), str(p['distribution'] == 'MULTI_GGX').lower()),
+                                 (self.mul(col, w), self.validN(self.norm(n)), self.sat(i('Roughness', 'f')), col), 60)]
+            elif t == 'BSDF_PRINCIPLED':
+                tr, em, body = self.principled(n, p, w, what, tr, em)
+            else: self.bad(n, 'shader node is not supported')
+            if body: st += [Stmt(cond=self.ne0(w), body=body)] if w.v is None and w.zero else body
+        return tr if what == 'transparency' else em if what == 'emission' else st
+
+    def gather(self, what, acc, color, w, text):
+        e = self.splat(self.mul(color, w))
+        if self.isv(e, 0): return acc, []
+        return (acc, [Stmt(text, (e,))]) if what == 'surface' else (self.add(acc, e), [])
+
+    def new_slot(self, t):
+        self.types.append(t)
+        return len(self.types) - 1
+
+    def norm(self, n):
+        if not self.linked(n, 'Normal'): return self.N()
+        return self.mk('v', 'hy_safe_normalize_fallback({0}, c.N)', self.inp(n, 'Normal', 'v', None), cost=6, reads=('N',))
+
+    def validN(self, N): return self.mk('v', 'hy_maybe_valid_N(c, {0})', N, cost=30, reads=('Ng', 'I'))
+
+    def principled(self, n, p, w, what, tr, em):
+        for k in ('Subsurface Weight', 'Transmission Weight', 'Coat Weight', 'Sheen Weight', 'Anisotropic', 'Thin Film Thickness'):
+            if not self.zero_in(n, k): self.bad(n, f'{k} is not 0')
+        if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
+        i = lambda k, ty: self.inp(n, k, ty, None)
+        body = []
+        al = self.sat(i('Alpha', 'f'))
+        if what != 'emission' and not self.isv(al, 1):
+            tr, b = self.gather(what, tr, self.c([1, 1, 1]), self.mul(w, self.om(al)), 'hy_add_transparent(s, {0});')
+            body += b
+        if what == 'transparency': return tr, em, []
+        w = self.mul(w, al)
+        em, b = self.gather(what, em, self.mul(i('Emission Color', 'v'), i('Emission Strength', 'f')), w, 's.emission += {0};')
+        body += b
+        if what == 'emission' or self.isv(w, 0): return tr, em, body
+        multi = str(p['distribution'] == 'MULTI_GGX').lower()
+        base, metal, rough = self.maxv(i('Base Color', 'v'), 0), self.sat(i('Metallic', 'f')), self.sat(i('Roughness', 'f'))
+        self.colors.add(base)
+        tint, level, ior = self.maxv(i('Specular Tint', 'v'), 0), self.maxv(i('Specular IOR Level', 'f'), 0), self.maxv(i('IOR', 'f'), 1e-5)
+        N = self.norm(n)
+        VN = self.validN(N)
+        if not (metal.v is not None and metal.v <= 1e-5):
+            s = Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_f82(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);\n}}' % (self.new_slot('GGX_F82'), multi),
+                     (self.splat(self.mul(metal, w)), VN, rough, self.minv(base, 1), self.minv(tint, 1)), 90)
+            body.append(s if metal.v is not None else Stmt(cond=self.mk('b', '({0} > 1e-5f)', metal), body=[s]))
+            w = self.mul(w, self.om(metal))
+        if self.isv(w, 0): return tr, em, body
+        eta = self.mk('f', 'hy_principled_eta({0}, {1})', ior, level, py=principled_eta, cost=6)
+        f0 = self.mk('f', 'hy_principled_f0({0}, {1})', ior, level, py=principled_f0, cost=4)
+        dr = self.sat(i('Diffuse Roughness', 'f'))
+        txt, a = '{{\nfloat3 rem = {0};\n', [self.splat(w), N, base]
+        if not self.isv(eta, 1):
+            if eta.v is None: self.etas.append(None); sl = 'hy_schlick_ior_s({4}, dot(c.I, {3}), {5})'
+            else:
+                if float(eta.v) not in self.etas: self.etas.append(float(eta.v))
+                sl = '$S%d({4}, dot(c.I, {3}))' % self.etas.index(float(eta.v))
+            txt += 'if (%shy_reflective_caustics(c)) {{\n  rem = hy_setup_schlick(s.cl[%d], c, rem, {3}, {4}, {5}, {6}, %s, %s);\n}}\n' % ('' if eta.v is not None else '{5} != 1.0f && ', self.new_slot('GGX'), sl, multi)
+            a += [VN, rough, eta, self.splat(self.mul(tint, f0))]
+        k = len(a)
+        if dr.v is not None and dr.v < 1e-5: txt += 'hy_setup_diffuse(s.cl[%d], {2} * rem, {1});\n}}' % self.new_slot('DIFFUSE')
+        else:
+            txt += 'hy_setup_oren_nayar(s.cl[%d], c, {2} * rem, {1}, {%d}, {2});\n}}' % (self.new_slot('OREN_NAYAR'), k)
+            a.append(dr)
+        s = Stmt(txt, a, 120)
+        body.append(s if not (w.v is None and w.zero) else Stmt(cond=self.ne0(w), body=[s]))
+        return tr, em, body
+
+    # ---- cutout ------------------------------------------------------------------------------------
+    def classify(self, T):
+        """How the transparency behaves: kind, plus the factors with a known value on opaque hits."""
+        if self.isv(T, 0): return 'none', {}
+        atoms, st, seen = [], [T], set()
+        while st:
+            e = st.pop()
+            if e in seen: continue
+            seen.add(e)
+            if e.v is not None: continue
+            if 'cmp' in e.tags: atoms.append(e)
+            elif e.py or e.lazy or e.tags & {'ne0', 'ne1'} or e.fmt in ('((float3){0})', '{0}.x', '{0}.y', '{0}.z'): st.extend(e.args)
+            else: return 'non_binary', {}
+        if len(atoms) > 8 or any(a.reads & NOT_IN_CUTOUT for a in atoms): return 'non_binary', {}
+        order = sorted(seen, key=lambda e: e.i)
+        vals, known = set(), [set() for _ in atoms]
+        for m in range(1 << len(atoms)):
+            V = {}
+            for e in order:
+                if e in atoms: V[e] = F((m >> atoms.index(e)) & 1)
+                elif e.v is not None: V[e] = e.v
+                elif any(a not in V for a in e.args): continue      # only reached below an atom
+                else:
+                    a = [V[x] for x in e.args]
+                    with np.errstate(all='ignore'):
+                        V[e] = (a[1] if a[0] else a[2]) if e.lazy else a[0] != 0 if 'ne0' in e.tags else a[0] != 1 if 'ne1' in e.tags else \
+                            np.array([a[0]] * 3, F) if e.fmt == '((float3){0})' else a[0]['xyz'.index(e.fmt[-1])] if e.fmt[:4] == '{0}.' else e.py(*a)
+            v = tuple(float(x) for x in np.asarray(V[T], F).ravel())
+            vals.add(v)
+            if not any(v):
+                for k, a in enumerate(atoms): known[k].add((m >> k) & 1)
+        if vals == {(0., 0., 0.)}: return 'always_opaque', {}
+        if not vals <= {(0., 0., 0.), (1., 1., 1.)}: return 'non_binary', {}
+        return 'binary', {a: self.c(float(k.copy().pop())) for a, k in zip(atoms, known) if len(k) == 1}
+
+
+# ---- material cache -----------------------------------------------------------------------------------
+# Values that depend only on the surface point (position, normals, attributes, textures, object data, AO and bevel samples) can be
+# cached by the engine. What the incoming ray changes (view vector, camera, ray type, ray length) stays in the live part.
+LIVE_READS = {'I', 'cam', 'vis', 'ray'}
+CACHE_KEEP = 60.0      # static values cheaper than this are computed again instead of stored
+CACHE_MIN = 400.0      # materials with less static work than this are not cached
+NORMAL_FMT = ('hy_safe_normalize_fallback(', 'hy_bump(', 'hy_normal_map_', 'hy_bevel')
+PACK = {'n': 32, 'c': 32, 'v': 48, 'f': 16, 'd': 32, 'q': 64}      # bits: octahedral normal, shared exponent colour, half floats
+
+
+def split_static(m, st, colors):
+    """Cuts the surface statements into a static part (assignments to y.*) and a live part that reads y.*.
+    Returns None when nothing is worth it, else (static statements, live statements, fields, static cost)."""
+    ir = m.ir
+    chosen, order = {}, []
+    is_static = lambda e: not (e.reads & LIVE_READS)
+
+    def cost_left(e):
+        seen, q, c = set(), [e], 0.0
+        while q:
+            x = q.pop()
+            if x in seen or x.v is not None or x in chosen: continue
+            seen.add(x); c += x.cost; q.extend(x.args)
+        return c
+    cand, seen = [], set()
+
+    def visit(e):
+        if e in seen or e.v is not None: return
+        seen.add(e)
+        if is_static(e): cand.append(e)
+        else:
+            for a in e.args: visit(a)
+
+    def walk(sts):
+        for s in sts:
+            for a in s.args: visit(a)
+            if s.cond is not None: visit(s.cond); walk(s.body)
+    walk(st)
+    for e in sorted(cand, key=lambda e: e.i):
+        if e.t == 'V': return None                              # a whole Voronoi record used by a live node: not worth handling
+        while e.t == 'b' and len(e.args) == 1: e = e.args[0]    # store the number behind a comparison
+        if e.v is not None or e in chosen or cost_left(e) < CACHE_KEEP: continue
+        if e.t == 'b': return None
+        k = e.t
+        if k == 'v': k = 'n' if e.fmt.startswith(NORMAL_FMT) else 'c' if e in colors else 'v'
+        chosen[e] = ('%s%d' % (k, len(order)), k); order.append(e)
+    if not order: return None
+    total = sum(x.cost for x in reach(order) if x.v is None)
+    memo = {}
+
+    def rebuild(e):
+        if e.v is not None: return e
+        r = memo.get(e)
+        if r is None:
+            if e in chosen: r = ir.mk(e.t, 'y.' + chosen[e][0], cost=0, tags=e.tags, zero=e.zero, one=e.one)
+            else:
+                a = [rebuild(x) for x in e.args]
+                r = ir.choose(*a) if e.lazy else ir.mk(e.t, e.fmt, *a, py=e.py, cost=e.cost, tags=e.tags, reads=e.reads, zero=e.zero, one=e.one)
+            memo[e] = r
+        return r
+
+    def used(e, acc, seen):
+        if e in seen or e.v is not None: return
+        seen.add(e)
+        if e in chosen: acc.append(e)
+        else:
+            for a in e.args: used(a, acc, seen)
+
+    def part(sts):
+        fix, live, seen, done = [], [], set(), set()
+        for s in sts:
+            acc = []
+            for a in list(s.args) + ([s.cond] if s.cond is not None else []): used(a, acc, seen)
+            for e in acc:
+                if e not in done: done.add(e); fix.append(Stmt('y.%s = {0};' % chosen[e][0], (e,), 1))
+            if s.cond is not None:
+                f, l = part(s.body)
+                if f: fix += [Stmt(cond=s.cond, body=f)] if is_static(s.cond) else f
+                live.append(Stmt(cond=rebuild(s.cond), body=l, cost=s.cost))
+            else: live.append(Stmt(s.fmt, [rebuild(a) for a in s.args], s.cost))
+        return fix, live
+    fix, live = part(st)
+    return fix, live, [chosen[e] for e in order], total
+
+
+def pack_code(fields):
+    """struct HyStatic, hy_static_pack() / hy_static_unpack(): 16 bit pieces, largest fields first."""
+    fs = sorted(fields, key=lambda f: -PACK[f[1]])
+    T = {'n': 'float3', 'c': 'float3', 'v': 'float3', 'f': 'float', 'd': 'float2', 'q': 'float4'}
+    s = 'struct HyStatic {\n' + ''.join('  %s %s;\n' % (T[k], n) for n, k in fields) + '};\n'
+    half, put, get = 0, [], []
+    def h(i): return 'w[%d]%s' % (i // 2, ' >> 16' if i & 1 else ' & 0xffffu')
+    for n, k in fs:
+        if k in 'nc':                                       # whole words (half is even here: 64 and 32 bit fields come first, 48 bit ones pair up)
+            if half & 1: half += 1
+            fn = 'hy_pack_normal(c, y.%s)' % n if k == 'n' else 'hy_pack_color(y.%s, rnd)' % n
+            put.append('w[%d] = %s;' % (half // 2, fn)); get.append('y.%s = %s;' % (n, ('hy_unpack_normal(c, w[%d])' if k == 'n' else 'hy_unpack_color(w[%d])') % (half // 2))); half += 2
+        else:
+            comp = {'f': [''], 'd': ['.x', '.y'], 'v': ['.x', '.y', '.z'], 'q': ['.x', '.y', '.z', '.w']}[k]
+            for q in comp:
+                put.append('w[%d] |= f32tof16(y.%s%s)%s;' % (half // 2, n, q, ' << 16' if half & 1 else '')); get.append('y.%s%s = f16tof32(%s);' % (n, q, h(half))); half += 1
+    words = (half + 1) // 2
+    s += '#define HY_STATIC_WORDS %d\n' % words
+    s += 'void hy_static_pack(ShadeCtx c, HyStatic y, float rnd, out uint w[HY_STATIC_WORDS])\n{\n  [unroll] for (uint i = 0; i < HY_STATIC_WORDS; i++) w[i] = 0;\n  ' + '\n  '.join(put) + '\n}\n'
+    s += 'void hy_static_unpack(ShadeCtx c, uint w[HY_STATIC_WORDS], out HyStatic y)\n{\n  ' + '\n  '.join(get) + '\n}\n'
+    return s, words
+
+
+# ---- output ------------------------------------------------------------------------------------------
+_T = np.load(os.path.join(HERE, 'ggx_tables.npz'))
+
+
+def schlick_slice(eta):
+    """ggx_gen_schlick_ior_s at one IOR: 16 x 16 (roughness, cosNI)."""
+    t = _T['ggx_gen_schlick_ior_s'].reshape(16, 256)
+    z = min(max(math.sqrt(abs((eta - 1) / (eta + 1))), 0), 1) * 15
+    k = min(int(z), 15)
+    return (1 - (z - k)) * t[k] + (z - k) * t[min(k + 1, 15)]
+
+
+def ramp_decl(i, d):
+    t = np.frombuffer(d[0], F).reshape(-1, 4)
+    return 'static const float4 hy_ramp%d_table[%d] = {\n%s};\nHY_RAMP_LOOKUP(hy_ramp%d, float4, hy_ramp%d_table, %d, %s)\n' % (
+        i, len(t), ',\n'.join('  ' + ', '.join('float4(%s)' % ', '.join(fnum(x) for x in r) for r in t[j:j + 2]) for j in range(0, len(t), 2)), i, i, len(t), str(d[1]).lower())
+
+
+def compile_one(index, name, tree, opt):
+    m = Mat(index, name, tree, opt)
+    kind, subst = m.classify(m.closures('transparency'))
+    cut = None
+    if kind == 'binary' and opt.get('no_cutout'): kind, subst = 'non_binary', {}     # reference for check/cutout_test.py
+    if kind == 'binary':
+        T = m.closures('transparency')
+        cut = emit(m.ir, [Stmt('return !({0} != 0.0f);', (m.comp(T, 0),))])
+        nd = len(m.decls)
+        cut_decl = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls))
+    m.mode = 'shadow'
+    transp = emit(m.ir, [Stmt('return {0};', (m.closures('transparency') if kind == 'non_binary' else m.c([0, 0, 0]),))])
+    m.mode, em = 'emission', None
+    em = m.closures('emission')
+    emissive = not m.isv(em, 0)
+    emission = emit(m.ir, [Stmt('return {0};', (em,))])
+    # Surface hit. A binary cutout has been resolved by the traversal, so the hit is opaque here.
+    m.mode, m.memo, m.ir.subst = 'surface', {}, subst
+    m.flags -= {'ao', 'bevel'}
+    st = m.closures('surface')
+    if kind != 'non_binary': st = drop_transparent(st)
+    body = emit(m.ir, st)
+    cut3 = split_static(m, st, m.colors) if opt.get('cache', True) else None
+    if cut3 and cut3[3] < CACHE_MIN: cut3 = None
+    if cut3:
+        fix, live, fields, scost = cut3
+        bn = batch_noise(m.ir, fix) if opt.get('batch', True) else None
+        fix, live = emit(m.ir, bn[0] if bn else fix), emit(m.ir, live)
+    m.ir.subst = {}
+    types = m.types
+    d = ['#define HY_MAX_CLOSURES %d' % len(types)]
+    if types: d.append('#define HY_CL_TYPES %s' % ', '.join('HY_CL_' + t for t in types))
+    d += ['#define HY_CAUSTICS_REFLECTIVE %d' % opt['caustics_reflective'], '#define HY_FILTER_GLOSSY %s' % fnum(1 / opt['blur_glossy'] if opt['blur_glossy'] > 0 else 0),
+          '#define HY_BUMP_MAP_CORRECTION %d' % opt['bump_correction'].get(name, 1)]
+    etas = [e for e in m.etas if e is not None]
+    if None in m.etas: d.append('#define HY_NEED_SCHLICK_IOR_3D')
+    if m.etas:
+        if etas:
+            d.append('#define HY_SCHLICK_DECL ' + ' '.join('static const float hy_schlick_t%d[256] = {%s}; HY_SCHLICK_SLICE(hy_schlick_c%d, hy_schlick_t%d)' % (
+                i, ', '.join(fnum(x) for x in schlick_slice(e)), i, i) for i, e in enumerate(etas)))
+        ch = 'hy_schlick_ior_s(r, mu, i)' if None in m.etas else 'hy_schlick_c%d(r, mu)' % (len(etas) - 1)
+        for i, e in list(enumerate(etas))[::-1][0 if None in m.etas else 1:]: ch = '((i) == %s ? hy_schlick_c%d(r, mu) : %s)' % (fnum(e), i, ch)
+        d.append('#define HY_SCHLICK_ALBEDO(r, mu, i) ' + ch)
+        pos = {j: etas.index(e) for j, e in enumerate(m.etas) if e is not None}
+        for j, q in pos.items():
+            body = body.replace('$S%d(' % j, 'hy_schlick_c%d(' % q)
+            if cut3: live = live.replace('$S%d(' % j, 'hy_schlick_c%d(' % q)
+    src = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py. Material %d: %s */\n' % (index, name.replace('*/', '* /'))
+    src += '\n'.join(d) + '\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n\n' + ''.join(ramp_decl(i, x) for i, x in enumerate(m.decls))
+    words = 0
+    if cut3:
+        # HY_STATIC_WORDS defined = the material can be cached. material_eval() stays the plain version.
+        ps, words = pack_code(fields)
+        if bn: src = src.replace('#include "nodes.hlsli"', '#ifdef HY_CACHE_PART\n#define HY_NOISE_N %d\n#define HY_NOISE_Q %d\n#define HY_NOISE_CONSTS %s\n#endif\n#include "nodes.hlsli"' % (len(bn[1]), bn[2], ', '.join(bn[1])), 1)
+        src += '\n#ifdef HY_CACHE_PART\n#include "static_pack.hlsli"\n' + ps + 'void material_static(inout ShadeCtx c, out HyStatic y)\n{\n  y = (HyStatic)0;\n' + fix + '}\n'
+        src += 'void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live + '  hy_surface_finish(s, c);\n}\n#endif\n'
+    src += '\nvoid material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body + '  hy_surface_finish(s, c);\n}\n'
+    src += '\nfloat3 material_transparency(inout ShadeCtx c)\n{\n' + transp + '}\n\nfloat3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
+    # Shading part for the shared shaders (see share()): without the static code when that is cached
+    code = (ps + 'void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live if cut3 else 'void material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body) + '  hy_surface_finish(s, c);\n}\n'
+    if emissive: code += 'float3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
+    one = len(etas) == 1 and None not in m.etas                 # one constant IOR: its table goes to the parameters
+    head = [x for x in d if not (one and x.startswith('#define HY_SCHLICK_DECL'))] + (['#define HY_SCHLICK_DECL HY_SCHLICK_SLICE_F(hy_schlick_c0, hy_par_table)', 'float hy_par_table(uint i);'] if one else [])
+    unit = dict(head=head, ramps=''.join(ramp_decl(i, x) for i, x in enumerate(m.decls) if 'hy_ramp%d(' % i in code), code=code, table=schlick_slice(etas[0]) if one else [],
+                kind=(bool(cut3), emissive, 'bevel' in m.flags, not cut3 and bool(m.flags & {'ao', 'bevel'})))
+    reads = m.attrs + m.uvs + m.tangents + (['island'] if 'island' in m.flags else [])
+    meta = dict(index=index, name=name, file='mat_%03d.hlsl' % index, attrs=m.attrs, uvs=m.uvs, tangents=m.tangents, normal_os='normal_os' in m.flags, reads=reads, images=m.images,
+                values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
+                uses_ao='ao' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
+                uses_object_color='object_color' in m.flags, max_closures=len(types), closure_types=types,
+                cache=dict(words=words, cost=cut3[3], fields=[k for _, k in fields]) if cut3 else None)
+    if cut:
+        ren = lambda s: s.replace('hy_ramp', 'hy_cut%d_ramp' % index)
+        cut = ren(cut_decl) + 'bool hy_cutout_%d(ShadeCtx c)\n{\n%s}\n' % (index, ren(cut))
+    return src, meta, cut, unit
+
+
+LITERAL = re.compile(r'(?<![A-Za-z_0-9.])-?[0-9]+[.]?[0-9]*(?:e[-+]?[0-9]+)?f(?![A-Za-z_0-9])')
+LOCAL = re.compile(r'\b[a-zA-Z][0-9]+\b')
+
+
+def share(units, metas, out, lib):
+    """Materials whose shading code differs only in numbers share one shader, live_NNN.hlsl; the numbers that differ become hy_par(i).
+    Fewer, larger dispatches and less code on the GPU, same arithmetic. params.bin: uint offset per material, then the floats
+    (Schlick table if any, then hy_par(0..))."""
+    groups = {}
+    for k, u in enumerate(units):
+        ids = {}
+        def ren(x): return ids.setdefault(x.group(0), x.group(0)[0] + str(len(ids)))
+        code = u['code']
+        body = code[code.index('void material_'):]
+        fixed = code[:code.index('void material_')]                # HyStatic and its packing: field names must stay as they are in both parts
+        names = {n: 'y_%d' % i for i, n in enumerate(re.findall(r'float[234]? ([a-z][0-9]+);', fixed))}
+        fixed = re.sub(r'\b(%s)\b' % '|'.join(names), lambda x: names[x.group(0)], fixed) if names else fixed
+        body = re.sub(r'\by[.]([a-z][0-9]+)', lambda x: 'y.' + names[x.group(1)], body)
+        body = LOCAL.sub(ren, body)
+        nums = LITERAL.findall(body)
+        groups.setdefault((tuple(u['head']), u['ramps'], fixed, LITERAL.sub('\0', body), u['kind']), []).append((k, nums))
+    offsets, data, res = [0] * (max(m['index'] for m in metas) + 1), [], []
+    for g, ((head, ramps, fixed, body, kind), mem) in enumerate(sorted(groups.items(), key=lambda x: x[1][0][0])):
+        cols, rep = {}, []
+        for c in zip(*(n for _, n in mem)): rep.append(c[0] if len(set(c)) == 1 else 'hy_par(%du)' % cols.setdefault(c, len(cols)))
+        it = iter(rep)
+        s = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py. Shading of %d material(s): %s */\nfloat hy_par(uint i);\n' % (
+            len(mem), ', '.join(metas[k]['name'] for k, _ in mem).replace('*/', '* /'))
+        s += '\n'.join(head) + '\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n' + ('#include "static_pack.hlsli"\n' if kind[0] else '') + '\n' + ramps + fixed
+        s += re.sub('\0', lambda _: next(it), body)
+        f = 'live_%03d.hlsl' % g
+        write(os.path.join(out, f), s)
+        res.append(dict(file=f, materials=[metas[k]['index'] for k, _ in mem], cached=kind[0], emissive=kind[1], uses_bevel=kind[2], uses_rt=kind[3], params=len(cols), table=len(units[mem[0][0]]['table']),
+                        hash=hashlib.sha1(lib.digest() + s.encode()).hexdigest()))
+        for j, (k, _) in enumerate(mem):
+            offsets[metas[k]['index']] = len(data)
+            data += [float(x) for x in units[k]['table']] + [float(c[j][:-1]) for c in cols]
+    b = np.array([len(offsets) + o for o in offsets], '<u4').tobytes() + np.array(data, '<f4').tobytes()
+    with open(os.path.join(out, 'params.bin'), 'wb') as f: f.write(b)
+    return res
+
+
+def drop_transparent(st):
+    r = []
+    for s in st:
+        if s.cond is not None:
+            s.body = drop_transparent(s.body)
+            if s.body: r.append(s)
+        elif not s.fmt.startswith('hy_add_transparent('): r.append(s)
+    return r
+
+
+def load(path):
+    if os.path.isdir(path): path = os.path.join(path, 'scene.json')
+    with open(path, encoding='utf-8') as f: j = json.load(f)
+    opt = dict(values=[], rgb_to_y=[0.2126390, 0.7151687, 0.0721923], bump_correction={})
+    if 'mats' in j:
+        mats = [(k, v['tree']) for k, v in j['mats'].items()]
+        cy = j['cycles']
+        opt.update(caustics_reflective=int(cy['caustics_reflective']), blur_glossy=cy['blur_glossy'], image_names=[],
+                   bump_correction={k: int(v['cyc']['use_bump_map_correction']) for k, v in j['mats'].items()},
+                   stub_ramp=dict(interpolation='LINEAR', color_mode='RGB', hue_interpolation='NEAR', elements=[[0, [0, 0, 0, 1]], [1, [1, 1, 1, 1]]]))
+    else:
+        mats = [(m['name'], m['tree']) for m in j['materials']]
+        r = j['render']
+        opt.update(caustics_reflective=int(bool(r['caustics'][0])), blur_glossy=r['blur_glossy'],
+                   bump_correction={m['name']: int(m.get('use_bump_map_correction', True)) for m in j['materials']})
+        if r.get('rgb_to_y'): opt['rgb_to_y'] = r['rgb_to_y']
+    return mats, opt
+
+
+def write(path, s):
+    """Keep the file time when nothing changed, so PSO caches stay valid."""
+    try:
+        with open(path, encoding='utf-8', newline='') as f:
+            if f.read() == s: return
+    except FileNotFoundError: pass
+    with open(path, 'w', encoding='utf-8', newline='') as f: f.write(s)
+
+
+def build(src, out, only=None, quiet=False, batch=True):
+    t0 = time.time()
+    mats, opt = load(src)
+    opt["batch"] = batch
+    os.makedirs(out, exist_ok=True)
+    lib = hashlib.sha1()
+    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'closures.hlsli', 'ggx_tables.hlsli'):
+        with open(os.path.join(SHADERS, f), 'rb') as h: lib.update(h.read())
+    metas, cuts, errs, units = [], [], [], []
+    for i, (name, tree) in enumerate(mats):
+        if only and name not in only: continue
+        try: s, meta, cut, unit = compile_one(i, name, tree, opt)
+        except Unsupported as e:
+            errs.append(str(e))
+            continue
+        meta['hash'] = hashlib.sha1(lib.digest() + s.encode()).hexdigest()
+        write(os.path.join(out, meta['file']), s)
+        metas.append(meta); units.append(unit)
+        if cut: cuts.append((i, cut))
+    if errs: raise Unsupported('%d unsupported material(s):\n  ' % len(errs) + '\n  '.join(errs))
+    s = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py: binary cutouts. */\n#ifndef HAYATE_CUTOUT_HLSLI\n#define HAYATE_CUTOUT_HLSLI\n#include "nodes.hlsli"\n\n'
+    s += '\n'.join(c for _, c in cuts) + '\n/* true = the hit counts, false = the ray goes on. Needs P, bary, inst, prim, the transforms and the streams of the material. */\nbool hy_cutout(uint mat, ShadeCtx c)\n{\n'
+    if cuts: s += '  switch (mat) {\n' + ''.join('    case %du: return hy_cutout_%d(c);\n' % (i, i) for i, _ in cuts) + '    default: break;\n  }\n'
+    s += '  return true;\n}\n#endif\n'
+    write(os.path.join(out, 'cutout.hlsli'), s)
+    J = dict(version=1, materials=metas, values=opt['values'], shared=share(units, metas, out, lib))
+    if opt.get('image_names') is not None: J['probe_image_names'] = opt['image_names']
+    write(os.path.join(out, 'materials_meta.json'), json.dumps(J, indent=1, ensure_ascii=False))
+    if not quiet: print('%d materials, %d cutouts, %.1f s -> %s' % (len(metas), len(cuts), time.time() - t0, out))
+    return J
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('src')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--only', nargs='*')
+    ap.add_argument('--no-batch', action='store_true', help='do not collect noise calls into batches (same values, slower)')
+    a = ap.parse_args()
+    rc = []
+
+    def go():
+        try: build(a.src, a.out, a.only, batch=not a.no_batch)
+        except Unsupported as e:
+            print('ERROR:', e, file=sys.stderr)
+            rc.append(1)
+    # deep node chains
+    sys.setrecursionlimit(100000)
+    threading.stack_size(200 << 20)
+    t = threading.Thread(target=lambda: go())
+    t.start()
+    t.join()
+    sys.exit(1 if rc else 0)
+
+
+if __name__ == '__main__':
+    main()

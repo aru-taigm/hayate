@@ -1,0 +1,112 @@
+# How Hayate works
+
+Goal: the same picture as Cycles, measured, in a fraction of the time, for animations. Two rules follow from that:
+- Every node, closure and sampling rule follows the Cycles 5.2 kernel, and tests compare it with Cycles.
+- What is not supported stops the render with a message that names the object or node. It is never approximated silently.
+
+## Where the speed comes from
+1. **One compute shader per material.** Cycles interprets the node graph at run time. Hayate translates each graph to HLSL, removes what cannot influence the picture, shares common subexpressions and compiles the rest. Materials that differ
+   only in numbers share a shader. Expensive shaders do not overlap on the GPU, because they would evict each other from the instruction cache.
+2. **Hardware ray tracing with opacity micromaps.** Leaf cutouts are baked into micromaps, so most alpha tests never reach a shader.
+3. **A wavefront path tracer sorted by material** (D3D12, inline RayQuery, ExecuteIndirect), with next event estimation and MIS as in Cycles.
+4. **A material cache.** The part of a material that does not depend on the ray (colours, roughness, bumped normal, AO and bevel results) is kept in a hash table over world space, with cells of about .7 pixel. Half of the camera hits are evaluated anew
+   every time, so fine detail stays. The tag of an entry holds the material number, and the entry carries a checksum: two shaders may write the same line at the same time, and a mixture of both must not be used.
+   `--no-cache` switches it off. Measured against renders without cache, the mean colour is the same within .05 %.
+5. **A denoiser that looks at past and future frames.** Frame n is built from the raw samples of frames n-4 .. n+4, moved along with the camera and the surfaces, then OpenImageDenoise runs, then a short temporal average. It needs fewer samples for the
+   same error, and flickers less. The samples of neighbouring frames are never the same ones.
+6. **Overlap.** Blender exports the next frames, the engine uploads the next frame and writes the last one while the GPU renders.
+
+The denoiser needs neighbours. A single still therefore costs as much as nine or more frames with `--denoise temporal`; use `--denoise oidn` there. The first and last two frames of a sequence have neighbours on one side only and are a little noisier.
+
+## Architecture
+Blender (export/, python) --package--> compiler/ (python: node graphs -> HLSL) --> engine/hayate.exe (C++20, D3D12+DXR 1.2 compute wavefront) --> denoise --> EXR
+Wavefront: raygen -> trace (compute RayQuery, OMM, alpha test for UNKNOWN microtriangles) -> GPU count-sort by material -> ExecuteIndirect, one specialised compute PSO
+per material (no interpreter) -> shadow/NEE queue -> next bounce. PSOs compile in parallel and are cached on disk by hash.
+
+## Contract 1: package (directory), little endian raw .bin + scene.json
+scene.json = {version:1, render:{w,h,fps, filter:"BLACKMAN_HARRIS",filter_width, bounces:{total,diffuse,glossy,transmission,transparent}, clamp_direct, clamp_indirect, blur_glossy,
+ caustics:[refl,refr], exposure}, images:[{name,file,w,h,channels,format:"u8"|"u16"|"f32",colorspace:"sRGB"|"Non-Color"|...,alpha_mode}],
+ materials:[{name, tree, transparent_shadow}],   # tree = {nodes:[...], links:[...]} (written by class Tree in export/hayate_export.py), node["ramp"]={interpolation,color_mode,hue_interpolation,elements:[[pos,[r,g,b,a]]]},
+                                                 # node["curves"] if ever used, and node["img"]["index"] -> images[]
+ meshes:[{name, nverts, ntris, dynamic:bool, bounds, materials:[material index per slot], streams:{name:{file,offset,format,domain}}}],
+ world:{tree, env:{file,w,h (equirect f32x3 lat-long in the Cycles direction mapping, WITHOUT sun disc, strength applied)}, sun:{dir,angular_radius,radiance_rgb_center,limb params or small f32 LUT}}}
+Streams: pos f32x3 POINT; idx u32x3 TRI; mat u16 TRI (slot); nrm: snorm16x2 octahedral CORNER (shading normals incl. custom/sharp); uv:<name> f32x2 CORNER; tan:<uvname> snorm16x4 CORNER (oct xy, sign, 0)
+ only when a NormalMap needs it; attr:<name> f32xN POINT or CORNER as-is; island f32 TRI (= Cycles Random Per Island value); smooth: flat faces simply carry the face normal per corner.
+ Only export streams that some material on that mesh really reads. Generated coords: attr:generated f32x3 POINT when used.
+ Cycles details to reproduce and VERIFY against real Cycles renders: Random Per Island = hash_uint_to_float(root) of a union-find by rank joined over mesh edges in edge order; Object Info Random = hash of object name (random_id).
+frames/NNNN.json + NNNN.bin (per frame): {cam:{matrix samples over shutter: >=3 4x4 world matrices + times, lens->fov/sensor data, clip, focus, fstop, blades, rotation, ratio, shutter}, 
+ instances:{file:NNNN.bin offset,count, record: mesh u32, object_index u32, random f32, color f32x4, transform f32x12 (row major 3x4), prev_transform f32x12(previous frame)},
+ dynamic:[{mesh, pos offset, nrm offset}] (absolute new pos/nrm), values:{ "<material>/<node>": float or [..] } for Value-type nodes whose default changes per frame}
+ A frame is complete only when NNNN.json exists (write .bin first, then rename json into place) so export can run concurrently with rendering (ring: exporter keeps at most K frames ahead, engine deletes consumed ones with --consume).
+ The engine reads exactly these keys:
+  frame json "cam": {"samples":[{"t":0..1 (0=shutter open,1=close; uniform steps, odd count),"m":[16 floats row major, Blender camera world matrix (looks along -Z, NOT flipped)]}],
+   "viewplane":[left,right,bottom,top] on the plane at distance 1 (full frame, sensor fit + pixel aspect + shift already applied, x right, y up), "clip":[near,far], "focus":m, "aperture_radius":m (= lens*1e-3/(2*fstop), 0 = no DOF),
+   "blades":int (0 = disk), "rotation":rad, "ratio":float, "shutter":frames (0 = no motion blur), optional "viewplane_pre"/"viewplane_post" when the lens is animated inside the shutter}
+  frame json: {"frame":int, "cam":{..}, "instances":{"offset":bytes,"count":n,"stride":136}, "dynamic":[{"mesh":i,"pos":offset,"nrm":offset}], "values":{"<material>/<node>":x}}; NNNN.bin sits next to it. All offsets are in bytes and multiples of 16.
+  scene.json world.sun: null or {"dir":[3] (towards the sun), "angular_radius":rad, "radiance_bottom":[3], "radiance_top":[3] (rgb at the lower/upper edge of the disc, sun_intensity + strength applied, no limb), "limb":0.6, "horizon":earth_intersection_angle rad}
+   evaluated as in svm/sky.h: mix(bottom,top,(elev-sun_elev)/(2 r)+.5)*(1-limb*(1-sqrt(1-(a/r)^2))), added on top of env. world.env as above: texel centres, v=0 is the bottom (theta = pi*(1-v)), direction_to_equirectangular().
+  streams entry: {"file":name relative to the package,"offset":bytes,"format":"f32x3|u32x3|u16|f32|f32x2|f32x4|snorm16x2|snorm16x4","domain":"POINT|CORNER|TRI"}. images entry "file" = raw texels, row 0 = BOTTOM row (Blender order), no mips.
+
+### Contract 1 details, fixed by export/ (exact names and conventions; see export/README.md)
+ - Tangent space Normal Map in Cycles 5.2 (kernel/geom/triangle.h): triangle_smooth_normal_unnormalized_object_space() DOES normalise the interpolated object space normal, in spite of its name; the interpolated tangent is not normalised.
+   So hy_normal_map_tangent uses normalize(hy_normal_os(c)). Without it the mapped normal is off by up to .02-.05 on coarse meshes (measured in export/tests/verify_package.py against Cycles).
+ - Images and the env map: row 0 is the BOTTOM row (v=0). Channels as in the file (1 = grey, 2 = grey+alpha, 3 = rgb, 4 = rgba), sample values as stored (colorspace NOT applied, alpha NOT premultiplied; alpha_mode = Blender's STRAIGHT|PREMUL|CHANNEL_PACKED|NONE).
+ - Env mapping (Cycles direction_to_equirectangular): u = 0.5 - atan2(d.y,d.x)/(2pi), v = 1 - acos(d.z)/pi; texel centres at (i+.5)/size. Sun (or null): the engine's keys above plus radiance_rgb_center, irradiance_normal:
+   L(d) = lerp(bottom, top, (elev(d)-elev(sun))/(2*angular_radius)+0.5) * (1 - limb*(1-sqrt(1-(angle/angular_radius)^2))) added on top of env inside angular_radius. Optional env_horizon = {file,w,h,elev_min,elev_max}: finer strip near the horizon.
+ - Mesh streams live in geometry.bin (file+offset per stream). oct16: p = n.xy/(|x|+|y|+|z|), z<0 folded: p = (1-|p.yx|)*sign(p.xy); snorm = round(p*32767). Winding/normals are object space; world normal = normalize(transpose(inverse(M)) * n).
+   uv:/tan:/attr: with an EMPTY name ("uv:", "tan:", "attr:") = the active render UV map / active render colour attribute, present when a node with an empty name reads it. attr:generated for Generated coords. A stream that is missing on a mesh means Cycles finds no attribute there (reads 0; NormalMap returns the unperturbed normal).
+   tan sign is component 2 (+-32767). B = sign*cross(N,T).
+ - Trees are normalised: groups flattened (names "Group/Node"), reroutes and muted nodes resolved, frames and nodes that do not reach the active output removed. node["outs"] = output default values of VALUE and RGB nodes. node["in_types"], node["out_types"] = socket types by identifier.
+ - render also has cycles:{all scene.cycles properties}, shadow_terminator_geometry_offset, shadow_terminator_shading_offset, use_texture_cache.
+ - frames/NNNN.json: exactly the engine's keys above, plus extra informative cam keys (type, lens, sensor_*, fov_x, fov_y, focus_distance, fstop). dynamic entries may carry "tan":{"<uvname>":offset} (snorm16x4 CORNER) when the mesh has tan streams.
+   instance record, stride 136: u32 mesh, u32 object_index (Object Info "Object Index" = pass index), f32 random, f32x4 color, f32x12 transform, f32x12 prev_transform, u32x3 zero padding (fields are tight, no alignment gaps). The array position is the stable instance id while count and order do not change.
+ - Every dynamic mesh is in every frame's "dynamic" list.
+
+## Contract 2: generated material HLSL (compiler -> engine), one file per material, compiled to one cs_6_8 PSO via engine/shaders/shade_template.hlsl
+ (authoritative details: comments in shaders/hayate_common.hlsli)
+ The generated file <out>/mat_NNN.hlsl is self contained on the material side: it defines HY_MAX_CLOSURES, HY_CL_TYPES (static type per closure slot, so eval/sample unroll without a switch),
+ HY_CAUSTICS_REFLECTIVE, HY_FILTER_GLOSSY, then includes hayate_common.hlsli, nodes.hlsli, closures.hlsli, then defines
+   void   material_eval(inout ShadeCtx c, out Surface s);          // surface hit: emission, transparency, closures (already blurred for blur_glossy), features if c.path_flags & HY_PATH_WANT_FEATURES
+   float3 material_transparency(inout ShadeCtx c);                 // shadow rays through non-binary transparency (closures not evaluated)
+   float3 material_emission(inout ShadeCtx c);                     // NEE on mesh lights / MIS
+ shade_template.hlsl does #include HY_MATERIAL_FILE (pass -D HY_MATERIAL_FILE="\"mat_012.hlsl\"") and then the engine's main.
+ closures.hlsli: void bsdf_eval(Surface s, ShadeCtx c, float3 wi, out float3 f_cos, out float pdf, out float avg_rough_sq);
+   bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_cos, out float pdf, out uint label, out float avg_rough_sq);   // false = path ends; label HY_LABEL_TRANSPARENT = go straight on
+   (f_cos = sum of all lobes * cos, pdf = one-sample MIS pdf like Cycles; throughput *= f_cos/pdf. avg_rough_sq feeds bsdf_widen_dD for the next ray's dD.)
+ ShadeCtx: see hayate_common.hlsli. The engine calls hy_ctx_differentials(c, P1-P0, P2-P0) after filling P,Ng,dP,backfacing. min_ray_pdf and the vis/path_flags bits follow Cycles.
+ Engine provides (prototypes in hayate_common.hlsli): hy_attr_f/hy_attr3/hy_attr4/hy_uv(c, slot, bary) (explicit bary: bump evaluates at shifted barycentrics), hy_tangent(c,slot), hy_normal_os(c),
+   hy_tex(image, uv, extension, interpolation), hy_value(index), hy_world_to_camera(), hy_ao(c, N, dist, samples, only_local, inside), hy_bevel(c, radius, samples) (both port the Cycles svm ao.h/bevel.h, RayQuery inline).
+   Slots are per material: index into materials_meta.json attrs[] / uvs[] / tangents[]. Engine binds them through a per (mesh, material) table.
+ Compiler also emits materials_meta.json: {version, materials:[{index, name, file, hash, attrs:[stream name], uvs:[..], tangents:[..], normal_os:bool, reads:[all stream names], images:[index], values:[{material,node,socket}],
+   cutout:{kind:"none"|"always_opaque"|"binary"|"non_binary", ...}, emissive, transparent, uses_ao, uses_bevel, uses_island, uses_object_random, uses_object_color, max_closures, closure_types}]}
+   and cutout.hlsli with `bool hy_cutout(uint mat, ShadeCtx c)` -> true = hit counts (opaque), false = pass through; only P/bary/inst/prim/attribute access may be needed. Non-binary transparency goes through shading (<= transparent bounces).
+ Attribute semantics (svm/attribute.h) (the engine applies them, because only it knows the stream format): hy_attr_f = Cycles "Fac": f32 -> x, f32x2 -> x, f32x3 / f32x4 / colour -> (x+y+z)/3;
+   hy_attr3: f32 -> splat (x,x,x), f32x2 -> (x,y,0); hy_attr4: .w = 1 unless the stream has 4 components; a missing stream reads 0 (tangent .w = 0 -> normal map returns N).
+ Slots with an empty stream name ("uv:", "attr:") are the active render UV / colour attribute; "attr:generated" = Generated. materials_meta.json also has a top level values:[{material,node,socket,default}]; hy_value(i) indexes
+   that list (= key "<material>/<node>" of the frame json "values"), material.values[].index points into it. material.constant_rgb = RGB nodes compiled as constants: the engine must fail if a frame changes them.
+ hy_cutout: c needs P, bary, inst, prim, o2w/w2o, obj_*, island and the streams of that material (g_streams); nothing view dependent.
+ material_transparency / material_emission: AO nodes read 1 and Bevel reads N there, as in Cycles (no ray tracing nodes in the shadow / light kernels).
+ Dead code: evaluate nothing that cannot influence the output; share common subexpressions; bump evaluates its height subtree at 3 positions like Cycles (dPdx, dPdy, du, dv scaled by the filter width).
+
+## Contract 3: engine -> denoise (per frame, GPU buffers or f32/f16 raw dump with --dump-aov DIR)
+ color (rgb), color split into 2 independent halves A/B (even/odd samples), diffuse_illum (demodulated), albedo, normal, position (first hit, world, mean over samples of the majority surface), depth, object/instance id, motion (prev/next frame pixel), variance, sample count.
+ Dump format: DIR/NNNN.bin (tightly packed layers, rows top to bottom, no row padding) written first, then DIR/NNNN.json =
+  {version:1, frame, w, h, spp_a, spp_b, cam:{w2p:[16 floats, row major; column vectors: (X,Y,Z,W)=w2p*(x,y,z,1); pixel x = X/W, y = Y/W with (0,0)= top left CORNER of the image/crop; W = view depth >0], pos:[3],
+   coc:[aperture_radius_m, focus_distance_m, pixels_per_unit_tan]}, layers:{name:{offset, format:"f32"|"f16"|"u32", channels}}}      (camera at the shutter CENTRE)
+  layers: color_a, color_b f16x3 or x4 (scene-linear mean of the even / odd samples, filter-weighted, same film as the final image); albedo x3, normal x3 (world; denoise features, Cycles definition, mean of ALL samples);
+   position f32x3 (world, of the majority surface: mean over the samples that hit the majority object), object u32 (majority object index, 0xffffffff = sky); coverage f16x1 (share of samples on the majority object, optional);
+   dprev, dnext f16x3 = WORLD displacement of that surface point to frame-1 / frame+1 (instance transform + deforming mesh; exactly 0 for static things). This replaces "motion in pixels": the denoiser projects with
+   the neighbour's camera, so static geometry reprojects exactly over any window. At the first/last frame write 0.
+ hayate.exe render --pkg DIR --frames 1-1360 --out DIR --spp N [--size WxH] [--crop l r b t (fractions, same as Cycles border)] [--dump-aov DIR] [--denoise none|oidn|temporal] [--window K] [--stats]
+ Sample sequence: Sobol/Owen with the frame index offsetting the sample index, so neighbouring frames are complementary, never repeated.
+
+## Findings about Cycles 5.2 (measured, useful for anyone who wants to match it)
+- When a mesh has one user and no motion, Cycles bakes the object transform into it: corner normals are transformed and normalised one by one, then interpolated. With non-uniform scale this differs from interpolating in object space.
+- Ray differentials are widened after a bounce: dD = max(dD, min(blur_glossy, 1) * sqrt(mean squared roughness)).
+- Attribute nodes return average(float3(v, v, v)) of a scalar, which is 1 ulp off v now and then. White Noise hashes the bits, so this changes colours. The rounding order of the interpolation matters for the same reason.
+- The bump shadowing term is applied to translucent lobes when they are evaluated, not when they are sampled. Only the MIS mix gives the value Cycles converges to.
+- Colour ramps are tables of 257 entries. Color Attribute nodes have no bump derivative, Attribute nodes do.
+
+## Known differences
+- A bias of +.1 to +.4 % in mean colour remains in dark foliage. Its cause is unknown. It is below the noise of a normal render.
+- Deforming meshes keep the triangulation of the first exported frame (see export/README.md).

@@ -1,0 +1,205 @@
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Hayate authors
+// SPDX-License-Identifier: Apache-2.0
+// Surface shading of one material (specialised PSO). Compiled once per material with -D HY_MATERIAL_FILE.
+// ENTRY 0: main path: emission, next event estimation, BSDF sampling. ENTRY 1: transparency for shadow rays.
+// HY_CACHE 1: surface values from the material cache, hits without an entry go to the miss queue. 2: works on that queue and fills the cache.
+/* Path logic follows Cycles kernel/integrator/{shade_surface,path_state,intersect_closest}.h, light/sample.h
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0 */
+#ifndef HY_CACHE
+#define HY_CACHE 0
+#endif
+#if HY_CACHE
+#define HY_CACHE_PART
+#endif
+#include HY_MATERIAL_FILE
+#include "engine.hlsli"
+#if HY_CACHE
+#include "cache.hlsli"
+#endif
+#include "light.hlsli"
+#include "film.hlsli"
+#include "rt_nodes.hlsli"
+
+float3 smooth_offset(ShadeCtx c, float3 Ng) {   // shadow_ray_smooth_surface_offset()
+  float3 V[3], N[3]; tri_verts(g_mesh.pos, V[0], V[1], V[2]); uint b = g_prim * 3u; N[0] = load_nrm(b); N[1] = load_nrm(b + 1u); N[2] = load_nrm(b + 2u);
+  float u = 1.0f - c.bary.x - c.bary.y, v = c.bary.x, w = c.bary.y;
+  float3 P = V[0] * u + V[1] * v + V[2] * w, n = hy_transform_dir(c.o2w, N[0] * u + N[1] * v + N[2] * w);
+  float a = dot(N[2] - N[0], V[0] - V[2]), bb = dot(N[2] - N[1], V[1] - V[2]), cc = dot(N[1] - N[0], V[1] - V[0]);
+  float h = a * u * (u - 1) + (a + bb + cc) * u * v + bb * v * (v - 1);
+  if (dot(n, Ng) > 0) {
+    float h0 = max(max(dot(V[1] - V[0], N[0]), dot(V[2] - V[0], N[0])), 0.0f), h1 = max(max(dot(V[0] - V[1], N[1]), dot(V[2] - V[1], N[1])), 0.0f), h2 = max(max(dot(V[0] - V[2], N[2]), dot(V[1] - V[2], N[2])), 0.0f);
+    h0 = max(dot(V[0] - P, N[0]) + h0, 0.0f); h1 = max(dot(V[1] - P, N[1]) + h1, 0.0f); h2 = max(dot(V[2] - P, N[2]) + h2, 0.0f);
+    h = max(min(min(h0, h1), h2), h * 0.5f);
+  }
+  else {
+    float h0 = max(max(dot(V[0] - V[1], N[0]), dot(V[0] - V[2], N[0])), 0.0f), h1 = max(max(dot(V[1] - V[0], N[1]), dot(V[1] - V[2], N[1])), 0.0f), h2 = max(max(dot(V[2] - V[0], N[2]), dot(V[2] - V[1], N[2])), 0.0f);
+    h0 = max(dot(P - V[0], N[0]) + h0, 0.0f); h1 = max(dot(P - V[1], N[1]) + h1, 0.0f); h2 = max(dot(P - V[2], N[2]) + h2, 0.0f);
+    h = min(-min(min(h0, h1), h2), h * 0.5f);
+  }
+  return n * h;
+}
+float3 shadow_origin(ShadeCtx c, float3 L) {   // shadow_ray_offset()
+  float3 P = c.P; float cut = HY_TERMINATOR_OFFSET; bool self = false;
+  float NL = dot(c.N, L); bool tr = NL < 0.0f; NL = abs(NL); float3 Ng = tr ? -c.Ng : c.Ng; float NgL = dot(Ng, L);
+  if (cut > 0.0f) {
+    float am = NL < cut ? clamp(2.0f - (NgL + NL) / cut, 0.0f, 1.0f) : clamp(1.0f - NgL / cut, 0.0f, 1.0f);
+    if (am > 0.0f) { P += smooth_offset(c, Ng) * am; self = !(NgL > 0.0f); }
+  }
+  // self: the ray is meant to hit this surface, so start on its far side
+  return ray_offset(P, self ? Ng : (dot(c.Ng, L) < 0.0f ? -c.Ng : c.Ng));
+}
+void aov_hit(uint slot, ShadeCtx c) {   // position and object of the first visible surface, majority vote over the samples
+  RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; AovRec a = aov[slot];
+  uint o = c.inst;   // array position = stable instance id
+  if (a.obj == o && a.votes + uint(a.n) > 0) { a.votes++; a.n += 1; a.pos += c.P; }
+  else if (a.votes == 0) { a.obj = o; a.votes = 1; a.n = 1; a.pos = c.P; a.inst = c.inst; a.prim = c.prim; a.u = c.bary.x; a.v = c.bary.y; }
+  else a.votes--;
+  aov[slot] = a;
+}
+
+#if ENTRY == 0
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= P.b) return;
+  RWStructuredBuffer<uint> sorted = ResourceDescriptorHeap[HY_CACHE == 2 ? U_MISSQ : U_SORTED], key = ResourceDescriptorHeap[U_KEY]; uint slot = sorted[P.a + id.x];
+  RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT];
+  PathRec p = pb[slot]; HitRec h = hb[slot]; float4 r0 = ray[slot * 2], r1 = ray[slot * 2 + 1];
+  uint fl = p.b1 >> 16, k = p.sample - 1;
+  ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, r1.xyz, p.dP, p.dD);
+  uint2 bn = tri_binding(h.prim);
+#if HY_SHARED
+  bind_material(bn); bind_params(bn.x);
+#else
+  g_streams = bn.y;
+#endif
+  c.bounce = p.b0 & 255u; c.diffuse_bounce = (p.b0 >> 8) & 255u; c.glossy_bounce = (p.b0 >> 16) & 255u; c.transmission_bounce = p.b0 >> 24;
+  c.transparent_bounce = p.b1 & 255u; c.vis = (p.b1 >> 8) & 255u; c.path_flags = fl & 7u; c.min_ray_pdf = p.min_pdf;
+  rng_setup(slot, k); g_dim = (c.bounce + c.transparent_bounce + 1u) * DIM_BOUNCE;
+  if ((fl & PF_FEATURES)) c.path_flags |= HY_PATH_WANT_FEATURES;
+
+  // Russian roulette (path_state_continuation_probability); emission of the surface is still added
+  float prob = 1.0f; bool stop = (fl & PF_TERM_NEXT) != 0;
+  if (((fl & PF_TRANSPARENT) ? c.transparent_bounce : c.bounce) > 0) prob = min(sqrt(max3(abs(p.thr))), 1.0f);
+  if (!stop && prob < 1.0f && rng1(DIM_TERMINATE) >= prob) stop = true;
+#if !HY_EMISSIVE
+  if (stop && !(fl & PF_FEATURES)) { key[slot] = KEY_DEAD; return; }
+#endif
+  Surface s;
+#if HY_CACHE
+  CacheKey ck; bool cached = cache_key(c, p, bn.x, ck); HyStatic y; uint w[HY_STATIC_WORDS]; uint rh = hash_hp(g_seed ^ hash_hp(g_sample * 64u + g_dim));
+#endif
+#if HY_CACHE == 1
+  bool found = false; [branch] if (cached && u2f(rh) >= (c.bounce > 0 ? F.cache_p2 : F.cache_p1)) found = cache_read(ck, w);
+  [branch] if (!found) { RWStructuredBuffer<uint> mn = ResourceDescriptorHeap[U_MISSN], mq = ResourceDescriptorHeap[U_MISSQ]; mq[mn[F.nmat + bn.x] + count_key(mn, 0, bn.x)] = slot; }
+#ifdef HY_CACHE_STATS
+  { RWStructuredBuffer<uint> st = ResourceDescriptorHeap[U_MISSN]; uint why = found ? 0u : !cached ? 3u : u2f(rh) < (c.bounce > 0 ? F.cache_p2 : F.cache_p1) ? 1u : 2u; InterlockedAdd(st[2u * F.nmat + bn.x * 8u + why + (c.bounce > 0 ? 4u : 0u)], 1u); }
+#endif
+  if (!found) return;
+  hy_static_unpack(c, w, y); material_live(c, y, s);
+#elif HY_CACHE == 2
+  material_static(c, y);
+  if (cached) { hy_static_pack(c, y, u2f(hash_hp(rh)), w); cache_write(ck, w); }
+  material_live(c, y, s);
+#else
+  material_eval(c, s);
+#endif
+#if HY_EMISSIVE
+  if (any(s.emission != 0.0f)) film_add(slot, k, film_clamp(p.thr * s.emission, int(c.bounce) - 1));
+#endif
+  if (F.flags & FF_AOV) {
+    if (!(fl & PF_AOV_DONE) && avg3(s.transparency) < 0.5f) { aov_hit(slot, c); fl |= PF_AOV_DONE; }
+    if (fl & PF_FEATURES) {
+      RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; float3 ft = unpack_f11(p.fthr);
+      if (s.feature_weight > 0.0f) {
+        float3 al = s.albedo * s.feature_weight * ft, no = s.normal * s.feature_weight * avg3(ft);
+        if (all(isfinite(al))) aov[slot].albedo += al; if (all(isfinite(no))) aov[slot].normal += no;
+      }
+      float3 q = s.specular_albedo * (1.0f - s.feature_weight) + s.transparency;
+      if (max3(abs(q)) > 1e-4f) p.fthr = pack_f11(ft * q); else fl &= ~PF_FEATURES;
+    }
+  }
+  if (stop) { key[slot] = KEY_DEAD; return; }
+  p.thr /= prob;
+
+  float3 wi, f; float pdf, rough; uint label;
+  if (fl & PF_TERM_AFTER_TR) {      // no closures any more, only straight on
+    if (!(max3(s.transparency) > 0.0f)) { key[slot] = KEY_DEAD; return; }
+    f = s.transparency; pdf = 1.0f; label = HY_LABEL_TRANSMIT | HY_LABEL_TRANSPARENT; wi = r1.xyz; rough = 0;
+  }
+  else {
+#if HY_MAX_CLOSURES > 0
+    // Next event estimation: one candidate for the sun and one for the environment, one of them gets the shadow ray
+    float3 ul = rng3(DIM_LIGHT), Le = 0, Ls = 0, De = 0, Ds = 0, g; float q, rs;
+    if (F.light_flags & 1u) {
+      float pe; float2 euv; De = env_sample(ul.xy, pe, euv);
+      if (pe > 0.0f) { bsdf_eval(s, c, De, g, q, rs); if (any(g > 0.0f)) Le = g * env_radiance_uv(euv) * (power_heuristic(pe, q) / pe); }
+    }
+    if (F.light_flags & 2u) {
+      Ds = sun_sample(ul.xy); bsdf_eval(s, c, Ds, g, q, rs); if (any(g > 0.0f)) Ls = g * sun_radiance(Ds) * (power_heuristic(F.sun_pdf, q) / F.sun_pdf);
+    }
+    Le = max(Le * p.thr, 0.0f); Ls = max(Ls * p.thr, 0.0f);
+    float ae = sum3(Le), as_ = sum3(Ls), at = ae + as_;
+    if (at > 0.0f && isfinite(at)) {
+      float ps = as_ / at; bool sun = ul.z < ps; float3 L = sun ? Ls / ps : Le / (1.0f - ps), D = sun ? Ds : De;
+      // weak contributions are dropped at random, without bias
+      float keep = F.light_threshold_inv > 0.0f ? min(max3(L) * F.light_threshold_inv, 1.0f) : 1.0f;
+      if (keep >= 1.0f || rng1(DIM_LIGHT_TERM) < keep) {
+        RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr;
+        sr.P = shadow_origin(c, D); sr.tmin = 0.0f; sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce; sb[slot] = sr;
+        RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], sq = ResourceDescriptorHeap[U_SQUEUE]; uint i; InterlockedAdd(cnt[CNT_SHADOW], 1u, i); sq[i] = slot;
+      }
+    }
+#endif
+    if (!bsdf_sample(s, c, rng3(DIM_BSDF), wi, f, pdf, label, rough) || !(pdf > 0.0f) || !(max3(f) > 0.0f)) { key[slot] = KEY_DEAD; return; }
+  }
+  p.thr *= f / pdf;
+  if (!all(isfinite(p.thr))) { RWStructuredBuffer<uint> n = ResourceDescriptorHeap[U_COUNT]; InterlockedAdd(n[CNT_BAD], 1u); key[slot] = KEY_DEAD; return; }
+
+  // path_state_next()
+  uint b = c.bounce, db = c.diffuse_bounce, gb = c.glossy_bounce, tb = c.transmission_bounce, trb = c.transparent_bounce, vis = c.vis;
+  if (label & HY_LABEL_TRANSPARENT) {
+    trb++; fl |= PF_TRANSPARENT; if (trb >= F.max_transparent) fl |= PF_TERM_NEXT;
+    ray[slot * 2].w = next_t(h.t);
+  }
+  else {
+    b++; if (b >= F.max_bounce) fl |= PF_TERM_AFTER_TR;
+    fl &= ~(PF_REFLECT | PF_SINGULAR | PF_TRANSPARENT | PF_MIS_SKIP); vis = 0;
+    if (label & HY_LABEL_REFLECT) {
+      fl |= PF_REFLECT;
+      if (label & HY_LABEL_DIFFUSE) { db++; if (db >= F.max_diffuse) fl |= PF_TERM_AFTER_TR; } else { gb++; if (gb >= F.max_glossy) fl |= PF_TERM_AFTER_TR; }
+    }
+    else { vis |= HY_VIS_TRANSMIT; tb++; if (tb >= F.max_transmission) fl |= PF_TERM_AFTER_TR; }
+    if (label & HY_LABEL_DIFFUSE) vis |= HY_VIS_DIFFUSE; else vis |= HY_VIS_GLOSSY;
+    if (label & HY_LABEL_SINGULAR) fl |= PF_SINGULAR | PF_MIS_SKIP;
+    p.mis_pdf = pdf; p.min_pdf = min(p.min_pdf, pdf);
+    wi = normalize(wi);
+    ray[slot * 2] = float4(ray_offset(c.P, dot(c.Ng, wi) < 0.0f ? -c.Ng : c.Ng), 0.0f); ray[slot * 2 + 1] = float4(wi, HY_FLT_MAX);
+    p.dP = c.dP; p.dD = max(p.dD, F.widen_scale * sqrt(rough));
+  }
+  p.b0 = b | (db << 8) | (gb << 16) | (tb << 24); p.b1 = trb | (vis << 8) | (fl << 16);
+  // Russian roulette of the next hit, decided now: trace.hlsl can drop the path without sorting and shading it
+  float np = ((fl & PF_TRANSPARENT) ? trb : b) > 0 ? min(sqrt(max3(abs(p.thr))), 1.0f) : 1.0f;
+  bool ends = (fl & PF_TERM_NEXT) || (np < 1.0f && rng1_at(g_sample, (b + trb + 1u) * DIM_BOUNCE + DIM_TERMINATE) >= np);
+  pb[slot] = p; key[slot] = ends && !(fl & PF_FEATURES) ? KEY_LIVE_STOP : KEY_LIVE;
+}
+#else
+// Shadow ray stopped at this semi transparent surface: attenuate and continue behind it.
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= P.b) return;
+  RWStructuredBuffer<uint> sorted = ResourceDescriptorHeap[U_SORTED]; uint slot = sorted[P.a + id.x];
+  RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr = sb[slot]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; HitRec h = hb[slot];
+  RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; PathRec p = pb[slot];
+  uint depth = sr.pad; RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; key[slot] = kv | KEY_NOWAIT;   // free unless the ray is queued again
+  sr.tbounce++; if (sr.tbounce > F.max_transparent) return;
+  ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, sr.D, 0, 0); g_streams = tri_binding(h.prim).y;
+  c.vis = HY_VIS_SHADOW; c.bounce = depth; c.transparent_bounce = sr.tbounce; c.min_ray_pdf = HY_FLT_MAX;
+  c.diffuse_bounce = (p.b0 >> 8) & 255u; c.glossy_bounce = (p.b0 >> 16) & 255u; c.transmission_bounce = p.b0 >> 24;
+  rng_setup(slot, p.sample - 1); g_dim = (depth + sr.tbounce + 1u) * DIM_BOUNCE;
+  sr.L *= material_transparency(c); sr.tmin = next_t(h.t);
+  if (!(max3(sr.L) > 0.0f)) return;
+  sb[slot] = sr; key[slot] = kv & ~KEY_NOWAIT;
+  RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], sq = ResourceDescriptorHeap[U_SQUEUE]; uint i; InterlockedAdd(cnt[CNT_SHADOW], 1u, i); sq[i] = slot;
+}
+#endif

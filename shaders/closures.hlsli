@@ -1,0 +1,737 @@
+/* SPDX-FileCopyrightText: 2009-2010 Sony Pictures Imageworks Inc., et al. All Rights Reserved.
+ * SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+ * SPDX-FileCopyrightText: 2026 Hayate authors
+ *
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * BSDF closures, ported from the Cycles 5.2 kernel (kernel/closure, kernel/svm/closure.h,
+ * kernel/integrator/surface_shader.h, kernel/film/denoising_passes.h).
+ *
+ * The material owns HY_MAX_CLOSURES slots with a static type each (HY_CL_TYPES), so all loops
+ * unroll. The transparent closure is kept apart (Surface.transparency) but takes part in the
+ * closure pick and in the MIS pdf exactly like in Cycles. */
+#ifndef HAYATE_CLOSURES_HLSLI
+#define HAYATE_CLOSURES_HLSLI
+
+#include "hayate_common.hlsli"
+#include "nodes.hlsli"
+#include "ggx_tables.hlsli"
+
+#define HY_CLOSURE_WEIGHT_CUTOFF 1e-5f
+
+#if HY_MAX_CLOSURES > 0
+static const uint hy_cl_types[HY_MAX_CLOSURES] = {HY_CL_TYPES};
+#endif
+
+bool hy_cl_is_ggx(uint type) { return type >= HY_CL_GGX; }
+bool hy_cl_is_diffuse(uint type) { return type >= HY_CL_DIFFUSE && type <= HY_CL_TRANSLUCENT; }
+
+/* ---- closure/bsdf_util.h -------------------------------------------------- */
+
+float hy_sqr(float x) { return x * x; }
+float hy_F0_from_ior(float ior) { return hy_sqr((ior - 1.0f) / (ior + 1.0f)); }
+float hy_ior_from_F0(float f0)
+{
+  const float s = sqrt(clamp(f0, 0.0f, 0.99f));
+  return (1.0f + s) / (1.0f - s);
+}
+float hy_fresnel_dielectric(float cos_theta_i, float eta)
+{
+  const float t2 = eta * eta - (1.0f - cos_theta_i * cos_theta_i);
+  if (t2 <= 0.0f) {
+    return 1.0f;
+  }
+  cos_theta_i = abs(cos_theta_i);
+  const float cos_theta_t = -sqrt(max(t2, 0.0f)) / eta;
+  const float r_s = (cos_theta_i + eta * cos_theta_t) / (cos_theta_i - eta * cos_theta_t);
+  const float r_p = (cos_theta_t + eta * cos_theta_i) / (eta * cos_theta_i - cos_theta_t);
+  return 0.5f * (r_s * r_s + r_p * r_p);
+}
+float hy_fresnel_dielectric_Fss(float eta)
+{
+  if (eta < 1.0f) {
+    return 0.997118f + eta * (0.1014f - eta * (0.965241f + eta * 0.130607f));
+  }
+  return (eta - 1.0f) / (4.08567f + 1.00071f * eta);
+}
+float3 hy_fresnel_f82(float cosi, float3 F0, float3 B)
+{
+  const float s = saturate(1.0f - cosi);
+  const float s5 = hy_sqr(hy_sqr(s)) * s;
+  return saturate(hy_mix(F0, (float3)1.0f, s5) - B * cosi * s5 * s);
+}
+float3 hy_fresnel_f82tint_B(float3 F0, float3 tint)
+{
+  const float f = 6.0f / 7.0f;
+  const float f5 = (f * f) * (f * f) * f;
+  return hy_mix(F0, (float3)1.0f, f5) * (7.0f / (f5 * f)) * (1.0f - tint);
+}
+float3 hy_safe_divide_color(float3 a, float3 b)
+{
+  return float3(b.x != 0.0f ? a.x / b.x : 0.0f, b.y != 0.0f ? a.y / b.y : 0.0f, b.z != 0.0f ? a.z / b.z : 0.0f);
+}
+float3 hy_layering_weight(float3 layer_albedo, float3 weight)
+{
+  return weight * saturate(1.0f - hy_max3(hy_safe_divide_color(layer_albedo, weight)));
+}
+
+/* Rotates N towards Ng so that the mirror direction stays above the surface. */
+float3 hy_ensure_valid_specular_reflection(float3 Ng, float3 I, float3 N)
+{
+  const float3 R = 2.0f * dot(N, I) * N - I;
+  const float Iz = dot(I, Ng);
+  const float threshold = min(0.9f * Iz, 0.01f);
+  if (dot(Ng, R) >= threshold) {
+    return N;
+  }
+  const float3 X = hy_safe_normalize_fallback(N - dot(N, Ng) * Ng, N);
+  const float Ix = dot(I, X);
+  const float a = hy_sqr(Ix) + hy_sqr(Iz);
+  const float b = 2.0f * (a + Iz * threshold);
+  const float c = hy_sqr(threshold + Iz);
+  const float d = sqrt(max(hy_sqr(b) - 4.0f * a * c, 0.0f));
+  const float Nz2 = (Ix < 0.0f) ? 0.25f * (b + d) / a : 0.25f * (b - d) / a;
+  return sqrt(max(1.0f - Nz2, 0.0f)) * X + sqrt(max(Nz2, 0.0f)) * Ng;
+}
+#ifndef HY_BUMP_MAP_CORRECTION
+#  define HY_BUMP_MAP_CORRECTION 1
+#endif
+float3 hy_maybe_valid_N(ShadeCtx c, float3 N)
+{
+#if HY_BUMP_MAP_CORRECTION
+  if (all(c.Ng == N)) {
+    return N;
+  }
+  return hy_ensure_valid_specular_reflection(c.Ng, c.I, N);
+#else
+  return N;
+#endif
+}
+
+/* ---- sample/mapping.h ------------------------------------------------------- */
+
+float2 hy_sample_uniform_disk(float2 u)
+{
+  const float a = 2.0f * u.x - 1.0f;
+  const float b = 2.0f * u.y - 1.0f;
+  if (a == 0.0f && b == 0.0f) {
+    return (float2)0.0f;
+  }
+  float r, phi;
+  if (a * a > b * b) {
+    r = a;
+    phi = HY_PI_4 * (b / a);
+  }
+  else {
+    r = b;
+    phi = HY_PI_2 - HY_PI_4 * (a / b);
+  }
+  float s, co;
+  sincos(phi, s, co);
+  return r * float2(co, s);
+}
+float3 hy_sample_cos_hemisphere(float3 N, float2 u, out float pdf)
+{
+  const float2 d = hy_sample_uniform_disk(u);
+  const float costheta = sqrt(max(1.0f - dot(d, d), 0.0f));
+  float3 T, B;
+  hy_make_orthonormals(N, T, B);
+  pdf = costheta * HY_1_PI;
+  return d.x * T + d.y * B + costheta * N;
+}
+
+/* ---- util/lookup_table.h ------------------------------------------------------- */
+
+float hy_ggx_E(float rough, float mu)
+{
+  const float2 p = saturate(float2(rough, mu)) * 31.0f;
+  const uint2 i = min((uint2)p, 31u);
+  const uint2 n = min(i + 1u, 31u);
+  const float2 t = p - (float2)i;
+  const float a = hy_mix(hy_ggx_E_table[i.y * 32u + i.x], hy_ggx_E_table[i.y * 32u + n.x], t.x);
+  const float b = hy_mix(hy_ggx_E_table[n.y * 32u + i.x], hy_ggx_E_table[n.y * 32u + n.x], t.x);
+  return hy_mix(a, b, t.y);
+}
+float hy_ggx_Eavg(float rough)
+{
+  const float p = saturate(rough) * 31.0f;
+  const uint i = min((uint)p, 31u);
+  return hy_mix(hy_ggx_Eavg_table[i], hy_ggx_Eavg_table[min(i + 1u, 31u)], p - (float)i);
+}
+/* 16 x 16 slice (rough, cosNI) of one of the generalized Schlick tables. */
+#define HY_SCHLICK_SLICE(NAME, TABLE) \
+  float NAME(float rough, float mu) \
+  { \
+    const float2 p = saturate(float2(rough, mu)) * 15.0f; \
+    const uint2 i = min((uint2)p, 15u); \
+    const uint2 n = min(i + 1u, 15u); \
+    const float2 t = p - (float2)i; \
+    const float a = hy_mix(TABLE[i.y * 16u + i.x], TABLE[i.y * 16u + n.x], t.x); \
+    const float b = hy_mix(TABLE[n.y * 16u + i.x], TABLE[n.y * 16u + n.x], t.x); \
+    return hy_mix(a, b, t.y); \
+  }
+/* The same with the table behind a function (shared shaders: the table is material data). */
+#define HY_SCHLICK_SLICE_F(NAME, FETCH) \
+  float NAME(float rough, float mu) \
+  { \
+    const float2 p = saturate(float2(rough, mu)) * 15.0f; \
+    const uint2 i = min((uint2)p, 15u); \
+    const uint2 n = min(i + 1u, 15u); \
+    const float2 t = p - (float2)i; \
+    const float a = hy_mix(FETCH(i.y * 16u + i.x), FETCH(i.y * 16u + n.x), t.x); \
+    const float b = hy_mix(FETCH(n.y * 16u + i.x), FETCH(n.y * 16u + n.x), t.x); \
+    return hy_mix(a, b, t.y); \
+  }
+/* z = 0.5, the slice used by F82. */
+HY_SCHLICK_SLICE(hy_schlick_s_f82, hy_schlick_f82_table)
+/* Slices of ggx_gen_schlick_ior_s at the constant IORs of this material (generated). */
+#ifdef HY_SCHLICK_DECL
+HY_SCHLICK_DECL
+#endif
+#ifdef HY_NEED_SCHLICK_IOR_3D
+/* ggx_gen_schlick_ior_s for a varying IOR. */
+float hy_schlick_ior_s(float rough, float mu, float ior)
+{
+  const float z = saturate(sqrt(abs((ior - 1.0f) / (ior + 1.0f)))) * 15.0f;
+  const uint k = min((uint)z, 15u);
+  const float2 p = saturate(float2(rough, mu)) * 15.0f;
+  const uint2 i = min((uint2)p, 15u);
+  const uint2 n = min(i + 1u, 15u);
+  const float2 t = p - (float2)i;
+  float r[2];
+  [unroll] for (uint q = 0; q < 2; q++) {
+    const uint o = min(k + q, 15u) * 256u;
+    const float a = hy_mix(hy_schlick_ior_table[o + i.y * 16u + i.x], hy_schlick_ior_table[o + i.y * 16u + n.x], t.x);
+    const float b = hy_mix(hy_schlick_ior_table[o + n.y * 16u + i.x], hy_schlick_ior_table[o + n.y * 16u + n.x], t.x);
+    r[q] = hy_mix(a, b, t.y);
+  }
+  return hy_mix(r[0], r[1], z - (float)k);
+}
+#endif
+
+/* ---- closure/alloc.h --------------------------------------------------------------- */
+
+void hy_closure_init(out Closure cl)
+{
+  cl.weight = 0.0f;
+  cl.sample_weight = 0.0f;
+  cl.N = 0.0f;
+  cl.alpha = 1.0f;
+  cl.ior = 1.0f;
+  cl.energy_scale = 1.0f;
+  cl.f0 = 0.0f;
+  cl.fb = 0.0f;
+}
+/* bsdf_alloc(): false when the closure is dropped. */
+bool hy_bsdf_alloc(inout Closure cl, float3 weight)
+{
+  weight = max(weight, 0.0f);
+  const float sw = hy_average(weight);
+  if (!(sw >= HY_CLOSURE_WEIGHT_CUTOFF)) {
+    return false;
+  }
+  cl.weight = weight;
+  cl.sample_weight = sw;
+  return true;
+}
+void hy_surface_init(out Surface s)
+{
+  s.emission = 0.0f;
+  s.transparency = 0.0f;
+  s.transparency_sample_weight = 0.0f;
+#if HY_MAX_CLOSURES > 0
+  [unroll] for (uint i = 0; i < HY_MAX_CLOSURES; i++) {
+    hy_closure_init(s.cl[i]);
+  }
+#endif
+  s.albedo = 0.0f;
+  s.specular_albedo = 0.0f;
+  s.normal = 0.0f;
+  s.feature_roughness = 0.0f;
+  s.feature_weight = 0.0f;
+  s.opaque_albedo_sum = 0.0f;
+}
+void hy_add_transparent(inout Surface s, float3 weight)
+{
+  const float sw = abs(hy_average(weight));
+  if (sw >= HY_CLOSURE_WEIGHT_CUTOFF) {
+    s.transparency += weight;
+    s.transparency_sample_weight += sw;
+  }
+}
+
+/* ---- closure/bsdf_oren_nayar.h ----------------------------------------------------------- */
+
+float hy_oren_nayar_G(float cosTheta)
+{
+  if (cosTheta < 1e-6f) {
+    return (HY_PI_2 - 2.0f / 3.0f) - cosTheta;
+  }
+  const float sinTheta = sqrt(max(1.0f - cosTheta * cosTheta, 0.0f));
+  const float theta = acos(clamp(cosTheta, -1.0f, 1.0f));
+  return sinTheta * (theta - 2.0f / 3.0f - sinTheta * cosTheta) +
+         2.0f / 3.0f * (sinTheta / cosTheta) * (1.0f - hy_sqr(sinTheta) * sinTheta);
+}
+float3 hy_oren_nayar_intensity(Closure cl, float3 v, float3 l)
+{
+  const float a = cl.fb.x, b = cl.fb.y;
+  const float nl = max(dot(cl.N, l), 0.0f);
+  if (b <= 0.0f) {
+    return (float3)(nl * HY_1_PI);
+  }
+  const float nv = max(dot(cl.N, v), 0.0f);
+  float t = dot(l, v) - nl * nv;
+  if (t > 0.0f) {
+    t /= max(nl, nv) + 1.175494351e-38f;
+  }
+  const float El = a * HY_PI + b * hy_oren_nayar_G(nl);
+  return nl * ((a + b * t) + cl.f0 * (1.0f - El));
+}
+
+/* ---- closure/bsdf_microfacet.h -------------------------------------------------------------- */
+
+void hy_ggx_preserve_energy(inout Closure cl, float3 I, float rough, float3 Fss)
+{
+  const float E = hy_ggx_E(rough, dot(I, cl.N));
+  const float E_avg = hy_ggx_Eavg(rough);
+  const float missing = (1.0f - E) / E;
+  cl.energy_scale = 1.0f + missing;
+  if (any(Fss != 1.0f)) {
+    const float3 Fms = Fss * E_avg / (1.0f - Fss * (1.0f - E_avg));
+    const float3 darkening = (1.0f + Fms * missing) / cl.energy_scale;
+    cl.weight *= darkening;
+    cl.sample_weight *= hy_average(darkening);
+  }
+}
+float hy_ggx_lambda(float alpha2, float cos_N)
+{
+  return 0.5f * (sqrt(1.0f + alpha2 * max(1.0f / hy_sqr(cos_N) - 1.0f, 0.0f)) - 1.0f);
+}
+float hy_ggx_D(float alpha2, float cos_NH)
+{
+  const float c2 = min(hy_sqr(cos_NH), 1.0f);
+  return alpha2 / (HY_PI * hy_sqr((1.0f - c2) + alpha2 * c2));
+}
+bool hy_ggx_is_specular(float alpha) { return alpha * alpha <= 2e-10f; }
+
+float3 hy_microfacet_fresnel(uint type, Closure cl, float cos_theta)
+{
+  if (type == HY_CL_GGX) {
+    const float F0 = hy_F0_from_ior(cl.ior);
+    const float s = saturate((hy_fresnel_dielectric(cos_theta, cl.ior) - F0) / (1.0f - F0));
+    return hy_mix(cl.f0, (float3)1.0f, s);
+  }
+  if (type == HY_CL_GGX_F82) {
+    return hy_fresnel_f82(cos_theta, cl.f0, cl.fb);
+  }
+  return (float3)1.0f;
+}
+float3 hy_ggx_sample_vndf(float3 wi, float alpha, float2 u)
+{
+  const float3 wi_ = normalize(float3(alpha * wi.x, alpha * wi.y, wi.z));
+  const float lensq = wi_.x * wi_.x + wi_.y * wi_.y;
+  float3 T1 = float3(1.0f, 0.0f, 0.0f);
+  float3 T2 = float3(0.0f, 1.0f, 0.0f);
+  if (lensq > 1e-7f) {
+    T1 = float3(-wi_.y, wi_.x, 0.0f) * rsqrt(lensq);
+    T2 = cross(wi_, T1);
+  }
+  float2 t = hy_sample_uniform_disk(u);
+  t.y = hy_mix(sqrt(max(1.0f - t.x * t.x, 0.0f)), t.y, 0.5f * (1.0f + wi_.z));
+  const float3 H_ = t.x * T1 + t.y * T2 + sqrt(max(1.0f - dot(t, t), 0.0f)) * wi_;
+  return normalize(float3(alpha * H_.x, alpha * H_.y, max(0.0f, H_.z)));
+}
+
+/* ---- Closure setup (svm/closure.h) -------------------------------------------------------------- */
+
+/* Without caustics, glossy lobes are dropped after a diffuse bounce. */
+bool hy_reflective_caustics(ShadeCtx c)
+{
+#if HY_CAUSTICS_REFLECTIVE
+  return true;
+#else
+  return (c.vis & HY_VIS_DIFFUSE) == 0u;
+#endif
+}
+void hy_setup_diffuse(inout Closure cl, float3 weight, float3 N)
+{
+  if (hy_bsdf_alloc(cl, weight)) {
+    cl.N = N;
+  }
+}
+void hy_setup_oren_nayar(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float roughness, float3 color)
+{
+  if (hy_bsdf_alloc(cl, weight)) {
+    cl.N = N;
+    cl.alpha = roughness;
+    const float sigma = saturate(roughness);
+    const float a = 1.0f / (HY_PI + sigma * (HY_PI_2 - 2.0f / 3.0f));
+    const float b = sigma * a;
+    const float3 albedo = saturate(color);
+    const float Eavg = a * HY_PI + ((HY_2PI - 5.6f) / 3.0f) * b;
+    const float3 Ems = HY_1_PI * albedo * albedo * (Eavg / (1.0f - Eavg)) / (1.0f - albedo * (1.0f - Eavg));
+    const float Ev = a * HY_PI + b * hy_oren_nayar_G(max(dot(N, c.I), 0.0f));
+    cl.f0 = Ems * (1.0f - Ev);
+    /* A roughness of (almost) zero is a plain diffuse closure: b = 0. */
+    cl.fb = float3(a, (roughness < 1e-5f) ? 0.0f : b, 0.0f);
+  }
+}
+/* Principled metallic lobe. f0 = min(base color, 1), tint = min(specular tint, 1). */
+void hy_setup_f82(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float3 f0, float3 tint, bool multi)
+{
+  if (hy_bsdf_alloc(cl, weight)) {
+    cl.N = N;
+    cl.alpha = rough * rough;
+    cl.f0 = f0;
+    cl.fb = all(tint == 1.0f) ? (float3)0.0f : hy_fresnel_f82tint_B(f0, tint);
+    cl.sample_weight *= hy_average(hy_mix(f0, (float3)1.0f, hy_schlick_s_f82(rough, dot(c.I, N))));
+    if (multi) {
+      hy_ggx_preserve_energy(cl, c.I, rough, hy_mix(f0, (float3)1.0f, 1.0f / 21.0f) - cl.fb * (1.0f / 126.0f));
+    }
+  }
+}
+/* Principled dielectric lobe. s_albedo: ggx_gen_schlick_ior_s lookup for eta.
+ * Returns the weight left for the layers below. */
+float3 hy_setup_schlick(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float eta, float3 f0,
+                        float s_albedo, bool multi)
+{
+  if (!hy_bsdf_alloc(cl, weight)) {
+    return weight;
+  }
+  cl.N = N;
+  cl.alpha = rough * rough;
+  cl.ior = eta;
+  cl.f0 = saturate(f0);
+  const float3 albedo = hy_mix(cl.f0, (float3)1.0f, s_albedo);
+  cl.sample_weight *= hy_average(albedo);
+  if (multi) {
+    const float F0 = hy_F0_from_ior(eta);
+    const float s = saturate((hy_fresnel_dielectric_Fss(eta) - F0) / (1.0f - F0));
+    hy_ggx_preserve_energy(cl, c.I, rough, hy_mix(cl.f0, (float3)1.0f, s));
+  }
+  return hy_layering_weight(cl.weight * albedo, weight);
+}
+/* IOR and F0 of the dielectric lobe after "Specular IOR Level". */
+float hy_principled_f0(float ior, float level)
+{
+  const float f0 = hy_F0_from_ior(ior);
+  return (level != 0.5f) ? f0 * 2.0f * level : f0;
+}
+float hy_principled_eta(float ior, float level)
+{
+  if (level == 0.5f) {
+    return ior;
+  }
+  const float eta = hy_ior_from_F0(hy_principled_f0(ior, level));
+  return (ior < 1.0f) ? 1.0f / eta : eta;
+}
+/* Glossy BSDF. color: already multiplied into the weight, only used for the energy term. */
+void hy_setup_glossy(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float3 color, bool multi)
+{
+  if (hy_bsdf_alloc(cl, weight)) {
+    cl.N = N;
+    cl.alpha = rough * rough;
+    if (multi) {
+      hy_ggx_preserve_energy(cl, c.I, rough, max(color, 0.0f));
+    }
+  }
+}
+
+/* ---- closure/bsdf.h: evaluation -------------------------------------------------------------------- */
+
+/* bump_shadowing_term() */
+float hy_bump_shadowing(uint type, ShadeCtx c, float3 N, float3 wo, bool is_eval)
+{
+  if (all(N == c.N)) {
+    return 1.0f;
+  }
+  const float cosNsI = dot(c.N, wo);
+  const float cosNsN = dot(c.N, N);
+  const bool is_diffuse = hy_cl_is_diffuse(type);
+  if (cosNsI * cosNsN * dot(N, wo) < 0.0f && (is_eval || is_diffuse)) {
+    return 0.0f;
+  }
+#if HY_BUMP_MAP_CORRECTION
+  if (is_diffuse) {
+    const float cos_i = abs(cosNsI);
+    const float cos_d = abs(cosNsN);
+    if (cos_d >= 1.0f || cos_i >= 1.0f) {
+      return 1.0f;
+    }
+    if (cos_i < 1e-6f) {
+      return 0.0f;
+    }
+    const float alpha2 = saturate(0.125f * (1.0f / hy_sqr(cos_d) - 1.0f));
+    return 1.0f / (1.0f + hy_ggx_lambda(alpha2, cos_i));
+  }
+#endif
+  return 1.0f;
+}
+/* One closure without its weight. */
+float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float pdf)
+{
+  pdf = 0.0f;
+  float3 f = 0.0f;
+  const float bump = hy_bump_shadowing(type, c, cl.N, wo, true);
+  if (bump == 0.0f) {
+    return f;
+  }
+  if (type == HY_CL_DIFFUSE) {
+    pdf = max(dot(cl.N, wo), 0.0f) * HY_1_PI;
+    f = (float3)pdf;
+  }
+  else if (type == HY_CL_TRANSLUCENT) {
+    pdf = max(-dot(cl.N, wo), 0.0f) * HY_1_PI;
+    f = (float3)pdf;
+  }
+  else if (type == HY_CL_OREN_NAYAR) {
+    const float cosNO = dot(cl.N, wo);
+    if (cosNO > 0.0f) {
+      pdf = cosNO * HY_1_PI;
+      f = hy_oren_nayar_intensity(cl, c.I, wo);
+    }
+  }
+  else if (hy_cl_is_ggx(type)) {
+    const float cos_NI = dot(cl.N, c.I);
+    const float cos_NO = dot(cl.N, wo);
+    if (cos_NI > 0.0f && cos_NO >= 0.0f && !hy_ggx_is_specular(cl.alpha)) {
+      float3 H = c.I + wo;
+      const float len = length(H);
+      H = (len != 0.0f) ? H / len : (float3)0.0f;
+      const float3 F = hy_microfacet_fresnel(type, cl, dot(H, c.I));
+      if (any(F != 0.0f)) {
+        const float alpha2 = cl.alpha * cl.alpha;
+        const float lambdaI = hy_ggx_lambda(alpha2, cos_NI);
+        const float lambdaO = hy_ggx_lambda(alpha2, cos_NO);
+        const float common = hy_ggx_D(alpha2, dot(cl.N, H)) / cos_NI * 0.25f;
+        pdf = common / (1.0f + lambdaI);
+        f = F * (common * cl.energy_scale / (1.0f + lambdaO + lambdaI));
+      }
+    }
+  }
+  return f * bump;
+}
+float hy_closure_rough_sq(uint type, Closure cl) { return hy_cl_is_ggx(type) ? cl.alpha * cl.alpha : 1.0f; }
+
+/* surface_shader_bsdf_eval(): sum of all lobes times cos, one-sample MIS pdf. */
+void bsdf_eval(Surface s, ShadeCtx c, float3 wi, out float3 f_cos, out float pdf, out float avg_rough_sq)
+{
+  f_cos = 0.0f;
+  float sum_pdf = 0.0f, sum_rough = 0.0f;
+  float sum_weight = s.transparency_sample_weight;
+#if HY_MAX_CLOSURES > 0
+  [unroll] for (uint i = 0; i < HY_MAX_CLOSURES; i++) {
+    const uint type = hy_cl_types[i];
+    const float sw = s.cl[i].sample_weight;
+    if (sw > 0.0f) {
+      float p;
+      const float3 f = hy_closure_eval(type, s.cl[i], c, wi, p);
+      if (p != 0.0f) {
+        f_cos += f * s.cl[i].weight;
+        sum_pdf += p * sw;
+        sum_rough += p * sw * hy_closure_rough_sq(type, s.cl[i]);
+      }
+      sum_weight += sw;
+    }
+  }
+#endif
+  avg_rough_sq = (sum_pdf > 0.0f) ? sum_rough / sum_pdf : 0.0f;
+  pdf = (sum_weight > 0.0f) ? sum_pdf / sum_weight : 0.0f;
+}
+
+/* surface_shader_bsdf_sample_closure() with surface_shader_bsdf_bssrdf_pick().
+ * u.xy: direction, u.z: closure pick. */
+bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_cos, out float pdf, out uint label,
+                 out float avg_rough_sq)
+{
+  wi = -c.I;
+  f_cos = 0.0f;
+  pdf = 0.0f;
+  label = HY_LABEL_NONE;
+  avg_rough_sq = 0.0f;
+
+  float sum = s.transparency_sample_weight;
+#if HY_MAX_CLOSURES > 0
+  uint i;
+  [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+    sum += s.cl[i].sample_weight;
+  }
+#endif
+  if (!(sum > 0.0f)) {
+    return false;
+  }
+
+  /* Pick. The transparent closure comes last (its position does not change the estimator). */
+  const float r = u.z * sum;
+  int sampled = -1;
+  float sampled_weight = s.transparency_sample_weight;
+  float p = 0.0f;
+  float3 f = 0.0f;
+  float sampled_rough = 0.0f;
+#if HY_MAX_CLOSURES > 0
+  Closure cl;
+  hy_closure_init(cl);
+  uint type = HY_CL_NONE;
+  float partial = 0.0f;
+  [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+    const float next = partial + s.cl[i].sample_weight;
+    /* The last test covers r == sum by rounding. */
+    if (sampled < 0 && s.cl[i].sample_weight > 0.0f && (r < next || (s.transparency_sample_weight == 0.0f && next >= sum))) {
+      sampled = (int)i;
+      type = hy_cl_types[i];
+      cl = s.cl[i];
+    }
+    partial = next;
+  }
+  if (sampled >= 0) {
+    sampled_weight = cl.sample_weight;
+    float bump = 1.0f;
+    if (hy_cl_is_ggx(type)) {
+      const float cos_NI = dot(cl.N, c.I);
+      if (cos_NI <= 0.0f) {
+        return false;
+      }
+      const bool singular = hy_ggx_is_specular(cl.alpha);
+      float3 H = cl.N;
+      float3 local_H = float3(0.0f, 0.0f, 1.0f);
+      if (!singular) {
+        float3 X, Y;
+        hy_make_orthonormals(cl.N, X, Y);
+        local_H = hy_ggx_sample_vndf(float3(dot(X, c.I), dot(Y, c.I), cos_NI), cl.alpha, u.xy);
+        H = local_H.x * X + local_H.y * Y + local_H.z * cl.N;
+      }
+      const float cos_HI = dot(H, c.I);
+      const float3 F = hy_microfacet_fresnel(type, cl, cos_HI);
+      wi = 2.0f * cos_HI * H - c.I;
+      const float cos_NO = dot(cl.N, wi);
+      if (all(F == 0.0f) || dot(c.Ng, wi) < 0.0f || cos_NO < 0.0f) {
+        return false;
+      }
+      if (singular) {
+        p = 1e6f;
+        f = F * (1e6f * cl.energy_scale);
+        label = HY_LABEL_REFLECT | HY_LABEL_SINGULAR;
+      }
+      else {
+        const float alpha2 = cl.alpha * cl.alpha;
+        const float lambdaO = hy_ggx_lambda(alpha2, cos_NO);
+        const float lambdaI = hy_ggx_lambda(alpha2, cos_NI);
+        const float common = hy_ggx_D(alpha2, local_H.z) / cos_NI * 0.25f;
+        p = common / (1.0f + lambdaI);
+        f = F * (common * cl.energy_scale / (1.0f + lambdaI + lambdaO));
+        label = HY_LABEL_REFLECT | HY_LABEL_GLOSSY;
+      }
+      bump = hy_bump_shadowing(HY_CL_GGX, c, cl.N, wi, false);
+      sampled_rough = cl.alpha * cl.alpha;
+    }
+    else {
+      const bool transmit = (type == HY_CL_TRANSLUCENT);
+      wi = hy_sample_cos_hemisphere(transmit ? -cl.N : cl.N, u.xy, p);
+      const float cos_NgO = dot(c.Ng, wi);
+      if (transmit ? !(cos_NgO < 0.0f) : !(cos_NgO > 0.0f)) {
+        return false;
+      }
+      f = (type == HY_CL_OREN_NAYAR) ? hy_oren_nayar_intensity(cl, c.I, wi) : (float3)p;
+      label = HY_LABEL_DIFFUSE | (transmit ? HY_LABEL_TRANSMIT : HY_LABEL_REFLECT);
+      if (!transmit) {
+        bump = hy_bump_shadowing(HY_CL_DIFFUSE, c, cl.N, wi, false);
+      }
+      sampled_rough = 1.0f;
+    }
+    f *= bump * cl.weight;
+  }
+  else
+#endif
+  {
+    p = 1e6f;
+    f = 1e6f * s.transparency;
+    label = HY_LABEL_TRANSMIT | HY_LABEL_TRANSPARENT;
+  }
+  if (p == 0.0f) {
+    return false;
+  }
+
+  /* _surface_shader_bsdf_eval_mis(): the other closures. */
+  float sum_pdf = p * sampled_weight;
+  float sum_rough = sum_pdf * sampled_rough;
+#if HY_MAX_CLOSURES > 0
+  [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+    const float sw = s.cl[i].sample_weight;
+    if ((int)i != sampled && sw > 0.0f) {
+      const uint t = hy_cl_types[i];
+      float q;
+      const float3 e = hy_closure_eval(t, s.cl[i], c, wi, q);
+      if (q != 0.0f) {
+        f += e * s.cl[i].weight;
+        sum_pdf += q * sw;
+        sum_rough += q * sw * hy_closure_rough_sq(t, s.cl[i]);
+      }
+    }
+  }
+#endif
+  f_cos = f;
+  pdf = sum_pdf / sum;
+  avg_rough_sq = (sum_pdf > 0.0f) ? sum_rough / sum_pdf : 0.0f;
+  return true;
+}
+
+/* ---- End of material_eval() ------------------------------------------------------------------------------ */
+
+/* bsdf_albedo() without the weight */
+float3 hy_closure_albedo(uint type, Closure cl, ShadeCtx c)
+{
+#ifdef HY_SCHLICK_ALBEDO
+  if (type == HY_CL_GGX) {
+    return hy_mix(cl.f0, (float3)1.0f, HY_SCHLICK_ALBEDO(sqrt(cl.alpha), dot(c.I, cl.N), cl.ior));
+  }
+#endif
+  if (type == HY_CL_GGX_F82) {
+    return hy_mix(cl.f0, (float3)1.0f, hy_schlick_s_f82(sqrt(cl.alpha), dot(c.I, cl.N)));
+  }
+  return (float3)1.0f;
+}
+/* surface_shader_prepare_closures() (filter glossy) and film_write_denoising_features_surface(). */
+void hy_surface_finish(inout Surface s, ShadeCtx c)
+{
+#if HY_MAX_CLOSURES > 0
+  uint i;
+  if (HY_FILTER_GLOSSY > 0.0f) {
+    const float blur_pdf = HY_FILTER_GLOSSY * c.min_ray_pdf;
+    if (blur_pdf < 1.0f) {
+      const float blur_roughness = sqrt(1.0f - blur_pdf) * 0.5f;
+      [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+        if (hy_cl_is_ggx(hy_cl_types[i])) {
+          s.cl[i].alpha = max(blur_roughness, s.cl[i].alpha);
+        }
+      }
+    }
+  }
+  if (c.path_flags & HY_PATH_WANT_FEATURES) {
+    float sum_weight = 0.0f, sum_nonspecular = 0.0f, rough_sum = 0.0f;
+    [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
+      const uint type = hy_cl_types[i];
+      if (s.cl[i].sample_weight > 0.0f) {
+        const float3 albedo = s.cl[i].weight * hy_closure_albedo(type, s.cl[i], c);
+        const float w = hy_average(albedo);
+        s.normal += s.cl[i].N * w;
+        const float rough = hy_cl_is_ggx(type) ? s.cl[i].alpha : 1.0f;
+        const float dw = hy_smoothstep(0.0f, 0.15f, rough);
+        s.albedo += albedo * dw;
+        s.specular_albedo += albedo * (1.0f - dw);
+        rough_sum += sqrt(rough) * w;
+        sum_weight += w;
+        sum_nonspecular += w * dw;
+      }
+    }
+    const float total = sum_weight + hy_average(s.transparency);
+    if (sum_weight > 0.0f) {
+      s.normal *= (total > 0.0f) ? 1.0f / total : 1.0f / sum_weight; /* normal * opaque fraction */
+      s.feature_roughness = rough_sum / sum_weight;
+      s.feature_weight = hy_smoothstep(0.0f, 0.5f, sum_nonspecular / sum_weight);
+    }
+    s.opaque_albedo_sum = sum_weight;
+  }
+#endif
+}
+
+#endif /* HAYATE_CLOSURES_HLSLI */

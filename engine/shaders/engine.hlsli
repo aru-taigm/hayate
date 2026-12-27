@@ -1,0 +1,265 @@
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Hayate authors
+// SPDX-License-Identifier: Apache-2.0
+// Engine side declarations: bindings, records, random numbers, geometry access.
+#ifndef HY_ENGINE_HLSLI
+#define HY_ENGINE_HLSLI
+#include "shared.h"
+#ifndef HY_MAX_CLOSURES
+#define HY_MAX_CLOSURES 0
+#endif
+#include "hayate_common.hlsli"
+
+ConstantBuffer<PassCB> P : register(b0);
+ConstantBuffer<FrameCB> F : register(b1);
+SamplerState S_lin_wrap : register(s0);
+SamplerState S_lin_clamp : register(s1);
+SamplerState S_lin_zero : register(s2);
+SamplerState S_lin_mirror : register(s3);
+SamplerState S_pt_wrap : register(s4);
+SamplerState S_pt_clamp : register(s5);
+SamplerState S_pt_zero : register(s6);
+SamplerState S_pt_mirror : register(s7);
+SamplerState S_env : register(s8);
+
+// path flags (upper half of b1)
+#define PF_REFLECT 1u
+#define PF_SINGULAR 2u
+#define PF_TRANSPARENT 4u
+#define PF_MIS_SKIP 8u
+#define PF_TERM_NEXT 16u        // stop at the next surface, its emission still counts
+#define PF_TERM_AFTER_TR 32u    // only straight-through and emission from now on
+#define PF_FEATURES 64u         // denoising features still wanted
+#define PF_ALIVE 128u
+#define PF_AOV_DONE 256u
+
+uint rd(uint slot, uint i) { StructuredBuffer<uint> b = ResourceDescriptorHeap[slot]; return b[i]; }
+
+/* ---- Sobol-Burley, ported from Cycles kernel/sample/sobol_burley.h and util/hash.h
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0 ---- */
+uint hash_hp(uint i) { i ^= i >> 16; i *= 0x21f0aaadu; i ^= i >> 15; i *= 0xd35a2d97u; i ^= i >> 15; return i ^ 0xe6fe3bebu; }
+uint hash_iqnt2d(uint x, uint y) { uint qx = 1103515245u * ((x >> 1) ^ y), qy = 1103515245u * ((y >> 1) ^ x); return 1103515245u * (qx ^ (qy >> 3)); }
+uint rev_owen(uint n, uint seed) { n ^= n * 0x3d20adeau; n += seed; n *= (seed >> 16) | 1u; n ^= n * 0x05526c56u; n ^= n * 0x53a22864u; return n; }
+// Adds one per lane to b[base + key] and returns the old values, one atomic per distinct key of the wave.
+// (A WaveReadLaneFirst loop is miscompiled by NVIDIA driver 621.14: items got lost.)
+uint count_key(RWStructuredBuffer<uint> b, uint base, uint k) {
+  uint4 m = WaveMatch(k), lt = uint4(0, 0, 0, 0); uint me = WaveGetLaneIndex(); uint n = countbits(m.x) + countbits(m.y) + countbits(m.z) + countbits(m.w);
+  uint lead = m.x ? firstbitlow(m.x) : m.y ? 32 + firstbitlow(m.y) : m.z ? 64 + firstbitlow(m.z) : 96 + firstbitlow(m.w);
+  uint o = 0; if (me == lead) InterlockedAdd(b[base + k], n, o);
+  return WaveReadLaneAt(o, lead) + WaveMultiPrefixCountBits(true, m);
+}
+float u2f(uint n) { return float(n) * (1.0f / 4294967808.0f); }
+// table lookup by byte; dim 0 is the plain bit reversal
+uint sobol_rev(uint idx, uint dim) {   // returns the value with reversed bits, ready for rev_owen
+  StructuredBuffer<uint> t = ResourceDescriptorHeap[H_SOBOL];
+  uint b = dim * 1024u;
+  uint r = t[b + (idx & 255u)] ^ t[b + 256u + ((idx >> 8) & 255u)];
+  if (idx >> 16) r ^= t[b + 512u + ((idx >> 16) & 255u)] ^ t[b + 768u + (idx >> 24)];
+  return r;
+}
+#define SOBOL_MASK 0x000fffffu    // sequence length 2^20
+uint sobol_index(uint index, uint seed) { return reversebits(rev_owen(reversebits(index), seed)) & SOBOL_MASK; }
+static uint g_seed, g_sample, g_dim;    // pixel seed, sample index, dimension offset of the bounce
+float rng1_at(uint s, uint dim) {
+  uint seed = g_seed ^ hash_hp(dim), i = sobol_index(s, seed ^ 0xbff95bfeu);
+  return u2f(reversebits(rev_owen(sobol_rev(i, 0), seed ^ 0x635c77bdu)));
+}
+float2 rng2_at(uint s, uint dim) {
+  uint seed = g_seed ^ hash_hp(dim), i = sobol_index(s, seed ^ 0xf8ade99au);
+  return float2(u2f(reversebits(rev_owen(sobol_rev(i, 0), seed ^ 0xe0aaaf76u))), u2f(reversebits(rev_owen(sobol_rev(i, 1), seed ^ 0x94964d4eu))));
+}
+float3 rng3_at(uint s, uint dim) {
+  uint seed = g_seed ^ hash_hp(dim), i = sobol_index(s, seed ^ 0xcaa726acu);
+  return float3(u2f(reversebits(rev_owen(sobol_rev(i, 0), seed ^ 0x9e78e391u))), u2f(reversebits(rev_owen(sobol_rev(i, 1), seed ^ 0x67c33241u))),
+                u2f(reversebits(rev_owen(sobol_rev(i, 2), seed ^ 0x78c395c5u))));
+}
+float rng1(uint dim) { return rng1_at(g_sample, g_dim + dim); }
+float2 rng2(uint dim) { return rng2_at(g_sample, g_dim + dim); }
+float3 rng3(uint dim) { return rng3_at(g_sample, g_dim + dim); }
+#define DIM_FILTER 0u
+#define DIM_LENS 1u
+#define DIM_TERMINATE 0u
+#define DIM_LIGHT 1u
+#define DIM_LIGHT_TERM 2u
+#define DIM_BSDF 3u
+#define DIM_AO 4u
+#define DIM_BEVEL 5u
+#define DIM_BOUNCE 16u
+
+/* ---- slots and pixels ---- */
+// slot -> pixel in 8x8 tiles so that neighbouring slots are neighbouring pixels
+uint2 slot_pixel(uint slot) {
+  uint i = slot / F.slots_per_pixel;
+  uint rowpix = F.w * 8u, ty = i / rowpix;             // rows of 8 pixels
+  uint r = i - ty * rowpix, hh = min(8u, F.h - ty * 8u);
+  uint tx = r / (8u * hh), q = r - tx * 8u * hh;
+  uint ww = min(8u, F.w - tx * 8u);
+  return uint2(tx * 8u + q % ww, ty * 8u + q / ww);
+}
+uint pixel_slot(uint2 p) {
+  uint ty = p.y / 8u, tx = p.x / 8u, hh = min(8u, F.h - ty * 8u), ww = min(8u, F.w - tx * 8u);
+  return (ty * F.w * 8u + tx * 8u * hh + (p.y & 7u) * ww + (p.x & 7u)) * F.slots_per_pixel;
+}
+void rng_setup(uint slot, uint k) {   // k: running number of the sample on this slot
+  uint2 p = slot_pixel(slot) + uint2(F.crop_x, F.crop_y);
+  g_seed = hash_iqnt2d(p.x, p.y) ^ F.seed;
+  g_sample = F.sample_base + k * F.slots_per_pixel + slot % F.slots_per_pixel;
+}
+
+/* ---- packing ---- */
+uint pack_f11(float3 v) {   // unsigned r11g11b10 float via half
+  v = min(max(v, 0.0f), 64000.0f); uint3 h = f32tof16(v);
+  return (h.x >> 4) | ((h.y >> 4) << 11) | ((h.z >> 5) << 22);
+}
+float3 unpack_f11(uint p) { return f16tof32(uint3((p & 0x7ffu) << 4, ((p >> 11) & 0x7ffu) << 4, (p >> 22) << 5)); }
+float max3(float3 v) { return max(v.x, max(v.y, v.z)); }
+float sum3(float3 v) { return v.x + v.y + v.z; }
+float avg3(float3 v) { return (v.x + v.y + v.z) * (1.0f / 3.0f); }
+float power_heuristic(float a, float b) { a *= a; b *= b; return a > 0.0f ? a / (a + b) : 0.0f; }
+
+/* ---- geometry ---- */
+static MeshRec g_mesh;
+static uint3 g_vi;       // vertex indices of the current triangle
+static uint g_prim;
+static uint g_streams;   // first stream of (mesh, material)
+#ifndef HY_GEO_CHUNKS
+#define HY_GEO_CHUNKS 1
+#endif
+ByteAddressBuffer geo_of(uint chunk) {
+#if HY_GEO_CHUNKS == 1
+  return ResourceDescriptorHeap[H_GEO];
+#else
+  return ResourceDescriptorHeap[NonUniformResourceIndex(H_GEO + chunk)];
+#endif
+}
+#define GEO geo_of(g_mesh.geo)
+float3 oct_decode(float2 e) {
+  float3 v = float3(e, 1.0f - abs(e.x) - abs(e.y));
+  if (v.z < 0.0f) v.xy = (1.0f - abs(v.yx)) * float2(v.x >= 0.0f ? 1.0f : -1.0f, v.y >= 0.0f ? 1.0f : -1.0f);
+  return normalize(v);
+}
+float2 sn2(uint v) { return max(float2(int2(v << 16, v) >> 16) / 32767.0f, -1.0f); }
+float3 load_nrm(uint corner) { return oct_decode(sn2(GEO.Load(g_mesh.nrm + corner * 4u))); }
+void tri_verts(uint base, out float3 a, out float3 b, out float3 c) {
+  a = asfloat(GEO.Load3(base + g_vi.x * 12u)); b = asfloat(GEO.Load3(base + g_vi.y * 12u)); c = asfloat(GEO.Load3(base + g_vi.z * 12u));
+}
+void load_tri(uint mesh, uint prim) {
+  StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH];
+  g_mesh = mb[mesh]; g_prim = prim; g_vi = GEO.Load3(g_mesh.idx + prim * 12u);
+}
+uint tri_slot(uint prim) {
+  if (g_mesh.mat == ST_NONE) return 0;
+  uint o = g_mesh.mat + prim * 2u, w = GEO.Load(o & ~3u);
+  return (o & 2u) ? (w >> 16) : (w & 0xffffu);
+}
+uint2 tri_binding(uint prim) { StructuredBuffer<uint2> b = ResourceDescriptorHeap[H_BIND]; return b[g_mesh.bind + tri_slot(prim)]; }   // material, first stream
+uint mat_flags(uint m) { return rd(H_MATFLAG, m); }
+
+float4 stream_at(uint2 s, uint elem) {
+  uint n = s.y & 15u, fmt = (s.y >> 4) & 15u;
+  if (fmt == ST_F32) {
+    uint o = s.x + elem * n * 4u;
+    switch (n) {
+      case 1: return float4(asfloat(GEO.Load(o)), 0, 0, 1);
+      case 2: return float4(asfloat(GEO.Load2(o)), 0, 1);
+      case 3: return float4(asfloat(GEO.Load3(o)), 1);
+      default: return asfloat(GEO.Load4(o));
+    }
+  }
+  if (fmt == ST_U8N) { uint w = GEO.Load(s.x + elem * 4u); return float4(w & 255u, (w >> 8) & 255u, (w >> 16) & 255u, w >> 24) / 255.0f; }
+  uint2 w = GEO.Load2(s.x + elem * 8u); return float4(sn2(w.x), sn2(w.y));   // snorm16x4
+}
+float4 stream_interp(uint first, float2 bary) {
+  StructuredBuffer<uint2> t = ResourceDescriptorHeap[H_STREAM]; uint2 s = t[g_streams + first];
+  if (s.x == ST_NONE) return 0;      // attribute missing on this mesh: Cycles returns 0
+  uint dom = s.y >> 8;
+  if (dom == ST_TRI) return stream_at(s, g_prim);
+  uint3 e = dom == ST_POINT ? g_vi : g_prim * 3u + uint3(0, 1, 2);
+  // Same rounding as Cycles on the GPU (triangle_interpolate with fused multiply-adds): White Noise of an interpolated value hashes its bits.
+  precise float w0 = 1.0f - bary.x - bary.y; precise float4 r = stream_at(s, e.x) * w0; r = mad(stream_at(s, e.y), bary.x, r); r = mad(stream_at(s, e.z), bary.y, r); return r;
+}
+// Cycles average(make_float3(v)) of a scalar: up to 1 ulp off v
+float avg3(float v) { precise float s = v + v + v; precise float a = s * (1.0f / 3.0f); return a; }
+float3x4 m34(float4 r[3]) { return float3x4(r[0], r[1], r[2]); }
+
+/* ---- material interface: attributes, images, values ---- */
+#if HY_SHARED   // one shader for several materials: what differs is data
+static uint g_par;   // set by bind_params()
+float hy_par_table(uint i) { return asfloat(rd(H_PARAMS, g_par + i)); }
+float hy_par(uint i) { return asfloat(rd(H_PARAMS, g_par + HY_TABLE + i)); }
+void bind_params(uint mat) { g_par = rd(H_PARAMS, mat); }
+#endif
+#if defined(HY_NATTR)
+static const uint g_nattr = HY_NATTR, g_nuv = HY_NUV;
+#else
+static uint g_nattr, g_nuv;   // traversal shaders handle many materials: set by bind_material()
+void bind_material(uint2 b) { uint f = mat_flags(b.x); g_streams = b.y; g_nattr = (f >> 8) & 255u; g_nuv = (f >> 16) & 255u; }
+#endif
+uint attr_comps(uint slot) { StructuredBuffer<uint2> t = ResourceDescriptorHeap[H_STREAM]; return t[g_streams + slot].y & 15u; }
+// conversions between attribute types as in Cycles svm/attribute.h
+float hy_attr_f(ShadeCtx c, uint slot, float2 bary) { float4 v = stream_interp(slot, bary); if (attr_comps(slot) >= 3u) { precise float m = (v.x + v.y + v.z) * (1.0f / 3.0f); v.x = m; } return avg3(v.x); }
+float3 hy_attr3(ShadeCtx c, uint slot, float2 bary) { float4 v = stream_interp(slot, bary); return attr_comps(slot) == 1u ? v.xxx : v.xyz; }
+float4 hy_attr4(ShadeCtx c, uint slot, float2 bary) { return stream_interp(slot, bary); }
+float2 hy_uv(ShadeCtx c, uint slot, float2 bary) { return stream_interp(g_nattr + slot, bary).xy; }
+float4 hy_tangent(ShadeCtx c, uint slot) {
+  StructuredBuffer<uint2> t = ResourceDescriptorHeap[H_STREAM]; uint2 s = t[g_streams + g_nattr + g_nuv + slot];
+  if (s.x == ST_NONE) return 0;
+  uint3 e = g_prim * 3u + uint3(0, 1, 2);
+  float4 a = stream_at(s, e.x), b = stream_at(s, e.y), d = stream_at(s, e.z); float w = 1.0f - c.bary.x - c.bary.y;
+  return float4(oct_decode(a.xy) * w + oct_decode(b.xy) * c.bary.x + oct_decode(d.xy) * c.bary.y, a.z * w + b.z * c.bary.x + d.z * c.bary.y);
+}
+float3 hy_normal_os(ShadeCtx c) {
+  uint3 e = g_prim * 3u + uint3(0, 1, 2);
+  return load_nrm(e.x) * (1.0f - c.bary.x - c.bary.y) + load_nrm(e.y) * c.bary.x + load_nrm(e.z) * c.bary.y;
+}
+float3 srgb_to_linear(float3 c) { return select(c < 0.04045f, max(c, 0.0f) * (1.0f / 12.92f), pow((c + 0.055f) * (1.0f / 1.055f), 2.4f)); }
+// image flags live in the upper bits of the per image word of H_IMGINFO: 1 sRGB, 2 premultiplied storage
+float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
+  Texture2D<float4> t = ResourceDescriptorHeap[H_IMAGES + image];
+  StructuredBuffer<uint> info = ResourceDescriptorHeap[H_NULL];
+  uint fl = info[image];
+  float4 r;
+  [branch] switch (extension + interpolation * 4u) {
+    case 0: r = t.SampleLevel(S_pt_wrap, uv, 0); break;
+    case 1: r = t.SampleLevel(S_pt_clamp, uv, 0); break;
+    case 2: r = t.SampleLevel(S_pt_zero, uv, 0); break;
+    case 3: r = t.SampleLevel(S_pt_mirror, uv, 0); break;
+    case 4: r = t.SampleLevel(S_lin_wrap, frac(uv), 0); break;
+    case 5: r = t.SampleLevel(S_lin_clamp, uv, 0); break;
+    case 6: r = t.SampleLevel(S_lin_zero, uv, 0); break;
+    default: r = t.SampleLevel(S_lin_mirror, uv, 0); break;
+  }
+  if ((fl & 2u) && r.a != 1.0f && r.a != 0.0f) r.rgb /= r.a;
+  if (fl & 1u) r.rgb = srgb_to_linear(r.rgb);
+  return r;
+}
+float hy_value(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[H_VALUES]; return v[index].x; }
+float3x4 hy_world_to_camera() { return m34(F.w2c); }
+
+/* ---- shading context ---- */
+// Follows shader_setup_from_ray(). D: ray direction, dP/dD: compact ray differentials at the origin.
+void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3 D, float dP, float dD) {
+  c = (ShadeCtx)0;
+  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; InstRec I = ib[inst];
+  load_tri(I.mesh, prim);
+  c.inst = inst; c.prim = prim; c.mesh = I.mesh; c.bary = bary; c.ray_length = t; c.I = -D;
+  c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); c.obj_random = I.random; c.obj_color = I.color;
+  float3 a, b, d; tri_verts(g_mesh.pos, a, b, d);
+  float3 e1 = b - a, e2 = d - a;
+  c.P = hy_transform_point(c.o2w, a * (1.0f - bary.x - bary.y) + b * bary.x + d * bary.y);
+  c.Ng = normalize(hy_transform_dir_transposed(c.w2o, normalize(cross(e1, e2))));
+  float3 n = hy_normal_os(c); float l = length(n);
+  c.N = l > 0.0f ? normalize(hy_transform_dir_transposed(c.w2o, n / l)) : c.Ng;
+  c.backfacing = dot(c.Ng, c.I) < 0.0f;
+  if (c.backfacing) { c.Ng = -c.Ng; c.N = -c.N; }
+  c.dP = dP + t * dD; c.dI = dD;
+  if (g_mesh.island != ST_NONE) c.island = avg3(asfloat(GEO.Load(g_mesh.island + prim * 4u)));   // the Attribute node averages; White Noise hashes the bits
+  hy_ctx_differentials(c, hy_transform_dir(c.o2w, e1), hy_transform_dir(c.o2w, e2));
+}
+float3 ray_offset(float3 p, float3 n) {   // Ray Tracing Gems ch. 6, as Cycles bvh/util.h
+  int3 of = int3(256.0f * n);
+  float3 pi = asfloat(asint(p) + select(p < 0.0f, -of, of));
+  return select(abs(p) < 1.0f / 32.0f, p + n * (1.0f / 65536.0f), pi);
+}
+float next_t(float t) { return t == 0.0f ? 1.17549435e-38f : asfloat(asuint(t) + 1u); }
+#endif

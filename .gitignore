@@ -1,0 +1,16 @@
+# build results
+engine/obj/
+engine/cache/
+denoise/bin/
+*.exe
+*.dll
+*.obj
+*.lib
+
+# data made by the tools and tests
+out/
+__pycache__/
+*.blend
+*.blend1
+*.exr
+tests/scenes/tex/

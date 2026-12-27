@@ -1,0 +1,103 @@
+# Hayate
+
+**A GPU path tracer for Blender animations that aims for the same picture as Cycles in a fraction of the time.**
+
+[日本語](README.ja.md)
+
+Hayate exports a `.blend` file, translates every material to its own compute shader, traces it with DirectX Raytracing 1.2 and denoises each frame with the help of the frames before and after it. The node and shading code follows the Cycles 5.2 kernel, and tests compare it with Cycles.
+
+> **State: early.** It was written for one animated outdoor scene and works well there. Many Blender features are missing (see below). What is missing stops the render with a message; it is not skipped silently. The messages of the driver and the add-on are in Japanese.
+
+## How fast
+
+An outdoor stairway with trees: 22.8 million unique triangles, 262 million with instances, 122 materials, 1080x1920. RTX 4060 Laptop, same GPU clock for both (about 1620 MHz). Seconds per frame:
+
+| frame | Cycles | Hayate | |
+|---|---|---|---|
+| 40 | 162 | 13.3 | 12x |
+| 345 | 143 | 12.2 | 12x |
+| 740 | 95 | 10.6 | 9x |
+| 900 | 81 | 7.6 | 11x |
+| 1000 | 83 | 6.8 | 12x |
+| 1350 | 66 | 6.1 | 11x |
+
+Cycles: 384 samples, adaptive threshold .012, OpenImageDenoise; its times include loading the scene. Hayate: 128 samples, `--denoise temporal`, average over a 9 frame window.
+
+Error against Cycles with 2048 samples, average of these six frames (crops, after colour grading):
+
+| | PSNR ↑ | SSIM ↑ | ꟻLIP ↓ | flicker ↓ |
+|---|---|---|---|---|
+| Cycles | 37.72 | .9635 | .0386 | 1.41 |
+| Hayate | 38.17 | .9694 | .0351 | 0.75 |
+
+Hayate is not better everywhere: on frames 345, 740 and 1000 its relative squared error in linear light is slightly higher than that of Cycles. This is one scene on one machine. The scene is private, so these numbers cannot be reproduced from this repository; the small test scenes can.
+
+**A single still does not get faster** with the temporal denoiser, because its neighbour frames have to be rendered too. Use `--denoise oidn` there.
+
+## What you need
+
+- Windows 10 or 11, 64 bit, a CPU with AVX2
+- An NVIDIA RTX card with a current driver. Tested only on an RTX 4060 Laptop (8 GB). Denoising needs CUDA
+- **Blender 5.2** (tested with 5.2.1). The exporter reads Blender's memory directly, so other versions may not work
+- Python 3.10 or later for the driver. It uses the standard library only
+- To build: Visual Studio 2022 with "Desktop development with C++", and Windows SDK 10.0.26100 or later
+
+## Build
+
+```bat
+git clone <this repository>
+cd hayate
+build.bat
+```
+
+This makes `engine\hayate.exe`, `denoise\bin` and `export\hyexp.dll`. It takes less than a minute.
+
+## Use
+
+```bat
+python hayate_render.py scene.blend --frames 1-250 --out C:\renders\shot1
+```
+
+The result is one EXR per frame (`0001.exr`, scene-linear RGB, half float). Stop it at any time with Ctrl+C; the same command continues where it stopped. The first start of a scene takes a minute or two longer, because shaders are compiled.
+
+| option | meaning |
+|---|---|
+| `--spp 128` | samples per pixel |
+| `--denoise temporal\|oidn\|none` | with neighbour frames / each frame alone / off |
+| `--size 540x960`, `--crop l r b t` | small or partial test renders |
+| `--hook file.py` | Python with `load()` and `set_frame(f)` that moves the scene, for scenes driven by scripts |
+| `--pause-while game.exe` | free the GPU while this program runs |
+| `--blender path` | which `blender.exe` to use |
+
+Bounces, clamping and the pixel filter come from the Cycles settings of the scene. To use Hayate from Blender's render menu, see [hayate_addon](hayate_addon/README.md).
+
+## What works
+
+- Meshes, instances, deforming meshes with constant topology, cameras with depth of field and motion blur, sky and image environments with a sun disc
+- Principled BSDF (base, metallic, specular, emission, alpha), Diffuse, Glossy, Translucent, Transparent, Emission, Mix and Add Shader
+- Textures: Image, Noise, Voronoi (2D, 3D), White Noise, Wave, Gradient, Checker. Bump, Normal Map, Bevel, Ambient Occlusion, and the usual maths, colour, ramp, attribute and geometry nodes
+
+## What does not work yet
+
+- **Lamps** of any kind. Light comes from the world and from emissive materials (those are only found by chance, so small bright ones are noisy)
+- Glass and transmission, subsurface scattering, volumes, coat, sheen, anisotropy
+- Hair, point clouds, displacement, shadow catchers, light linking
+- Motion blur of objects (only the camera), animated worlds, UDIM and video textures
+- Viewport rendering
+
+## Tests
+
+```bat
+blender -b --factory-startup -P tests/scenes/make_scenes.py
+"C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
+```
+
+This builds four small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (373 node setups against Cycles) and [export](export/README.md).
+
+## How it works
+
+See [docs/DESIGN.md](docs/DESIGN.md): the architecture, the file formats between the parts, and some findings about Cycles.
+
+## Licence
+
+[Apache-2.0](LICENSE). Large parts are ported from Cycles (© Blender Foundation, Apache-2.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Hayate is an independent project and is not connected with the Blender Foundation. The code was written with the help of Claude (Anthropic).

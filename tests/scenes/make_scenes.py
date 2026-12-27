@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: 2026 Hayate authors
+# SPDX-License-Identifier: Apache-2.0
+"""Builds the small test scenes and their Cycles references (CPU).  blender -b --factory-startup -P make_scenes.py -- [names] [--spp N] [--noref]
+Writes test_*.blend, tex/*.png and ref_*_NNNN.exr (32 bit linear, no denoise) next to this file."""
+import bpy, os, sys, math, time, numpy as np
+HERE = os.path.dirname(os.path.abspath(__file__)); TEX = os.path.join(HERE, 'tex'); os.makedirs(TEX, exist_ok=True)
+A = sys.argv[sys.argv.index('--')+1:] if '--' in sys.argv else []; SPP = int(A[A.index('--spp')+1]) if '--spp' in A else 2048; R = np.random.default_rng(5)
+
+def png(name, a, cs):
+    h, w = a.shape[:2]; im = bpy.data.images.new(name, w, h, alpha=a.shape[2] == 4); im.colorspace_settings.name = cs; p = np.ones((h, w, 4), 'f'); p[..., :a.shape[2]] = a; im.pixels.foreach_set(p.ravel()); im.filepath_raw = os.path.join(TEX, name+'.png'); im.file_format = 'PNG'; im.save(); bpy.data.images.remove(im)
+    q = bpy.data.images.load(os.path.join(TEX, name+'.png')); q.colorspace_settings.name = cs; return q
+def smooth_noise(n, k):
+    g = R.random((k, k)); x = np.arange(n)/n*k; i = x.astype(int); f = x-i; f = f*f*(3-2*f); a = g[i][:, i]; b = g[i][:, (i+1) % k]; c = g[(i+1) % k][:, i]; d = g[(i+1) % k][:, (i+1) % k]; return (a*(1-f)+b*f)*(1-f[:, None])+(c*(1-f)+d*f)*f[:, None]
+
+def reset(w=256, h=256, sky=True, elev=.6):
+    bpy.ops.wm.read_factory_settings(use_empty=True); s = bpy.context.scene; s.render.engine = 'CYCLES'; r = s.render; r.resolution_x, r.resolution_y, r.resolution_percentage = w, h, 100; r.fps = 30; c = s.cycles
+    c.device = 'CPU'; c.max_bounces, c.diffuse_bounces, c.glossy_bounces, c.transmission_bounces, c.transparent_max_bounces = 7, 3, 3, 4, 24; c.caustics_reflective = c.caustics_refractive = False; c.blur_glossy = .6; c.sample_clamp_direct, c.sample_clamp_indirect = 0, 4; c.filter_width = 1.5; r.use_motion_blur = False
+    W = bpy.data.worlds.new('World'); s.world = W; W.use_nodes = True; nt = W.node_tree; nt.nodes.clear(); o = nt.nodes.new('ShaderNodeOutputWorld'); b = nt.nodes.new('ShaderNodeBackground'); nt.links.new(b.outputs[0], o.inputs[0]); b.inputs['Strength'].default_value = .1
+    if sky: k = nt.nodes.new('ShaderNodeTexSky'); k.sky_type = 'MULTIPLE_SCATTERING'; k.sun_disc = True; k.sun_size = .0095; k.sun_elevation = elev; k.sun_rotation = 2.4; k.altitude = 60; k.aerosol_density = .8; nt.links.new(k.outputs[0], b.inputs[0])
+    return s
+def cam(s, loc, at, lens=35, dof=None):
+    from mathutils import Vector
+    d = bpy.data.cameras.new('Cam'); c = bpy.data.objects.new('Cam', d); s.collection.objects.link(c); s.camera = c; c.location = loc; c.rotation_euler = (Vector(at)-Vector(loc)).to_track_quat('-Z', 'Y').to_euler(); d.lens = lens
+    if dof: d.dof.use_dof = True; d.dof.focus_distance, d.dof.aperture_fstop = dof; d.dof.aperture_blades = 9
+    return c
+class M:
+    def __init__(o, name): o.m = bpy.data.materials.new(name); o.m.use_nodes = True; o.nt = o.m.node_tree; o.nt.nodes.clear(); o.out = o.nt.nodes.new('ShaderNodeOutputMaterial')
+    def n(o, t, ins={}, **k):
+        x = o.nt.nodes.new('ShaderNode'+t); [setattr(x, a, v) for a, v in k.items()]
+        for i, v in ins.items(): o.nt.links.new(v, x.inputs[i]) if isinstance(v, bpy.types.NodeSocket) else setattr(x.inputs[i], 'default_value', v)
+        return x
+    def pbr(o, **k): b = o.n('BsdfPrincipled', {a.replace('_', ' '): v for a, v in k.items()}); return b
+    def end(o, s): o.nt.links.new(s, o.out.inputs[0]); return o.m
+def obj(s, name, me, loc=(0, 0, 0), rot=(0, 0, 0), sc=(1, 1, 1), mat=None, col=None):
+    o = bpy.data.objects.new(name, me); o.location, o.rotation_euler, o.scale = loc, rot, sc; (col or s.collection).objects.link(o); mat and not me.materials and me.materials.append(mat); return o
+def prim(op, **k):
+    getattr(bpy.ops.mesh, 'primitive_'+op+'_add')(**k); o = bpy.context.object; me = o.data; bpy.data.objects.remove(o); return me
+def shade(me, smooth): me.polygons.foreach_set('use_smooth', np.full(len(me.polygons), smooth)); me.update()
+
+def spheres():
+    s = reset(); cam(s, (0, -6, 2.4), (0, 0, .7), 40); g = M('ground'); obj(s, 'plane', prim('plane', size=30), mat=g.end(g.pbr(Base_Color=(.35, .33, .30, 1), Roughness=.8).outputs[0]))
+    for i, (nm, k) in enumerate((('red_diffuse', dict(Base_Color=(.6, .08, .05, 1), Roughness=1., Specular_IOR_Level=0.)), ('plastic', dict(Base_Color=(.05, .2, .5, 1), Roughness=.25)), ('metal', dict(Base_Color=(.9, .7, .4, 1), Roughness=.3, Metallic=1.)))):
+        q = M(nm); me = prim('uv_sphere', radius=.7, segments=48, ring_count=24); shade(me, i != 0); obj(s, nm, me, (i*1.7-1.7, 0, .7), mat=q.end(q.pbr(**k).outputs[0]))
+    q = M('emit'); obj(s, 'emit', prim('cube', size=.5), (1.2, -1.6, .25), (0, 0, .4), mat=q.end(q.n('Emission', {'Color': (1, .6, .2, 1), 'Strength': 2.}).outputs[0])); return [1]
+def instances():
+    s = reset(); c = cam(s, (0, -9, 4.5), (0, 0, .6), 35, (9.5, 4.)); g = M('ground'); obj(s, 'plane', prim('plane', size=40), mat=g.end(g.pbr(Base_Color=(.25, .28, .22, 1), Roughness=.9).outputs[0]))
+    q = M('rand'); oi = q.n('ObjectInfo'); hs = q.n('HueSaturation', {'Hue': oi.outputs['Random'], 'Color': (.6, .12, .08, 1)}); mx = q.n('Mix', {}, data_type='RGBA', blend_type='MULTIPLY'); mx.inputs[0].default_value = 1; q.nt.links.new(hs.outputs[0], mx.inputs[6]); q.nt.links.new(oi.outputs['Color'], mx.inputs[7]); rm = q.end(q.pbr(Base_Color=mx.outputs[2], Roughness=.5).outputs[0])
+    q = M('island'); ge = q.n('NewGeometry'); wn = q.n('TexWhiteNoise', {'W': ge.outputs['Random Per Island']}, noise_dimensions='1D'); im = q.end(q.pbr(Base_Color=wn.outputs['Color'], Roughness=.6).outputs[0])
+    mk = prim('monkey', size=.8); shade(mk, True); R1 = np.random.default_rng(2)
+    for i in range(12): o = obj(s, f'suzanne.{i:03d}' if i else '猿', mk, ((i % 4-1.5)*1.6, (i//4-1)*1.7, .55), (0, 0, R1.uniform(0, 6)), ((-1 if i % 5 == 2 else 1)*(.8+.3*R1.random()), 1, 1), rm); o.color = (*R1.uniform(.4, 1, 3), 1)
+    v, f = [], []                                                              # one mesh of many loose cubes, collection instanced
+    for i in range(30):
+        b = len(v); p = R1.uniform(-.7, .7, 3); z = R1.uniform(.06, .14); v += [tuple(p+z*np.array([x, y, w])) for x in (-1, 1) for y in (-1, 1) for w in (-1, 1)]; f += [tuple(b+j for j in q) for q in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))]
+    me = bpy.data.meshes.new('bits'); me.from_pydata(v, [], f); me.materials.append(im); co = bpy.data.collections.new('Bits'); obj(s, 'bits', me, col=co)
+    for i in range(3): e = bpy.data.objects.new(f'inst{i}', None); e.instance_type = 'COLLECTION'; e.instance_collection = co; e.location = (i*3-3, 3.2, 1.2); e.rotation_euler = (0, .3*i, i); e.scale = (1, 1, 1+.4*i); s.collection.objects.link(e)
+    s.render.use_motion_blur = True; s.render.motion_blur_shutter = .5; c.keyframe_insert('location', frame=1); c.location.x += .5; c.keyframe_insert('location', frame=4); o = s.objects['plane']; return [1, 2, 3]
+def leaf():
+    s = reset(); cam(s, (0, -5, 1.6), (0, 0, .9), 40); g = M('ground'); obj(s, 'plane', prim('plane', size=30), mat=g.end(g.pbr(Base_Color=(.3, .27, .22, 1), Roughness=.9).outputs[0])); n = 256; Y, X = np.mgrid[0:n, 0:n]/(n-1.); d = np.abs(X-.5)-.40*np.sin(np.pi*np.clip(Y, 0, 1))**.8*(1-.45*Y)-.02*np.sin(Y*60); a = np.clip(.5-d*40, 0, 1); vein = np.clip(1-np.abs(X-.5)*50, 0, 1)+np.clip(1-np.abs((Y*9-np.abs(X-.5)*9) % 1-.5)*14, 0, 1)*.5; nz = smooth_noise(n, 12)
+    col = png('leaf_color', np.stack([.16+.25*vein+.15*nz, .36+.25*vein+.1*nz, .06+.1*nz, a], -1).clip(0, 1), 'sRGB'); al = png('leaf_alpha', np.repeat(a[..., None], 3, 2), 'Non-Color'); gy, gx = np.gradient(vein*.02+nz*.03); nn = np.stack([-gx*n*.35, -gy*n*.35, np.ones_like(gx)], -1); nn /= np.linalg.norm(nn, axis=-1, keepdims=True); nm = png('leaf_normal', nn*.5+.5, 'Non-Color')
+    q = M('leaf'); uv = q.n('UVMap', uv_map='UVMap'); tc = q.n('TexImage', {'Vector': uv.outputs[0]}); tc.image = col; col.alpha_mode = 'CHANNEL_PACKED'; ta = q.n('TexImage', {'Vector': uv.outputs[0]}); ta.image = al; tn = q.n('TexImage', {'Vector': uv.outputs[0]}); tn.image = nm; nmn = q.n('NormalMap', {'Color': tn.outputs[0]}, uv_map='UVMap'); cut = q.n('Math', {0: ta.outputs[0], 1: .42}, operation='GREATER_THAN')
+    ge = q.n('NewGeometry'); hs = q.n('HueSaturation', {'Color': tc.outputs[0]}); mr = q.n('MapRange', {0: ge.outputs['Random Per Island'], 3: .6, 4: 1.4}); q.nt.links.new(mr.outputs[0], hs.inputs['Value']); b = q.pbr(Base_Color=hs.outputs[0], Roughness=.5, Normal=nmn.outputs[0]); t = q.n('BsdfTranslucent', {'Color': hs.outputs[0]}); m1 = q.n('MixShader', {0: .35, 1: b.outputs[0], 2: t.outputs[0]}); tr = q.n('BsdfTransparent'); m2 = q.n('MixShader', {0: cut.outputs[0], 1: tr.outputs[0], 2: m1.outputs[0]}); mt = q.end(m2.outputs[0])
+    v, f, u = [], [], []; R1 = np.random.default_rng(9)                         # bent cards (2 x 4 quads each) standing around
+    for i in range(70):
+        p = R1.normal(size=3)*[.9, .7, .45]+[0, 0, 1.1]; ax = np.linalg.qr(R1.normal(size=(3, 3)))[0]; z = R1.uniform(.25, .5); b = len(v)
+        for y in range(5):
+            for x in range(3): v.append(tuple(p+z*(ax[0]*(x/2-.5)+ax[1]*(y/4)+ax[2]*(.25*(y/4)**2+.12*abs(x-1)))))
+        for y in range(4):
+            for x in range(2): f.append((b+y*3+x, b+y*3+x+1, b+y*3+x+4, b+y*3+x+3)); u += [(x/2, y/4), ((x+1)/2, y/4), ((x+1)/2, (y+1)/4), (x/2, (y+1)/4)]
+    me = bpy.data.meshes.new('leaves'); me.from_pydata(v, [], f); me.uv_layers.new(name='UVMap').uv.foreach_set('vector', np.array(u, 'f').ravel()); shade(me, True); obj(s, 'leaves', me, mat=mt); return [1]
+def box():
+    s = reset(); cam(s, (2.6, -3.6, 2.2), (0, 0, .75), 40); n = 256; g = M('ground'); ge = g.n('NewGeometry'); no = g.n('TexNoise', {'Vector': ge.outputs['Position'], 'Scale': 3., 'Detail': 5.}); cr = g.n('ValToRGB', {0: no.outputs[0]}); e = cr.color_ramp.elements; e[0].position, e[1].position = .35, .65; e[0].color, e[1].color = (.12, .10, .08, 1), (.45, .42, .36, 1); k = e.new(.5); k.color = (.3, .22, .15, 1); bp = g.n('Bump', {'Height': no.outputs[0], 'Distance': .05}); obj(s, 'plane', prim('plane', size=30), mat=g.end(g.pbr(Base_Color=cr.outputs[0], Roughness=.7, Normal=bp.outputs[0]).outputs[0]))
+    Y, X = np.mgrid[0:n, 0:n]/n; row = np.floor(Y*8); bx = (X*4+.5*(row % 2)) % 1; by = (Y*8) % 1; mort = np.clip(np.minimum(np.minimum(bx, 1-bx)*4, np.minimum(by, 1-by)*2)*10, 0, 1); nz = smooth_noise(n, 32); c = np.stack([.25+.40*mort+.1*nz, .22+.12*mort+.1*nz, .20+.05*mort+.08*nz], -1); ci = png('brick_color', c, 'sRGB'); hi = png('brick_height', np.repeat((mort*.8+.2*nz)[..., None], 3, 2), 'Non-Color')
+    q = M('brick'); t1 = q.n('TexImage'); t1.image = ci; uv = q.n('TexCoord'); t2 = q.n('TexImage', {'Vector': uv.outputs['UV']}); t2.image = hi; b2 = q.n('Bump', {'Height': t2.outputs[0], 'Distance': .02, 'Strength': .9}); at = q.n('Attribute', attribute_name='dirt'); mx = q.n('Mix', data_type='RGBA'); q.nt.links.new(at.outputs['Fac'], mx.inputs[0]); q.nt.links.new(t1.outputs[0], mx.inputs[6]); mx.inputs[7].default_value = (.05, .07, .02, 1); mt = q.end(q.pbr(Base_Color=mx.outputs[2], Roughness=.65, Normal=b2.outputs[0]).outputs[0]); me = prim('cube', size=1.5)
+    a = me.attributes.new('dirt', 'FLOAT', 'POINT'); a.data.foreach_set('value', np.array([.8 if v.co.z < 0 else 0. for v in me.vertices], 'f')); obj(s, 'box', me, (0, 0, .75), (0, 0, .3), mat=mt); q = M('noisy'); tc = q.n('TexCoord'); vo = q.n('TexVoronoi', {'Vector': tc.outputs['Object'], 'Scale': 6.}); ao = q.n('AmbientOcclusion', {'Distance': .5}, samples=8); m3 = q.n('Mix', data_type='RGBA', blend_type='MULTIPLY'); m3.inputs[0].default_value = 1; q.nt.links.new(vo.outputs['Color'], m3.inputs[6]); q.nt.links.new(ao.outputs['Color'], m3.inputs[7]); me = prim('uv_sphere', radius=.45, segments=32, ring_count=16); shade(me, True); obj(s, 'ball', me, (1.25, -.6, .45), mat=q.end(q.pbr(Base_Color=m3.outputs[2], Roughness=.4).outputs[0])); return [1]
+S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box)
+for nm in [x for x in A if x in S] or list(S):
+    fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
+    if '--noref' in A: continue
+    c = s.cycles; c.use_adaptive_sampling = False; c.use_denoising = False; i = s.render.image_settings; i.media_type = 'IMAGE'; i.file_format = 'OPEN_EXR'; i.color_mode = 'RGB'; i.color_depth = '32'; s.render.use_file_extension = False
+    for f in fr: t = time.time(); s.frame_set(f); s.render.filepath = os.path.join(HERE, f'ref_{nm}_{f:04d}.exr'); bpy.ops.render.render(write_still=True); print('[ref]', nm, f, f'{time.time()-t:.1f}s', flush=True)

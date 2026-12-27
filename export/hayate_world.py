@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+# SPDX-FileCopyrightText: 2026 Hayate authors
+# SPDX-License-Identifier: Apache-2.0
+"""World export: the environment is baked through Cycles itself (panoramic camera, 1 sample at the texel centre), the sun disc is measured through Cycles and fitted to the
+formula of kernel/svm/sky.h. Directions follow Cycles' direction_to_equirectangular; row 0 is the bottom."""
+import bpy, os, math, time
+import numpy as np
+from mathutils import Matrix
+import hayate_export as H
+
+PANO = Matrix(((0, 0, -1, 0), (-1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 0, 1)))      # makes the Cycles panorama frame equal to the world frame
+
+def read_exr(p):
+    import OpenImageIO as oiio
+    i = oiio.ImageInput.open(p); s = i.spec(); a = np.asarray(i.read_image('float')).reshape(s.height, s.width, s.nchannels)[:, :, :3]; i.close(); return a[::-1].copy()
+
+class Stage:
+    """Empty scene with one camera; renders the world with the CPU."""
+    def __init__(o, world, tmp):
+        o.s = bpy.data.scenes.new('__hayate_world__'); o.s.world = world; o.cd = bpy.data.cameras.new('__hayate_world__'); o.c = bpy.data.objects.new('__hayate_world__', o.cd); o.s.collection.objects.link(o.c); o.s.camera = o.c; o.tmp = tmp; o.obs = []
+        s = o.s; s.render.engine = 'CYCLES'; c = s.cycles; c.device = 'CPU'; c.samples = 1; c.use_adaptive_sampling = False; c.use_denoising = False; c.pixel_filter_type = 'BLACKMAN_HARRIS'; c.filter_width = .01; c.sample_clamp_direct = c.sample_clamp_indirect = 0; c.film_exposure = 1; c.use_auto_tile = False
+        r = s.render; r.resolution_percentage = 100; r.use_motion_blur = False; r.film_transparent = False; r.use_compositing = False; r.use_sequencer = False; r.use_file_extension = False; i = r.image_settings
+        if hasattr(i, 'media_type'): i.media_type = 'IMAGE'
+        i.file_format = 'OPEN_EXR'; i.color_mode = 'RGB'; i.color_depth = '32'; i.exr_codec = 'NONE'; o.cd.clip_start = 1e-3; o.cd.clip_end = 1e6
+    def render(o, w, h):
+        r = o.s.render; r.resolution_x, r.resolution_y = w, h; r.filepath = o.tmp; bpy.ops.render.render(scene=o.s.name, write_still=True); a = read_exr(o.tmp); os.remove(o.tmp)
+        if a.shape[:2] != (h, w): raise RuntimeError(f'world bake: size {a.shape}')
+        return a
+    def pano(o, w, h, lat=(-math.pi/2, math.pi/2)):
+        d = o.cd; d.type = 'PANO'; d.panorama_type = 'EQUIRECTANGULAR'; d.latitude_min, d.latitude_max = lat; d.longitude_min, d.longitude_max = -math.pi, math.pi; o.c.matrix_world = PANO; return o.render(w, h)
+    def persp(o, m, fov, w, h):
+        d = o.cd; d.type = 'PERSP'; d.sensor_fit = 'HORIZONTAL'; d.sensor_width = 36; d.lens = 18/math.tan(fov/2); o.c.matrix_world = Matrix(m); return o.render(w, h)
+    def close(o): bpy.data.scenes.remove(o.s); bpy.data.objects.remove(o.c); bpy.data.cameras.remove(o.cd)
+
+def look(d):
+    """Camera matrix looking along d."""
+    z = -np.asarray(d, 'f8'); z /= np.linalg.norm(z); up = np.array([0, 0, 1.]) if abs(z[2]) < .999 else np.array([0, 1., 0]); x = np.cross(up, z); x /= np.linalg.norm(x); y = np.cross(z, x); m = np.eye(4); m[:3, 0], m[:3, 1], m[:3, 2] = x, y, z; return m
+def persp_dirs(m, fov, w, h):
+    t = math.tan(fov/2); x = ((np.arange(w)+.5)/w*2-1)*t; y = ((np.arange(h)+.5)/h*2-1)*t*h/w; X, Y = np.meshgrid(x, y); d = np.stack([X, Y, -np.ones_like(X)], -1)@m[:3, :3].T; return d/np.linalg.norm(d, axis=-1, keepdims=True)
+def pano_dirs(w, h, lat=(-math.pi/2, math.pi/2)):
+    ph = math.pi-2*math.pi*(np.arange(w)+.5)/w; e = lat[0]+(lat[1]-lat[0])*(np.arange(h)+.5)/h; return np.stack([np.cos(e)[:, None]*np.cos(ph), np.cos(e)[:, None]*np.sin(ph), np.repeat(np.sin(e)[:, None], w, 1)], -1)
+
+def sun_dir(node):
+    e, r = node.sun_elevation, node.sun_rotation; return np.array([math.cos(e)*math.sin(r), math.cos(e)*math.cos(r), math.sin(e)])
+def sun_eval(sun, d):
+    """Radiance of the exported sun for unit directions."""
+    s = np.array(sun['dir']); r = sun['angular_radius']; a = 2*np.arcsin(np.clip(np.linalg.norm(d-s, axis=-1)/2, 0, 1)); el = np.arcsin(np.clip(d[..., 2], -1, 1)); es = math.asin(s[2]); y = ((el-es)/(2*r)+.5)[..., None]
+    L = (np.array(sun['radiance_bottom'])*(1-y)+np.array(sun['radiance_top'])*y)*(1-sun['limb']*(1-np.sqrt(np.clip(1-(a/r)**2, 0, 1))))[..., None]; return np.where(((a < r) & (el > sun['horizon']))[..., None], L, 0)
+def env_eval(env, d):
+    """Bilinear lookup like Cycles (repeat in u, clamp in v)."""
+    h, w = env.shape[:2]; u = (.5-np.arctan2(d[..., 1], d[..., 0])/(2*math.pi))*w-.5; v = (1-np.arccos(np.clip(d[..., 2], -1, 1))/math.pi)*h-.5; i, j = np.floor(u).astype(int), np.floor(v).astype(int); fu, fv = (u-i)[..., None], (v-j)[..., None]; g = lambda y, x: env[np.clip(y, 0, h-1), x % w]
+    return (g(j, i)*(1-fu)+g(j, i+1)*fu)*(1-fv)+(g(j+1, i)*(1-fu)+g(j+1, i+1)*fu)*fv
+
+def measure_sun(st, node):
+    """Difference sun on / off through a tele camera, fitted to the kernel's formula."""
+    R = node.sun_size/2; d = sun_dir(node); es = math.asin(d[2]); alt = node.altitude; hor = -math.acos(6360000.0/(6360000.0+alt)) if alt > 0 else 0.0; m = look(d); fov = 2.6*R; n = 256; node.sun_disc = True; on = st.persp(m, fov, n, n); node.sun_disc = False; off = st.persp(m, fov, n, n); D = on-off; Q = persp_dirs(m, fov, n, n)
+    a = 2*np.arcsin(np.linalg.norm(Q-d, axis=-1)/2); el = np.arcsin(Q[..., 2]); out = a > R*1.02
+    if D[out].max() > D.max()*1e-4: raise RuntimeError('sun: light outside the expected disc, direction or size is wrong')
+    k = (a < R*.985) & (el > hor+R*.02)
+    if k.sum() < 50: return None, off
+    y = (el-es)/(2*R)+.5; l = 1-.6*(1-np.sqrt(1-(a[k]/R)**2)); A = np.c_[l*(1-y[k]), l*y[k]]; X, *_ = np.linalg.lstsq(A, D[k], rcond=None); res = float(np.abs(A@X-D[k]).max()/D.max())
+    if res > 5e-3: raise RuntimeError(f'sun: the measured disc does not follow the formula (largest error {res:.3g} of the peak)')
+    sun = dict(dir=d.tolist(), angular_radius=R, radiance_bottom=X[0].tolist(), radiance_top=X[1].tolist(), radiance_rgb_center=X.mean(0).tolist(), limb=.6, horizon=hor, fit_error=res)
+    r = (np.arange(400)+.5)/400*R; w = 2*math.pi*np.sin(r)*np.cos(r)*R/400*(1-.6*(1-np.sqrt(1-(r/R)**2))); sun['irradiance_normal'] = (X.mean(0)*w.sum()).tolist(); return sun, off
+
+def export(ex, w):
+    """ex: hayate_export.Exporter. Returns scene.json's world."""
+    ex.world_tree = None
+    if w is None: return dict(tree=dict(nodes=[], links=[]), env=None, sun=None, color=[0, 0, 0])
+    t = H.Tree(w.node_tree, H.out_world, 'world', None); ex.world_tree = t; bad = [n['type'] for n in t.tree['nodes'] if n['type'] in ('LIGHT_PATH', 'CAMERA', 'SCRIPT', 'AMBIENT_OCCLUSION')]
+    if bad: raise H.Unsupported(f'world: {bad} (the environment must only depend on the direction)')
+    if t.active and t.active.inputs['Volume'].is_linked: raise H.Unsupported('world volume')
+    W = w.copy(); st = Stage(W, os.path.join(ex.out, '_world.exr')); live = {n['name'] for n in t.tree['nodes']}; sky = [n for n in W.node_tree.nodes if n.type == 'TEX_SKY' and n.name in live and n.sky_type in ('SINGLE_SCATTERING', 'MULTIPLE_SCATTERING') and n.sun_disc]
+    if any(n['type'] == 'TEX_SKY' and '/' in n['name'] and n['props'].get('sun_disc') for n in t.tree['nodes']): raise H.Unsupported('world: sky with a sun disc inside a node group')
+    if len(sky) > 1: raise H.Unsupported('world: more than one sun disc')
+    sun = None
+    try:
+        if sky:
+            if any(l.is_valid for l in sky[0].inputs[0].links): raise H.Unsupported('world: the Sky vector is linked')
+            sun, _ = measure_sun(st, sky[0]); sky[0].sun_disc = False
+        N = ex.a.env_width; env = st.pano(N, N//2); env.astype('<f4').tofile(os.path.join(ex.out, 'env.bin')); r = dict(tree=t.tree, env=dict(file='env.bin', w=N, h=N//2), sun=sun)
+        if any(n['type'] == 'TEX_SKY' for n in t.tree['nodes']):                 # the sky changes fast next to the horizon
+            la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, 'env_horizon.bin')); r['env_horizon'] = dict(file='env_horizon.bin', w=4096, h=512, elev_min=-la, elev_max=la)
+        if not ex.a.no_world_check: r['check'] = check(st, env, sun, sky[0] if sky else None)
+    finally: st.close(); bpy.data.worlds.remove(W)
+    return r
+
+def check(st, env, sun, node):
+    """Compare env + sun with what a Cycles camera sees in a few directions."""
+    if node: node.sun_disc = True
+    out = {}; views = [('up', (0.02, .01, 1), 1.2), ('horizon', (.8, .6, .02), 1.2), ('back', (-.7, -.6, .3), 1.2)]
+    if sun: views.append(('sun', sun['dir'], .35))
+    for nm, d, fov in views:
+        m = look(d); a = st.persp(m, fov, 256, 256); q = persp_dirs(m, fov, 256, 256); b = env_eval(env, q); k = np.ones(a.shape[:2], bool)
+        if sun: b = b+sun_eval(sun, q); g = np.linalg.norm(q-np.array(sun['dir']), axis=-1); k = abs(g-sun['angular_radius']) > .002
+        out[nm] = dict(mean_rel=float(abs(a[k].mean()-b[k].mean())/max(a[k].mean(), 1e-9)), p99_rel=float(np.quantile((np.abs(a-b).max(-1)/np.maximum(a.max(-1), 1e-6))[k], .99)))
+    return out

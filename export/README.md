@@ -1,0 +1,58 @@
+# export/ : Blender scene -> Hayate package
+
+    blender -b file.blend -P export/hayate_export.py -- --out PKG --frames 1-10,20,30-40:2
+
+`hayate_render.py` in the repository root does this for you.
+
+The format is Contract 1 in docs/DESIGN.md. The .blend is never saved. `build.bat` builds `hyexp.dll`.
+
+| option | meaning |
+|---|---|
+| `--out DIR` | package directory: scene.json, geometry.bin, images/, env.bin, env_horizon.bin, frames/, export_status.json |
+| `--frames LIST` | `1-10,20,30-40:2`; default is the current frame. The static data comes from the first frame of the list |
+| `--hook FILE.py` | scene hook with `load()` (once) and `set_frame(f)` (every frame). Without it `scene.frame_set(f)` is used. |
+| `--ahead K` | ring mode: never more than K complete frames that nobody has deleted yet (`--ring-timeout` seconds, then an error) |
+| `--dynamic a,b` | mesh names known to deform. Not needed normally |
+| `--probe N` | frames looked at before the export starts to find deforming meshes (default 4, 0 = off) |
+| `--static-only` | no frames |
+| `--env-width N` | width of the baked sky (default 4096, height N/2) |
+| `--static-tangents` | do not write new tangents for deforming meshes (24 bytes per triangle and frame less) |
+| `--no-prev` | do not evaluate frame f-1 for the first frame of a run (prev_transform = transform there) |
+| `--allow-object-motion` | export although objects move inside the shutter (they get no blur of their own) |
+
+`export_status.json` = {state: running|done|error, ...}. A frame exists when frames/NNNN.json exists.
+
+## How it works
+- The viewport depsgraph is made equal to the render depsgraph (hide flags, modifier flags and levels), in memory only.
+- Mesh arrays are read in place through their C pointers (ctypes) and converted by hyexp.dll on all cores. Nothing is copied through Python lists.
+- Every frame every source array of every mesh (positions, topology, normals data, UVs, attributes) is hashed. Changed positions = the mesh is dynamic. Anything else that changes,
+  a new mesh, a change of topology, or an animated material input that is not a Value/RGB node, stops the export with an error. If a mesh starts to deform late, a batch export starts its frames again with
+  that mesh marked dynamic; in ring mode it is an error, because the engine has already read scene.json.
+- Camera shutter samples come from a second scene that only holds the camera, so the big scene is not evaluated again.
+- The sky is rendered by Cycles itself (panorama camera, 1 sample at the texel centre). The sun disc is measured (tele camera, disc on minus disc off) and fitted to the kernel formula; the fit must be within 0.5 % of the peak.
+- Refused with an error, not approximated: lamps, hair/point clouds/volumes, displacement, per-object ray visibility, holdout, shadow catchers, light linking, film transparent, non-perspective cameras, object motion inside the shutter,
+  Pointiness, attributes on edges, UDIM/movie/sequence images, animated worlds, world shaders that depend on the ray type.
+
+## Known differences and limits
+- Deforming meshes keep the triangulation of the first exported frame. Blender may split a non-planar quad along the other diagonal on another frame; those quads, and the tangents of the corners around them, then differ from Cycles.
+  Everything else is bit-identical to a fresh export of that frame (tests/verify_dynamic.py).
+- Generated coordinates of meshes whose modifiers change the vertex count, and of curves/texts, are refused.
+- Cycles converts a value at a group socket or muted node only if Blender can fold it to a constant. Blender does this itself before Cycles runs. The node types it folds were found by experiment (`FOLD` in hayate_export.py).
+- Cycles 5.2 normalises the interpolated normal in the tangent space Normal Map node, but not the tangent.
+- The sky's horizon is a hard edge for the 4096 px map. env_horizon.bin (+-1.5 degrees) carries it at 8 times the vertical resolution.
+- If a hook leaves some objects as an earlier frame put them, the picture depends on the order of the frames. A hook should set everything that moves on every frame; then an interrupted render continues with the same picture.
+
+## Tests
+All of them run in Blender on the CPU: `blender -b --factory-startup -P export/tests/SCRIPT -- ARGS`
+
+| script | what it compares |
+|---|---|
+| `verify_package.py OUT` | 14 quantities (normals, UVs, tangents, Normal Map, Random Per Island, Object Random and Color, attributes, Generated, ...) on awkward meshes: package + ray cast in numpy against a Cycles render |
+| `verify_tangents.py x` | hyexp mikktspace against Blender's |
+| `verify_tree.py OUT` | 144 random node trees with nested groups, reroutes and muted nodes against Cycles (`SEED=n`) |
+| `verify_images.py OUT` | image files, packed and external, against Blender's pixels |
+| `verify_world.py OUT` | sky, sun disc and irradiance on planes against Cycles |
+| `verify_dynamic.py OUT` | per-frame data against a fresh static export, detection of late deformers, ring mode, and what must be refused |
+
+`tests/scenes/make_scenes.py` (repo root) builds the four test scenes and their references.
+`make_anim.py OUT.blend` makes a small animated scene, and `verify_addon.py ANIM.blend OUTDIR` renders it through the add-on (needs the GPU).

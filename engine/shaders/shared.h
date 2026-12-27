@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 Hayate authors
+// SPDX-License-Identifier: Apache-2.0
+// Shared between C++ and HLSL: descriptor slots, records, limits.
+#ifndef HY_SHARED_H
+#define HY_SHARED_H
+#ifdef __cplusplus
+#include <cstdint>
+namespace hy {
+typedef uint32_t uint;
+struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 { float x, y, z, w; }; struct uint4 { uint x, y, z, w; };
+#endif
+
+// fixed slots in the CBV/SRV/UAV heap
+#define H_NULL        0
+#define H_MESH        1   // StructuredBuffer<MeshRec>
+#define H_INST        2   // StructuredBuffer<InstRec>
+#define H_BIND        3   // StructuredBuffer<uint2>  (mesh.bind + slot) -> material, first stream
+#define H_STREAM      4   // StructuredBuffer<uint2>  offset, kind
+#define H_SOBOL       5   // Buffer of uint: 4 dims * 4 bytes * 256
+#define H_FILTER      6   // pixel filter inverse CDF (float)
+#define H_ENV         7   // equirect texture
+#define H_ENVCDF      8   // float: marginal, conditional
+#define H_VALUES      9   // per frame material values (float4)
+#define H_CAM         10  // decomposed camera steps (float4[4] each)
+#define H_TLAS        11
+#define H_TLAS_NOOMM  12  // same instances, opacity micromaps ignored (AO sees whole cards, like Cycles)
+#define H_XPREV       13  // StructuredBuffer<float3x4 as 3 float4> object->world, previous frame
+#define H_XNEXT       14
+#define H_MATFLAG     15  // StructuredBuffer<uint> MF_*
+#define H_GEO         16  // up to 8 geometry chunks (ByteAddressBuffer)
+#define H_GEO_MAX     8
+// UAVs
+#define U_RAY         32  // float4[2]: origin,tmin | dir,tmax
+#define U_PATH        33  // PathRec
+#define U_HIT         34  // HitRec
+#define U_KEY         35  // uint: material of the hit
+#define U_QUEUE       36  // slots to trace
+#define U_SORTED      37  // slots grouped by material
+#define U_COUNT       38  // counters, see CNT_*
+#define U_HIST        39  // per material counts and offsets
+#define U_ARGS        40  // indirect args
+#define U_SHADOW      41  // ShadowRec per slot
+#define U_SQUEUE      42  // shadow queue
+#define U_FILM        43  // float4 per slot and half
+#define U_AOV         44  // AovRec per slot
+#define U_OUT         45  // resolve output (raw)
+#define U_OMM         46  // OMM bake output
+#define U_SQUEUE2     47  // semi transparent shadow hits, sorted
+#define U_SHIT        48  // shadow semi transparent hit
+#define U_STAT        49
+#define H_OMMTRI      50  // SRV: triangle list of an OMM bake
+#define H_ENVHOR      51  // finer environment strip around the horizon
+#define U_CACHE       52  // material cache: buckets of 4 lines of uint4 (tag | age, 3 payload words)
+#define U_MISSQ       53  // slots whose material must be evaluated, grouped like U_SORTED
+#define U_MISSN       54  // per material: how many; then per material: start of its range; then statistics
+#define H_INSTKEY     55  // SRV uint per instance: hash of everything but the position that materials can see; 0 = do not cache (moves)
+#define H_MATKEY      56  // SRV uint per material: hash of its animated values
+#define H_GROUPS      57  // SRV uint: number of shading groups, first member of each (n + 1), members (materials with the same shader)
+#define H_PARAMS      58  // SRV uint: numbers of the shared shaders, offset per material first (params.bin)
+#define U_ADAPT       59  // adaptive sampling: 4 planes of one float per pixel
+#define U_AHIST       60  // histogram of the wanted number of samples (log scale)
+#define H_IMAGES      64
+#define H_IMAGES_MAX  4096
+#define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO
+#define H_COUNT       65536
+
+// counters (uint index in U_COUNT)
+#define CNT_ACTIVE    0   // size of U_QUEUE
+#define CNT_SHADOW    1   // size of U_SQUEUE
+#define CNT_LEFT      2   // slots that still have work after this iteration
+#define CNT_SEMI      3   // shadow rays that stopped at a semi transparent surface
+#define CNT_RAYS      4   // totals for the statistics
+#define CNT_SRAYS     5
+#define CNT_ITER      6
+#define CNT_BAD       7   // non finite contributions dropped
+#define CNT_TRACED    8   // size of the queue the trace pass worked on
+#define CNT_LOOK      9   // material cache: hits on cacheable materials
+#define CNT_FILL      10  // of those evaluated in full
+// U_KEY per slot: material of the hit between trace and shade, otherwise one of these
+#define KEY_DEAD  0xffffffffu   // path ended, start the next sample
+#define KEY_LIVE  0xfffffffeu   // has a ray to trace
+#define KEY_LIVE_STOP 0xfffffffdu   // the same, but Russian roulette already ended the path: only the sky or an emitter still counts
+#define QUEUE_STOP 0x80000000u   // the same as a bit in U_QUEUE
+#define KEY_DONE  0xfffffff0u   // pixel finished
+#define KEY_DIRECT 0x10000000u  // bit of the key of a hit: cacheable material on an instance that is not cached, goes straight to the miss queue
+#define KEY_NOWAIT 0x40000000u  // bit cleared: a shadow ray goes on in the next iteration, the slot has to wait
+#define CNT_N         16
+
+// indirect args layout (bytes in U_ARGS)
+#define ARG_PREPARE   0
+#define ARG_TRACE     16
+#define ARG_SHADOW    32
+#define ARG_SCATTER   48
+#define ARG_SEMI      64
+#define ARG_PREFIX    80
+#define ARG_MAT       256  // per key: offset, count, x, y, z  (20 bytes)
+
+// MeshRec.flags
+#define MESH_DYNAMIC  1
+// H_MATFLAG
+#define MF_CUTOUT      1   // binary alpha, resolved in traversal (hy_cutout)
+#define MF_SEMI        2   // non binary transparency: shadow rays evaluate the material
+#define MF_EMISSIVE    4
+#define MF_CACHE       16  // surface values may come from the material cache
+#define MF_NOTSHADOW   8   // transparent shadows disabled: opaque for shadow rays
+
+// stream kinds: components | (fmt << 4) | (domain << 8)
+#define ST_F32     0
+#define ST_SN16    1
+#define ST_U8N     2
+#define ST_POINT   0
+#define ST_CORNER  1
+#define ST_TRI     2
+#define ST_NONE    0xffffffffu
+
+struct MeshRec {
+  uint geo;        // geometry chunk
+  uint pos, idx, mat, nrm, island;   // byte offsets, 0xffffffff = absent
+  uint bind;       // first entry in H_BIND
+  uint flags;
+  uint pos_prev, pos_next;
+  uint nslots;
+  uint nrm_flat;
+};
+struct InstRec {
+  float4 o2w[3];
+  float4 w2o[3];
+  float4 color;
+  uint mesh, object_index;
+  float random;
+  uint pad;
+};
+struct PathRec {
+  float3 thr; float mis_pdf;
+  float min_pdf; float dP; float dD; uint b0;   // b0: bounce | diffuse<<8 | glossy<<16 | transmission<<24
+  uint b1;                                      // transparent | vis<<8 | flags<<16
+  uint sample;                                  // samples started on this slot; the running one is sample-1
+  uint fthr;                                    // feature throughput, r11g11b10 float
+  uint goal;                                    // number of samples this slot takes
+};
+struct HitRec { float t, u, v; uint inst, prim; };
+struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint pad; };
+struct AovRec {
+  float3 albedo; uint obj;
+  float3 normal; uint votes;       // votes: majority counter
+  float3 pos; float n;             // sum over the samples on obj
+  uint inst, prim; float u, v;     // representative hit
+};
+struct FrameCB {
+  uint w, h, full_w, full_h;
+  float crop_x, crop_y; uint spp, sample_base;     // crop offset in pixels from the top left
+  uint nslots, slots_per_pixel, nmat, seed;
+  float4 viewplane;                                 // l r b t
+  float cam_near, cam_far, focus, aperture;
+  float blade_rot, blade_ratio; uint blades, cam_steps;
+  uint max_bounce, max_diffuse, max_glossy, max_transmission;
+  uint max_transparent; float clamp_direct, clamp_indirect; uint light_flags;   // 1 env, 2 sun, 4 horizon strip
+  float3 sun_dir; float sun_radius;
+  float3 sun_bottom; float sun_limb;
+  float3 sun_top; float sun_horizon;
+  float sun_one_minus_cos, sun_pdf; uint env_w, env_h;    // CDF size
+  uint env_tex_w, env_tex_h, frame, flags;
+  float light_threshold_inv, widen_scale; uint has_semi, filter_n;
+  float hor_min, hor_max, pad0, pad1;               // elevation range of the horizon strip
+  float4 w2c[3];                                    // world -> camera, +Z forward, shutter centre
+  float4 cam_pos;
+  uint cache_buckets; float cache_p1, cache_p2, cache_q1;   // refresh probability (camera hits, later hits), cell size in pixels
+  float cache_q2; uint cache_age, cache_pad0, cache_pad1;   // cell size after a bounce / width of the lobe; running frame number
+};
+#define FF_AOV        1
+#define FF_NO_CUTOUT  2
+#define FF_PIXEL_ORDER_LINEAR 4
+struct PassCB { uint a, b, c, d; };
+#ifdef __cplusplus
+}
+#endif
+#endif
