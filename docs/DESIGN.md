@@ -111,7 +111,10 @@ Compiled only with `HY_LAMPS=1` (package has lamps), so other scenes keep their 
 - Ray differentials are widened after a bounce: dD = max(dD, min(blur_glossy, 1) * sqrt(mean squared roughness)).
 - Attribute nodes return average(float3(v, v, v)) of a scalar, which is 1 ulp off v now and then. White Noise hashes the bits, so this changes colours. The rounding order of the interpolation matters for the same reason.
 - The bump shadowing term is applied to translucent lobes when they are evaluated, not when they are sampled. Only the MIS mix gives the value Cycles converges to.
-- Colour ramps are tables of 257 entries. Color Attribute nodes have no bump derivative, Attribute nodes do.
+- Colour ramps and curves are tables of 257 entries. Color Attribute nodes, the Tangent node and Geometry > Tangent have no bump derivative, Attribute nodes do.
+- Bump from the Displacement output (method Bump Only) is applied before the material, in world space, with filter width 0.1; the height is dot(displacement, unperturbed normal). `material_bump()` sets c.N; the material cache stores that normal relative to the unbumped one.
+- A shader with more than about 32 KB of static table data reads wrong values on the test GPU (NVIDIA; WARP is right). Ramps and curves beyond `TABLE_LIMIT` are refused.
+- Vector Displacement in tangent space on a mesh without UVs does not reproduce Cycles' fallback tangent.
 
 ## Known differences
 - Lamps: chosen differently from Cycles' light tree, so the noise differs (same mean). A lamp hit does not count as a transparent bounce. From inside a sphere lamp all directions are sampled, not the hemisphere around the normal. Lamps do not appear in the denoiser features. Motion of lamps inside the shutter is not drawn.
