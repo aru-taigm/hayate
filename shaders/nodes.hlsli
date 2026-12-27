@@ -1411,6 +1411,104 @@ float3 hy_bevel_with_normal(ShadeCtx c, float3 bevel_N, float3 N)
   return hy_safe_normalize(N + (bevel_N - c.N));
 }
 
+/* ---- svm/ramp.h: curve extrapolation -------------------------------------------------------------------------------- */
+
+float hy_curve_extend(float f, float v, float c0, float d0, float c1, float d1) { return f < 0.0f ? c0 + d0 * -f * 256.0f : (f > 1.0f ? c1 + d1 * (f - 1.0f) * 256.0f : v); }
+float3 hy_curve_extend(float3 f, float3 v, float3 c0, float3 d0, float3 c1, float3 d1)
+{
+  return select(f < 0.0f, c0 + d0 * -f * 256.0f, select(f > 1.0f, c1 + d1 * (f - 1.0f) * 256.0f, v));
+}
+
+/* ---- svm/blackbody.h, svm/math_util.h, tables.h --------------------------------------------------------------------- */
+
+static const float hy_blackbody_r[7][3] = {
+ {1.61919106e+03f, -2.05010916e-03f, 5.02995757e+00f},
+ {2.48845471e+03f, -1.11330907e-03f, 3.22621544e+00f},
+ {3.34143193e+03f, -4.86551192e-04f, 1.76486769e+00f},
+ {4.09461742e+03f, -1.27446582e-04f, 7.25731635e-01f},
+ {4.67028036e+03f, 2.91258199e-05f, 1.26703442e-01f},
+ {4.59509185e+03f, 2.87495649e-05f, 1.50345020e-01f},
+ {3.78717450e+03f, 9.35907826e-06f, 3.99075871e-01f}
+};
+static const float hy_blackbody_g[7][3] = {
+ {-4.88999748e+02f, 6.04330754e-04f, -7.55807526e-02f},
+ {-7.55994277e+02f, 3.16730098e-04f, 4.78306139e-01f},
+ {-1.02363977e+03f, 1.20223470e-04f, 9.36662319e-01f},
+ {-1.26571316e+03f, 4.87340896e-06f, 1.27054498e+00f},
+ {-1.42529332e+03f, -4.01150431e-05f, 1.43972784e+00f},
+ {-1.17554822e+03f, -2.16378048e-05f, 1.30408023e+00f},
+ {-5.00799571e+02f, -4.59832026e-06f, 1.09098763e+00f}
+};
+static const float hy_blackbody_b[7][4] = {
+ {5.96945309e-11f, -4.85742887e-08f, -9.70622247e-05f, -4.07936148e-03f},
+ {2.40430366e-11f, 5.55021075e-08f, -1.98503712e-04f, 2.89312858e-02f},
+ {-1.40949732e-11f, 1.89878968e-07f, -3.56632824e-04f, 9.10767778e-02f},
+ {-3.61460868e-11f, 2.84822009e-07f, -4.93211319e-04f, 1.56723440e-01f},
+ {-1.97075738e-11f, 1.75359352e-07f, -2.50542825e-04f, -2.22783266e-02f},
+ {-1.61997957e-13f, -1.64216008e-08f, 3.86216271e-04f, -7.38077418e-01f},
+ {6.72650283e-13f, -2.73078809e-08f, 4.24098264e-04f, -7.52335691e-01f}
+};
+
+float3 hy_blackbody(float t)
+{
+  if (t >= 12000.0f) {
+    return float3(0.8262954810464208f, 0.9945080501520986f, 1.566307710274283f);
+  }
+  if (t < 800.0f) {
+    return float3(5.413294490189271f, 0.0f, 0.0f);
+  }
+  const int i = (t >= 6365.0f) ? 6 : (t >= 3315.0f) ? 5 : (t >= 1902.0f) ? 4 : (t >= 1449.0f) ? 3 : (t >= 1167.0f) ? 2 : (t >= 965.0f) ? 1 : 0;
+  const float t_inv = 1.0f / t;
+  return max(float3(hy_blackbody_r[i][0] * t_inv + hy_blackbody_r[i][1] * t + hy_blackbody_r[i][2],
+                    hy_blackbody_g[i][0] * t_inv + hy_blackbody_g[i][1] * t + hy_blackbody_g[i][2],
+                    ((hy_blackbody_b[i][0] * t + hy_blackbody_b[i][1]) * t + hy_blackbody_b[i][2]) * t + hy_blackbody_b[i][3]),
+             0.0f);
+}
+
+/* ---- svm/brick.h ---------------------------------------------------------------------------------------------------- */
+
+float hy_brick_noise(uint n)
+{
+  n = (n + 1013u) & 0x7fffffffu;
+  n = (n >> 13) ^ n;
+  const uint nn = (n * (n * n * 60493u + 19990303u) + 1376312589u) & 0x7fffffffu;
+  return 0.5f * ((float)nn / 1073741824.0f);
+}
+
+/* (tint, mortar factor) */
+float2 hy_tex_brick(float3 p, float mortar_size, float mortar_smooth, float bias, float brick_width, float row_height, float offset_amount, int offset_frequency,
+                    float squash_amount, int squash_frequency)
+{
+  float offset = 0.0f;
+  const int rownum = (int)floor(p.y / row_height);
+  if (offset_frequency != 0 && squash_frequency != 0) {
+    brick_width *= (rownum % squash_frequency) != 0 ? 1.0f : squash_amount;
+    offset = (rownum % offset_frequency) != 0 ? 0.0f : brick_width * offset_amount;
+  }
+  const int bricknum = (int)floor((p.x + offset) / brick_width);
+  const float x = (p.x + offset) - brick_width * bricknum;
+  const float y = p.y - row_height * rownum;
+  const float tint = saturate(hy_brick_noise(((uint)rownum << 16) + ((uint)bricknum & 0xffffu)) + bias);
+  float min_dist = min(min(x, y), min(brick_width - x, row_height - y));
+  float mortar = 0.0f;
+  if (min_dist < mortar_size) {
+    mortar = 1.0f;
+    if (mortar_smooth != 0.0f) {
+      min_dist = 1.0f - min_dist / mortar_size;
+      mortar = hy_smoothstep(0.0f, 1.0f, min_dist / mortar_smooth);
+    }
+  }
+  return float2(tint, mortar);
+}
+
+float3 hy_brick_color(float2 b, float3 color1, float3 color2, float3 mortar)
+{
+  if (b.y != 1.0f) {
+    color1 = (1.0f - b.x) * color1 + b.x * color2;
+  }
+  return color1 * (1.0f - b.y) + mortar * b.y;
+}
+
 /* ---- svm/ramp.h: table lookup ---------------------------------------------------------------------------------------- */
 
 #define HY_RAMP_LOOKUP(NAME, T, TABLE, SIZE, INTERPOLATE)   T NAME(float f)   {     f = saturate(f) * (float)((SIZE) - 1);     const int i = clamp((int)f, 0, (SIZE) - 1);     const float t = f - (float)i;     T a = TABLE[i];     if ((INTERPOLATE) && t > 0.0f) {       a = (1.0f - t) * a + t * TABLE[min(i + 1, (SIZE) - 1)];     }     return a;   }

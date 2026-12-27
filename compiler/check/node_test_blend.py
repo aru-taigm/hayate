@@ -95,6 +95,33 @@ def reg():
             r.elements[0].position = .1; r.elements[0].color = (.1, .2, .9, 1); r.elements[1].position = .45; r.elements[1].color = (.9, .3, .1, .4); e = r.elements.new(.7); e.color = (.2, 1, .3, .8)
             return x.outputs[0]
         test('ramp ' + ip)(ramp)
+    # curves, blackbody
+    def curves(x, pts, extend):
+        m = x.mapping; m.extend = extend
+        for c, q in zip(m.curves, pts):
+            c.points[0].location, c.points[-1].location = q[0], q[-1]
+            for v in q[1:-1]: c.points.new(*v)
+        m.update()
+    CP = (((.1, .2), (.4, .7), (.9, .6)), ((0, 0), (.3, .1), (.8, 1.0)), ((-.1, .1), (.5, .9), (1.1, .3)), ((0, .05), (.6, .35), (1, .95)))
+    for ex in ('EXTRAPOLATED', 'HORIZONTAL'):
+        def rc(b, ex=ex, v=None):
+            x = b.n('ShaderNodeRGBCurve', {'Fac': .8, 'Color': v or b.rgb(0)}); curves(x, CP, ex); return x.outputs[0]
+        def vc(b, ex=ex, v=None):
+            x = b.n('ShaderNodeVectorCurve', {'Fac': b.xyz(2), 'Vector': v or b.P(1.6)}); curves(x, (((-1, -.5), (0, .4), (1, .8)), ((-1, .9), (.2, -.3), (1, .1)), ((-.6, -.6), (.1, .5), (.7, .2))), ex); return x.outputs[0]
+        def fc(b, ex=ex, v=None):
+            x = b.n('ShaderNodeFloatCurve', {'Factor': .9, 'Value': v or b.xyz(0, .8)}); curves(x, (((.05, .9), (.35, .2), (.65, .8), (.95, .1)),), ex); return x.outputs[0]
+        test('rgb curves ' + ex)(rc); test('vector curves ' + ex)(vc); test('float curve ' + ex)(fc)
+    test('blackbody')(lambda b: b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(0, 1.0), 1: 7000.0, 2: 6000.0}, operation='MULTIPLY_ADD'))})))
+    test('blackbody low')(lambda b: b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(1), 1: 500.0, 2: 1300.0}, operation='MULTIPLY_ADD'))})))
+    # brick
+    BR = dict(a=({}, {}), b=({'Mortar Size': .06, 'Mortar Smooth': .7, 'Bias': .3, 'Brick Width': .7, 'Row Height': .33, 'Scale': 3.3}, dict(offset=.3, offset_frequency=3, squash=1.6, squash_frequency=2)),
+              c=({'Mortar Size': .02, 'Bias': -.4, 'Scale': 2.1}, dict(offset=1.0, offset_frequency=1, squash=.6, squash_frequency=3)))
+    def brick(b, k, out='Color'):
+        i, p = BR[k]; j = dict({'Vector': b.P(1.3, (.2, .4, .1)), 'Color1': b.rgb(0), 'Color2': (.1, .5, .9, 1), 'Mortar': (.7, .7, .6, 1), 'Scale': 2.0}, **i)
+        return b.o(b.n('ShaderNodeTexBrick', j, **p), out)
+    for k in BR:
+        test('brick ' + k)(lambda b, k=k: brick(b, k)); test(f'brick {k} fac')(lambda b, k=k: brick(b, k, 'Fac'))
+    test('brick generated')(lambda b: b.o(b.n('ShaderNodeTexBrick', {'Scale': 4.0}), 'Color'))
     # noise
     for d in ('1D', '2D', '3D', '4D'):
         for t in ('FBM', 'MULTIFRACTAL', 'HYBRID_MULTIFRACTAL', 'RIDGED_MULTIFRACTAL', 'HETERO_TERRAIN'):
@@ -211,6 +238,12 @@ def reg():
     test('bump over normal map')(lambda b: bump(b, nz(b), ins={'Normal': b.o(b.n('ShaderNodeNormalMap', {'Color': nc(b)}, uv_map='UVMap'))}))
     test('bump lazy mix')(lambda b: bump(b, b.o(b.n('ShaderNodeMix', {'Factor_Float': b.xyz(2), 'A_Float': nz(b, 5., Detail=8.), 'B_Float': nz(b, 9., Detail=8.)}, data_type='FLOAT'), 'Result_Float')))
 
+    test('bump brick')(lambda b: bump(b, b.o(b.n('ShaderNodeTexBrick', {'Vector': b.P(1), 'Scale': 2.5, 'Mortar Smooth': .8, 'Mortar Size': .08}), 'Fac'), invert=True))
+    test('bump rgb curves')(lambda b: bump(b, b.o(b.n('ShaderNodeRGBCurve', {'Color': b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(1), 'Scale': 4}), 'Color')}))))
+    test('bump vector curves')(lambda b: bump(b, b.o(b.n('ShaderNodeVectorCurve', {'Vector': b.P(1)}))))
+    test('bump float curve')(lambda b: bump(b, b.o(b.n('ShaderNodeFloatCurve', {'Value': nz(b)}))))
+    test('bump blackbody')(lambda b: bump(b, b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: nz(b), 1: 9000.0}, operation='MULTIPLY'))}))))
+
 
 def scene():
     s = bpy.context.scene
@@ -262,8 +295,13 @@ def render_batch(s, ob, k, tests):
 os.makedirs(OUT, exist_ok=True); s, ob, cam = scene(); reg(); IM = [i.name for i in bpy.data.images if i.name.startswith('img_')]
 pat = os.environ.get('NODE_TEST', '')
 if pat: TESTS[:] = [t for t in TESTS if pat in t[0]]
-N = 60
-for k in range(0, len(TESTS), N): render_batch(s, ob, k // N, TESTS[k:k + N])
+# at most 60 tests a batch and 6 with a ramp or curve table: one shader holds a limited amount of them
+BATCH = [[]]
+for t in TESTS:
+    table = lambda q: 'ramp' in q[0] or 'curve' in q[0]
+    if len(BATCH[-1]) == 60 or table(t) and sum(map(table, BATCH[-1])) == 6: BATCH.append([])
+    BATCH[-1].append(t)
+for k, x in enumerate(BATCH): render_batch(s, ob, k, x)
 # geometry for the shader: triangles in world and object space
 dg = bpy.context.evaluated_depsgraph_get(); me = ob.data; me.calc_loop_triangles(); me.calc_tangents(uvmap='UVMap'); T = me.loop_triangles; M = np.array(ob.matrix_world); co = np.array([v.co[:] for v in me.vertices])
 L = np.array([t.loops[:] for t in T]); VI = np.array([t.vertices[:] for t in T]); w = (np.c_[co, np.ones(len(co))] @ M.T)[:, :3]

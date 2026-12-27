@@ -413,6 +413,37 @@ class Mat:
         q = self.mk('q', 'hy_ramp%d({0})' % i, self.inp(n, 'Fac', 'f', var), cost=12)
         return (self.mk('v', '{0}.xyz', q, cost=0), 'c') if s == 'Color' else (self.comp(q, 3), 'f')
 
+    # ---- curves and other converters
+    def curve(self, n, v, t):
+        """v (float or float3) through the 257 entry table of the node, sampled and extended like svm/ramp.h."""
+        cu = n.get('curves')
+        if not cu or 'table' not in cu: self.bad(n, 'no curve table in the package')
+        w = 1 if t == 'f' else 3
+        T = np.asarray(cu['table'], F).reshape(257, w)
+        i = self.slot(self.decls, (T.tobytes(), True, w))
+        x = self.mk(t, 'hy_safe_divide({0} - %s, %s)' % ((fnum(cu['min_x']), fnum(cu['max_x'] - cu['min_x'])) if t == 'f' else
+                    ('float3(%s)' % ', '.join([fnum(cu['min_x'])] * 3), 'float3(%s)' % ', '.join([fnum(cu['max_x'] - cu['min_x'])] * 3))), v, cost=3)
+        if t == 'f': r = self.mk('f', 'hy_ramp%d({0})' % i, x, cost=8)
+        else: r = self.vec(*[self.mk('f', 'hy_ramp%d({0}).%s' % (i, 'xyz'[k]), self.comp(x, k), cost=8) for k in range(3)])
+        if cu['extend'] != 'EXTRAPOLATED': return r
+        lit = lambda a: fnum(a[0]) if t == 'f' else 'float3(%s)' % ', '.join(fnum(y) for y in a[:3])
+        ends = (T[0], T[0] - T[1], T[256], T[256] - T[255])
+        return self.mk(t, 'hy_curve_extend({0}, {1}, %s)' % ', '.join(lit(e) for e in ends), x, r, cost=6)
+
+    def n_CURVE_RGB(self, n, p, s, var):
+        v = self.inp(n, 'Color', 'v', var)
+        return self.mk('v', 'hy_mix_vector({0}, {1}, {2})', self.inp(n, 'Fac', 'f', var), v, self.curve(n, v, 'v'), cost=4), 'c'
+
+    def n_CURVE_VEC(self, n, p, s, var):
+        v = self.inp(n, 'Vector', 'v', var)
+        return self.mk('v', 'hy_mix_vector({0}, {1}, {2})', self.inp(n, 'Fac', 'f', var), v, self.curve(n, v, 'v'), cost=4), 'v'
+
+    def n_CURVE_FLOAT(self, n, p, s, var):
+        v = self.inp(n, 'Value', 'f', var)
+        return self.mk('f', 'hy_mix_float({0}, {1}, {2})', self.inp(n, 'Factor', 'f', var), v, self.curve(n, v, 'f'), cost=2), 'f'
+
+    def n_BLACKBODY(self, n, p, s, var): return self.mk('v', 'hy_blackbody({0})', self.inp(n, 'Temperature', 'f', var), cost=20), 'c'
+
     # ---- textures
     def coord(self, n, var):
         """Vector input of a procedural texture, Generated when unlinked."""
@@ -479,6 +510,13 @@ class Mat:
         r = self.mk('f', 'hy_tex_checker({0})', self.mul(self.coord(n, var), self.inp(n, 'Scale', 'f', var)), cost=8, zero=True, one=True, tags=('cmp', 'unit'))
         if s == 'Fac': return r, 'f'
         return self.blend('MIX', r, self.inp(n, 'Color2', 'v', var), self.inp(n, 'Color1', 'v', var)), 'c'
+
+    def n_TEX_BRICK(self, n, p, s, var):
+        f = lambda k: self.inp(n, k, 'f', var)
+        r = self.mk('d', 'hy_tex_brick({0}, {1}, {2}, {3}, {4}, {5}, %s, %d, %s, %d)' % (fnum(p['offset']), p['offset_frequency'], fnum(p['squash']), p['squash_frequency']),
+                    self.mul(self.coord(n, var), f('Scale')), f('Mortar Size'), f('Mortar Smooth'), f('Bias'), f('Brick Width'), f('Row Height'), cost=40)
+        if s == 'Fac': return self.mk('f', '{0}.y', r, cost=0, zero=True, one=True, tags=('unit',)), 'f'
+        return self.mk('v', 'hy_brick_color({0}, {1}, {2}, {3})', r, *[self.inp(n, k, 'v', var) for k in ('Color1', 'Color2', 'Mortar')], cost=6), 'c'
 
     def n_TEX_WAVE(self, n, p, s, var):
         t = 0 if p['wave_type'] == 'BANDS' else 1
@@ -939,9 +977,20 @@ def schlick_slice(eta):
 
 
 def ramp_decl(i, d):
-    t = np.frombuffer(d[0], F).reshape(-1, 4)
-    return 'static const float4 hy_ramp%d_table[%d] = {\n%s};\nHY_RAMP_LOOKUP(hy_ramp%d, float4, hy_ramp%d_table, %d, %s)\n' % (
-        i, len(t), ',\n'.join('  ' + ', '.join('float4(%s)' % ', '.join(fnum(x) for x in r) for r in t[j:j + 2]) for j in range(0, len(t), 2)), i, i, len(t), str(d[1]).lower())
+    w = d[2] if len(d) > 2 else 4                            # colour ramps: float4; curves: float3 or float
+    t = np.frombuffer(d[0], F).reshape(-1, w)
+    ty = 'float%d' % w if w > 1 else 'float'
+    lit = lambda r: '%s(%s)' % (ty, ', '.join(fnum(x) for x in r)) if w > 1 else fnum(r[0])
+    return 'static const %s hy_ramp%d_table[%d] = {\n%s};\nHY_RAMP_LOOKUP(hy_ramp%d, %s, hy_ramp%d_table, %d, %s)\n' % (
+        ty, i, len(t), ',\n'.join('  ' + ', '.join(lit(r) for r in t[j:j + 2]) for j in range(0, len(t), 2)), i, ty, i, len(t), str(d[1]).lower())
+
+
+TABLE_LIMIT = 8 * 257 * 16      # bytes of static tables in one shader; past about 32 KB the tested GPU driver reads wrong values
+
+
+def check_tables(decls, what):
+    if sum(len(d[0]) for d in decls) > TABLE_LIMIT:
+        raise Unsupported(f'{what}: too many colour ramps and curves (their tables exceed {TABLE_LIMIT} bytes)')
 
 
 def compile_one(index, name, tree, opt):
@@ -953,6 +1002,7 @@ def compile_one(index, name, tree, opt):
         T = m.closures('transparency')
         cut = emit(m.ir, [Stmt('return !({0} != 0.0f);', (m.comp(T, 0),))])
         nd = len(m.decls)
+        cut_bytes = sum(len(d[0]) for d in m.decls)
         cut_decl = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls))
     m.mode = 'shadow'
     transp = emit(m.ir, [Stmt('return {0};', (m.closures('transparency') if kind == 'non_binary' else m.c([0, 0, 0]),))])
@@ -973,6 +1023,7 @@ def compile_one(index, name, tree, opt):
         bn = batch_noise(m.ir, fix) if opt.get('batch', True) else None
         fix, live = emit(m.ir, bn[0] if bn else fix), emit(m.ir, live)
     m.ir.subst = {}
+    check_tables(m.decls, f'material "{name}"')
     types = m.types
     d = ['#define HY_MAX_CLOSURES %d' % len(types)]
     if types: d.append('#define HY_CL_TYPES %s' % ', '.join('HY_CL_' + t for t in types))
@@ -1016,6 +1067,7 @@ def compile_one(index, name, tree, opt):
                 uses_object_color='object_color' in m.flags, max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=cut3[3], fields=[k for _, k in fields]) if cut3 else None)
     if cut:
+        meta['cut_table_bytes'] = cut_bytes
         ren = lambda s: s.replace('hy_ramp', 'hy_cut%d_ramp' % index)
         cut = ren(cut_decl) + 'bool hy_cutout_%d(ShadeCtx c)\n{\n%s}\n' % (index, ren(cut))
     return src, meta, cut, unit
@@ -1109,13 +1161,15 @@ def build(src, out, only=None, quiet=False, batch=True):
     lib = hashlib.sha1()
     for f in ('hayate_common.hlsli', 'nodes.hlsli', 'closures.hlsli', 'ggx_tables.hlsli'):
         with open(os.path.join(SHADERS, f), 'rb') as h: lib.update(h.read())
-    metas, cuts, errs, units = [], [], [], []
+    metas, cuts, errs, units, cut_total = [], [], [], [], 0
     for i, (name, tree) in enumerate(mats):
         if only and name not in only: continue
         try: s, meta, cut, unit = compile_one(i, name, tree, opt)
         except Unsupported as e:
             errs.append(str(e))
             continue
+        cut_total += meta.pop('cut_table_bytes', 0)
+        if cut_total > TABLE_LIMIT: errs.append(f'material "{name}": too many colour ramps and curves in the cutout materials of the scene'); continue
         meta['hash'] = hashlib.sha1(lib.digest() + s.encode()).hexdigest()
         write(os.path.join(out, meta['file']), s)
         metas.append(meta); units.append(unit)

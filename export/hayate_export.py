@@ -164,13 +164,22 @@ class Tree:
         if r: d['ramp'] = dict(interpolation=r.interpolation, color_mode=r.color_mode, hue_interpolation=r.hue_interpolation, elements=[[e.position, list(e.color)] for e in r.elements])
         c = getattr(n, 'mapping', None)
         if c is not None and hasattr(c, 'curves'):
-            c.initialize(); d['curves'] = dict(extend=c.extend, use_clip=c.use_clip, clip=[c.clip_min_x, c.clip_min_y, c.clip_max_x, c.clip_max_y], black=list(c.black_level), white=list(c.white_level), curves=[dict(points=[[*q.location, q.handle_type] for q in w.points], table=[c.evaluate(w, x/255.0) for x in range(256)]) for w in c.curves])
+            c.initialize(); d['curves'] = dict(extend=c.extend, use_clip=c.use_clip, clip=[c.clip_min_x, c.clip_min_y, c.clip_max_x, c.clip_max_y], black=list(c.black_level), white=list(c.white_level), curves=[dict(points=[[*q.location, q.handle_type] for q in w.points]) for w in c.curves], **curve_table(c, n.type))
         ob = getattr(n, 'object', None)
         if ob is not None and n.type == 'TEX_COORD': raise Unsupported(f'{o.name}/{k}: Texture Coordinate with another object')
         if n.type == 'TEX_IMAGE' and im is None: d['img'] = None
         if n.type == 'GROUP': raise Unsupported(f'{o.name}/{k}: group as output')
         if n.type == 'SCRIPT': raise Unsupported(f'{o.name}/{k}: OSL script')
         o.nodes[k] = d; return d
+
+def curve_table(c, kind):
+    """The table Cycles makes of a curve mapping: 257 entries over the x range of all points; RGB Curves apply the combined curve first."""
+    w = list(c.curves)[:dict(CURVE_RGB=4, CURVE_VEC=3).get(kind, 1)]; lo = min(x.points[0].location[0] for x in w); hi = max(x.points[-1].location[0] for x in w); T = []
+    for i in range(257):
+        t = lo+i/256*(hi-lo)
+        if kind == 'CURVE_FLOAT': T.append(c.evaluate(w[0], t))
+        else: T.append([c.evaluate(w[k], c.evaluate(w[3], t) if kind == 'CURVE_RGB' else t) for k in range(3)])
+    return dict(min_x=lo, max_x=hi, table=T)
 
 def out_material(nt):
     n = nt.get_output_node('CYCLES'); return n
