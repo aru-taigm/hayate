@@ -19,6 +19,10 @@ void main(uint3 id : SV_DispatchThreadID) {
   uint first = pixel_slot(id.xy);
   if (P.a == 0) {        // brightness, squared noise of the mean
     RWStructuredBuffer<float4> film = ResourceDescriptorHeap[U_FILM]; float4 A = 0, B = 0; for (k = 0; k < F.slots_per_pixel; k++) { A += film[(first + k) * 2]; B += film[(first + k) * 2 + 1]; }
+#if HY_VOLUME
+    for (k = 0; k < F.slots_per_pixel; k++) { A += film[(F.nslots + first + k) * 2]; B += film[(F.nslots + first + k) * 2 + 1]; }
+#endif
+   
     float a = lum(A.rgb / max(A.w, 1.0f)), b = lum(B.rgb / max(B.w, 1.0f)); t[i] = 0.5f * (a + b); t[NP + i] = (a - b) * (a - b) * 0.25f;
   }
   else if (P.a == 1) t[2 * NP + i] = blur(id.xy, 0, false, 2.0f);

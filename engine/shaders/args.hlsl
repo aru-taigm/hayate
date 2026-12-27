@@ -3,6 +3,13 @@
 // Turns counters into indirect arguments. P.a selects what to prepare.
 #include "engine.hlsli"
 uint groups(uint n) { return (n + 63u) / 64u; }
+#if HY_VOLUME
+#define WIDE(n) min(groups(n), MAX_GROUPS)
+#define ROWS(n) max((groups(n) + MAX_GROUPS - 1u) / MAX_GROUPS, 1u)
+#else
+#define WIDE(n) groups(n)
+#define ROWS(n) 1
+#endif
 [numthreads(1, 1, 1)]
 void main() {
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], a = ResourceDescriptorHeap[U_ARGS], hist = ResourceDescriptorHeap[U_HIST];
@@ -36,14 +43,14 @@ void main() {
     uint o = 0;
     for (i = 0; i <= F.nmat; i++) {
       uint n = hist[i], q = ARG_MAT / 4 + i * 5;
-      a[q] = o; a[q + 1] = n; a[q + 2] = groups(n); a[q + 3] = 1; a[q + 4] = 1;
+      a[q] = o; a[q + 1] = n; a[q + 2] = WIDE(n); a[q + 3] = ROWS(n); a[q + 4] = 1;
       hist[F.nmat + 1 + i] = o; o += n;
     }
-    { uint n = cnt[CNT_SEMI]; a[ARG_SEMI / 4] = groups(n); a[ARG_SEMI / 4 + 1] = 1; a[ARG_SEMI / 4 + 2] = 1; cnt[CNT_SHADOW] = 0; }
+    { uint n = cnt[CNT_SEMI]; a[ARG_SEMI / 4] = WIDE(n); a[ARG_SEMI / 4 + 1] = ROWS(n); a[ARG_SEMI / 4 + 2] = 1; cnt[CNT_SHADOW] = 0; }
   }
   else if (P.a == 2) {   // before a shadow trace
     uint n = cnt[CNT_SHADOW]; cnt[CNT_SRAYS] += n;
-    a[ARG_SHADOW / 4] = groups(n); a[ARG_SHADOW / 4 + 1] = 1; a[ARG_SHADOW / 4 + 2] = 1;
+    a[ARG_SHADOW / 4] = WIDE(n); a[ARG_SHADOW / 4 + 1] = ROWS(n); a[ARG_SHADOW / 4 + 2] = 1;
     if (F.has_semi) { for (i = 0; i <= F.nmat; i++) hist[i] = 0; cnt[CNT_SEMI] = 0; }
   }
   else if (P.a == 5) {   // material cache misses

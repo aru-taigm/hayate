@@ -4,7 +4,7 @@
 // Closest hit for every slot in the queue, then counts hits per material.
 #include "engine.hlsli"
 #include "cut.hlsli"
-#if HY_LAMPS
+#if HY_LAMPS && !HY_VOLUME
 #include "lamps.hlsli"
 #include "film.hlsli"
 #endif
@@ -28,6 +28,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
   uint mask = 0xff;
   [branch] if (F.flags & FF_RAYVIS) { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; mask = (pr[slot].b1 >> 8) & 255u; }
+#if HY_VOLUME
+  mask &= ~VOLUME_MASK;
+#endif
   RayQuery<RAY_FLAG_NONE> rq; rq.TraceRayInline(as, 0, mask, d); uint m;
 #if HY_MOTION
   HitRec mv = (HitRec)0; { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
@@ -39,7 +42,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleRayT(), r1.xyz, false, m) != 0) rq.CommitNonOpaqueTriangleHit();
   }
   uint k = F.nmat, direct = 0;
-#if HY_LAMPS
+#if HY_LAMPS && !HY_VOLUME
   // lamps do not block: what lies on this segment is added, also for paths that end at the next surface
   if (F.nlamp) {
     RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH]; PathRec p = path[slot]; uint fl = p.b1 >> 16;
@@ -56,9 +59,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     hb[slot] = h;
     StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH];
     g_mesh = mb[ib[h.inst].mesh]; k = tri_binding(h.prim).x;
+#if HY_VOLUME
+  }
+  key[slot] = k;     // volume.hlsl goes on
+#else
     if (stop && !(mat_flags(k) & MF_EMISSIVE)) { key[slot] = KEY_DEAD; return; }   // nothing to add any more
     if (F.cache_buckets && (mat_flags(k) & MF_CACHE) && rd(H_INSTKEY, h.inst) == 0) direct = KEY_DIRECT;
   }
   key[slot] = k | direct;
   count_key(hist, 0, direct ? 2u * F.nmat + 2u + k : k);
+#endif
 }

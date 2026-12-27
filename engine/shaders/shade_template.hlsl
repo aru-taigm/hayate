@@ -23,6 +23,11 @@
 #endif
 #include "film.hlsli"
 #include "rt_nodes.hlsli"
+#if HY_VOLUME
+#include "vol.hlsli"
+bool has_volume(uint mat) { return (mat_flags(mat) & MF_VOLUME) != 0; }
+uint crossing(ShadeCtx c) { return vs_entry(c.inst, tri_slot(c.prim), !c.backfacing); }
+#endif
 
 float3 smooth_offset(ShadeCtx c, float3 Ng) {   // shadow_ray_smooth_surface_offset()
   float3 V[3], N[3]; tri_verts(g_mesh.pos, V[0], V[1], V[2]); uint b = g_prim * 3u; N[0] = load_nrm(b); N[1] = load_nrm(b + 1u); N[2] = load_nrm(b + 2u);
@@ -102,6 +107,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   float prob = 1.0f; bool stop = (fl & PF_TERM_NEXT) != 0;
   if (!out_ && ((fl & PF_TRANSPARENT) ? c.transparent_bounce : c.bounce) > 0) prob = min(sqrt(max3(abs(p.thr))), 1.0f);
   if (!stop && prob < 1.0f && rng1(DIM_TERMINATE) >= prob) stop = true;
+#if HY_VOLUME
+  if (!out_) { RWStructuredBuffer<VolRec> vb = ResourceDescriptorHeap[U_VREC]; prob = vb[slot].prob; stop = prob < 0.0f; if (stop) prob = 1.0f; }     // volume.hlsl decided that before the light was absorbed
+#endif
 #if !HY_EMISSIVE
   if (stop && !(fl & PF_FEATURES)) { key[slot] = KEY_DEAD; return; }
 #endif
@@ -221,6 +229,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (lamp && !lamp_shadow) film_add(slot, k, film_clamp(sr.L, int(c.bounce))); else {
 #endif
         sb[slot] = sr;
+#if HY_VOLUME
+        VStack st = vs_load(slot); if (dot(c.N, D) < 0.0f && has_volume(bn.x)) vs_cross(st, crossing(c)); vs_store(F.nslots + slot, st);
+#endif
         RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], sq = ResourceDescriptorHeap[U_SQUEUE]; uint i; InterlockedAdd(cnt[CNT_SHADOW], 1u, i); sq[i] = slot;
 #if HY_LAMPS
         }
@@ -235,6 +246,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 #if HY_SSS
   if (label & HY_LABEL_SUBSURFACE) { sss_enter(slot, c, p, fl, key); return; }
+#endif
+
+#if HY_VOLUME
+  if ((label & HY_LABEL_TRANSMIT) && has_volume(bn.x)) { VStack st = vs_load(slot); vs_cross(st, crossing(c)); vs_store(slot, st); }
 #endif
 
   // path_state_next()
@@ -262,22 +277,32 @@ void main(uint3 id : SV_DispatchThreadID) {
   // Russian roulette of the next hit, decided now: trace.hlsl can drop the path without sorting and shading it
   float np = ((fl & PF_TRANSPARENT) ? trb : b) > 0 ? min(sqrt(max3(abs(p.thr))), 1.0f) : 1.0f;
   bool ends = (fl & PF_TERM_NEXT) || (np < 1.0f && rng1_at(g_sample, (b + trb + 1u) * DIM_BOUNCE + DIM_TERMINATE) >= np);
+#if HY_VOLUME
+  ends = false;     // volumes on the way may still add something
+#endif
   pb[slot] = p; key[slot] = ends && !(fl & PF_FEATURES) ? KEY_LIVE_STOP : KEY_LIVE;
 }
 #else
 // Shadow ray stopped at this semi transparent surface: attenuate and continue behind it.
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= P.b) return;
-  RWStructuredBuffer<uint> sorted = ResourceDescriptorHeap[U_SORTED]; uint slot = sorted[P.a + id.x];
+  const uint at = queue_index(id); if (at >= P.b) return;
+  RWStructuredBuffer<uint> sorted = ResourceDescriptorHeap[U_SORTED]; uint slot = sorted[P.a + at];
   RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr = sb[slot]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; HitRec h = hb[slot];
+#if HY_VOLUME
+  const uint rec = slot, bit = slot >= F.nslots ? KEY_NOWAIT2 : KEY_NOWAIT; slot %= F.nslots;
+#endif
   RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; PathRec p = pb[slot];
 #if HY_LAMPS
   uint depth = sr.tbounce >> 16; sr.tbounce &= 0xffffu;
 #else
   uint depth = sr.pad;
 #endif
+#if HY_VOLUME
+  RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv; InterlockedOr(key[slot], bit, kv);
+#else
   RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; key[slot] = kv | KEY_NOWAIT;   // free unless the ray is queued again
+#endif
   sr.tbounce++; if (sr.tbounce > F.max_transparent) return;
   motion_time(slot, p.sample - 1); ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, sr.D, 0, 0); g_streams = tri_binding(h.prim).y;
   c.vis = HY_VIS_SHADOW; c.bounce = depth; c.transparent_bounce = sr.tbounce; c.min_ray_pdf = HY_FLT_MAX;
@@ -288,7 +313,12 @@ void main(uint3 id : SV_DispatchThreadID) {
   sr.tbounce |= depth << 16;
 #endif
   if (!(max3(sr.L) > 0.0f)) return;
+#if HY_VOLUME
+  if (has_volume(tri_binding(h.prim).x)) { VStack st = vs_load(F.nslots + rec); vs_cross(st, crossing(c)); vs_store(F.nslots + rec, st); }
+  sb[rec] = sr; InterlockedAnd(key[slot], ~bit, kv); slot = rec;
+#else
   sb[slot] = sr; key[slot] = kv & ~KEY_NOWAIT;
+#endif
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], sq = ResourceDescriptorHeap[U_SQUEUE]; uint i; InterlockedAdd(cnt[CNT_SHADOW], 1u, i); sq[i] = slot;
 }
 #endif

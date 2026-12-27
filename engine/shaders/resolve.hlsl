@@ -11,6 +11,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<float4> film = ResourceDescriptorHeap[U_FILM]; RWByteAddressBuffer o = ResourceDescriptorHeap[U_OUT];
   uint first = pixel_slot(id.xy), i = id.y * F.w + id.x; float4 A = 0, B = 0;
   for (uint k = 0; k < F.slots_per_pixel; k++) { A += film[(first + k) * 2]; B += film[(first + k) * 2 + 1]; }
+#if HY_VOLUME
+  for (uint m = 0; m < F.slots_per_pixel; m++) { A += film[(F.nslots + first + m) * 2]; B += film[(F.nslots + first + m) * 2 + 1]; }
+#endif
   float n = A.w + B.w;
   o.Store2(off0.x + i * 8, h4(float4((A.rgb + B.rgb) / max(n, 1.0f), 1.0f)));
   if (!(F.flags & FF_AOV)) return;

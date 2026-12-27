@@ -34,6 +34,14 @@ SamplerState S_env : register(s8);
 #define PF_AOV_DONE 256u
 #define PF_SSS 512u             // the hit is where the path comes out of an object: shaded as a diffuse surface
 
+#define MAX_GROUPS 65535u       // of one dispatch in x; the queues of the shadow rays can be longer when there are volumes
+uint queue_index(uint3 id) {
+#if HY_VOLUME
+  return id.y * (MAX_GROUPS * 64u) + id.x;
+#else
+  return id.x;
+#endif
+}
 uint rd(uint slot, uint i) { StructuredBuffer<uint> b = ResourceDescriptorHeap[slot]; return b[i]; }
 
 /* ---- Sobol-Burley, ported from Cycles kernel/sample/sobol_burley.h and util/hash.h

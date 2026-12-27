@@ -8,8 +8,8 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], hist = ResourceDescriptorHeap[U_HIST];
 #if SEMI
   RWStructuredBuffer<uint> q = ResourceDescriptorHeap[U_SQUEUE2], o = ResourceDescriptorHeap[U_SORTED]; RWStructuredBuffer<HitRec> sh = ResourceDescriptorHeap[U_SHIT];
-  if (id.x >= cnt[CNT_SEMI]) return;
-  uint slot = q[id.x]; uint k = tri_mat_of(sh[slot]);
+  const uint at = queue_index(id); if (at >= cnt[CNT_SEMI]) return;
+  uint slot = q[at]; uint k = tri_mat_of(sh[slot]);
 #else
   RWStructuredBuffer<uint> q = ResourceDescriptorHeap[U_QUEUE], o = ResourceDescriptorHeap[U_SORTED], key = ResourceDescriptorHeap[U_KEY];
   if (id.x >= cnt[CNT_TRACED]) return;

@@ -6,6 +6,10 @@
 /* Ported from Cycles kernel/integrator/subsurface_random_walk.h, subsurface_disk.h, kernel/closure/bssrdf.h, volume.h, volume_util.h
  * SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0 */
 #include "engine.hlsli"
+#if HY_VOLUME
+#include HY_VOLUME_FILE
+#include "vol.hlsli"
+#endif
 #define MAX_BOUNCES 256
 #define SIMILARITY 9            // from here on isotropic scattering with adapted coefficients
 #define SOBOL_BOUNCES 3         // later ones take plain random numbers
@@ -147,6 +151,13 @@ void main(uint3 id : SV_DispatchThreadID) {
   rng_setup(slot, p.sample - 1); g_seed = hash_hp(g_seed ^ 0xdeadbeefu); g_dim = ((p.b0 & 255u) + (p.b1 & 255u) + 1u) << 16; g_lcg = hash_hp(g_seed ^ hash_hp(g_sample * 64u + g_dim));
   float3 P, D; Near n; bool ok = s.flags & SSS_DISK ? disk(ray[slot * 2].xyz, s, p.thr, P, D, n) : random_walk(ray[slot * 2].xyz, ray[slot * 2 + 1].xyz, s, h.prim, p.thr, P, D, n);
   if (!ok || !all(isfinite(p.thr))) { key[slot] = KEY_DEAD; return; }
+#if HY_VOLUME
+  { // volumes that begin or end between the two points: integrator_volume_stack_update_for_subsurface()
+    const float3 O = ray[slot * 2].xyz, E = P + D * n.t - O; const float l = length(E); float t0 = 0.0f; VStack st = vs_load(slot);
+    for (uint k = 0; k < 4096u && l > 0.0f; k++) { const float end = vx_find(O, E / l, t0, l, 127u); for (uint i = 0; i < vx_n; i++) vs_cross(st, vx_e[i]); if (!vx_more) break; t0 = vx_next(end); }
+    vs_store(slot, st);
+  }
+#endif
   // as if a ray came from outside to the point where the path leaves the object
   ray[slot * 2] = float4(P + D * n.t, 0.0f); ray[slot * 2 + 1] = float4(-D, HY_FLT_MAX);
   h.t = n.t; h.prim = n.prim; h.u = n.b.x; h.v = n.b.y; hb[slot] = h; pb[slot].thr = p.thr; key[slot] = KEY_LIVE;

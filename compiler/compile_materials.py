@@ -831,10 +831,9 @@ class Mat:
         self.ir, self.memo, self.mode, self.flags = saved
         return body
 
-    def leaves(self):
+    def leaves(self, socket='Surface'):
         """Closure nodes reached from the output with their total weight, in evaluation order."""
         o = self.output()
-        if self.linked(o, 'Volume'): self.bad(o, 'Volume is linked')
         R = {}
 
         def walk(link, w):
@@ -853,9 +852,48 @@ class Mat:
             for k, x in kids:
                 l = self.src.get((n['name'], k))
                 if l: walk(l, x)
-        l = self.src.get((o['name'], 'Surface'))
+        l = self.src.get((o['name'], socket))
         if l: walk(l, self.c(1))
         return [(self.nodes[k], w) for k, w in R.items()]
+
+    def volume_code(self):
+        """HLSL body that adds what the Volume output of the material does to v (HyVolume), the number of phase functions, and whether it depends on the kind of ray; or None.
+        svm_node_closure_volume(), svm_node_principled_volume(), svm_node_volume_coefficients()"""
+        if not self.linked(self.output(), 'Volume'): return None
+        saved = self.ir, self.memo, self.mode, set(self.flags), self.attrs, self.uvs, self.tangents
+        self.ir, self.memo, self.mode, self.attrs, self.uvs, self.tangents = IR(), {}, 'volume', [], [], []
+        st, phases = [], 0
+
+        def scatter(n, w):
+            nonlocal phases
+            f, k = lambda s: self.inp(n, s, 'f', None), n['props']['phase']
+            name, args = {'HENYEY_GREENSTEIN': ('hg', ('Anisotropy',)), 'RAYLEIGH': ('rayleigh', ()), 'DRAINE': ('draine', ('Anisotropy', 'Alpha')), 'FOURNIER_FORAND': ('ff', ('IOR', 'Backscatter')), 'MIE': ('mie', ('Diameter',))}[k]
+            phases += 2 if k == 'MIE' else 1
+            st.append(Stmt('hy_vol_%s(v, {0}%s);' % (name, ''.join(', {%d}' % (i + 1) for i in range(len(args)))), (w, *map(f, args))))
+        for n, w in self.leaves('Volume'):
+            t = n['type']
+            f, v = lambda s: self.inp(n, s, 'f', None), lambda s: self.inp(n, s, 'v', None)
+            if t in ('VOLUME_SCATTER', 'VOLUME_ABSORPTION'):
+                e = self.splat(self.mul(v('Color') if t == 'VOLUME_SCATTER' else self.sub(self.c([1, 1, 1]), v('Color')), self.mul(w, self.maxv(f('Density'), 0))))
+                if t == 'VOLUME_SCATTER': scatter(n, e)
+                st.append(Stmt('v.sigma_t += {0};', (e,)))
+            elif t == 'VOLUME_COEFFICIENTS':
+                s = self.splat(self.mul(v('Scatter Coefficients'), w))
+                scatter(n, s)
+                st += [Stmt('v.sigma_t += {0};', (self.add(s, self.splat(self.mul(v('Absorption Coefficients'), w))),)), Stmt('v.emission += {0};', (self.splat(self.mul(v('Emission Coefficients'), w)),))]
+            elif t == 'PRINCIPLED_VOLUME':
+                phases += 1
+                st.append(Stmt('hy_vol_principled(v, {0}, {1}, {2}, {3}, {4});', (w, f('Density'), v('Color'), v('Absorption Color'), f('Anisotropy'))))
+                e, b = f('Emission Strength'), f('Blackbody Intensity')
+                if not self.isv(e, 0): st.append(Stmt('v.emission += {0};', (self.splat(self.mul(v('Emission Color'), self.mul(self.maxv(e, 0), w))),)))
+                if not self.isv(b, 0): st.append(Stmt('v.emission += hy_vol_glow({0}, {1}, {2}) * {3};', (b, f('Temperature'), v('Blackbody Tint'), w)))
+            elif t == 'EMISSION': st.append(Stmt('v.emission += {0};', (self.splat(self.mul(self.mul(v('Color'), f('Strength')), w)),)))
+            else: self.bad(n, 'shader node in the volume is not supported')
+        used = set().union(*(x.reads for s in st for x in reach(s.args))) if st else set()
+        if used - {'vis', 'particle'}: raise Unsupported(f'material "{self.name}": the volume varies in space ({", ".join(sorted(used - {"vis", "particle"}))})')
+        body = emit(self.ir, st)
+        self.ir, self.memo, self.mode, self.flags, self.attrs, self.uvs, self.tangents = saved
+        return body, phases, 'vis' in used
 
     def zero_in(self, n, name):
         """The feature is off: unlinked and exactly 0."""
@@ -1341,6 +1379,13 @@ def compile_one(index, name, tree, opt):
         fix, live = emit(m.ir, bn[0] if bn else fix), emit(m.ir, live)
     m.ir.subst = {}
     move = m.displace_code()
+    nd = len(m.decls)
+    vol = m.volume_code()
+    if vol:                                                      # its tables go to volume_mat.hlsli
+        volume = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls) if i >= nd or 'hy_ramp%d(' % i in vol[0]) + 'void hy_volume_%d(ShadeCtx c, inout HyVolume v)\n{\n%s}\n' % (index, vol[0])
+        volume = volume.replace('hy_ramp', 'hy_vol%d_ramp' % index)
+        check_tables(m.decls, f'material "{name}"')
+        del m.decls[nd:]
     check_tables(m.decls, f'material "{name}"')
     types = m.types
     d = ['#define HY_MAX_CLOSURES %d' % len(types)]
@@ -1400,6 +1445,7 @@ def compile_one(index, name, tree, opt):
                 uses_ao='ao' in m.flags, subsurface='sss' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, displaces=bool(move), max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
+    if vol: meta['volume'] = dict(phases=vol[1], by_ray=vol[2], surface=m.linked(m.output(), 'Surface'), code=volume)
     if cut:
         meta['cut_table_bytes'] = cut_bytes
         ren = lambda s: s.replace('hy_ramp', 'hy_cut%d_ramp' % index)
@@ -1495,9 +1541,9 @@ def build(src, out, only=None, quiet=False, batch=True):
     opt["batch"] = batch
     os.makedirs(out, exist_ok=True)
     lib = hashlib.sha1()
-    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'radial_tiling.hlsli', 'closures.hlsli', 'ggx_tables.hlsli'):
+    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'radial_tiling.hlsli', 'closures.hlsli', 'ggx_tables.hlsli', 'volume.hlsli'):
         with open(os.path.join(SHADERS, f), 'rb') as h: lib.update(h.read())
-    metas, cuts, errs, units, cut_total = [], [], [], [], 0
+    metas, cuts, vols, errs, units, cut_total = [], [], [], [], [], 0
     for i, (name, tree) in enumerate(mats):
         if only and name not in only: continue
         try: s, meta, cut, unit = compile_one(i, name, tree, opt)
@@ -1510,12 +1556,18 @@ def build(src, out, only=None, quiet=False, batch=True):
         write(os.path.join(out, meta['file']), s)
         metas.append(meta); units.append(unit)
         if cut: cuts.append((i, cut))
+        if 'volume' in meta: vols.append((i, meta['volume'].pop('code')))
     if errs: raise Unsupported('%d unsupported material(s):\n  ' % len(errs) + '\n  '.join(errs))
     s = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py: binary cutouts. */\n#ifndef HAYATE_CUTOUT_HLSLI\n#define HAYATE_CUTOUT_HLSLI\n#include "nodes.hlsli"\n\n'
     s += '\n'.join(c for _, c in cuts) + '\n/* true = the hit counts, false = the ray goes on. Needs P, bary, inst, prim, the transforms and the streams of the material. */\nbool hy_cutout(uint mat, ShadeCtx c)\n{\n'
     if cuts: s += '  switch (mat) {\n' + ''.join('    case %du: return hy_cutout_%d(c);\n' % (i, i) for i, _ in cuts) + '    default: break;\n  }\n'
     s += '  return true;\n}\n#endif\n'
     write(os.path.join(out, 'cutout.hlsli'), s)
+    if vols:
+        s = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py: volumes. */\n#ifndef HAYATE_VOLUME_MAT_HLSLI\n#define HAYATE_VOLUME_MAT_HLSLI\n#include "nodes.hlsli"\n#include "volume.hlsli"\n\n'
+        s += '\n'.join(c for _, c in vols) + '\n/* Adds what the volume of a material absorbs, scatters and emits. Needs the transforms and object data of c. */\nvoid hy_volume_add(uint mat, ShadeCtx c, inout HyVolume v)\n{\n  switch (mat) {\n'
+        s += ''.join('    case %du: hy_volume_%d(c, v); break;\n' % (i, i) for i, _ in vols) + '    default: break;\n  }\n}\n#endif\n'
+        write(os.path.join(out, 'volume_mat.hlsli'), s)
     J = dict(version=1, materials=metas, values=opt['values'], shared=share(units, metas, out, lib))
     if opt.get('image_names') is not None: J['probe_image_names'] = opt['image_names']
     write(os.path.join(out, 'materials_meta.json'), json.dumps(J, indent=1, ensure_ascii=False))

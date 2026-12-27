@@ -419,7 +419,40 @@ def subsurface():
     obj(s, 'block', me, (-2.2, 1.2, .52), (0, 0, .5)); obj(s, 'slab', me, (-.6, 1.3, .72), (0, 0, -.3), (1.1, .12, 1.4)); o = obj(s, 'mirrored', me, (3., 1.2, .53), (0, 0, .3), (-.8, .8, 1.))
     leaf = P('thin', Base_Color=(.3, .6, .15, 1), Roughness=.5, Subsurface_Weight=.9, Subsurface_Anisotropy=.3, Thin_Wall=True); obj(s, 'leaf', prim('plane', size=1.3), (.7, 1.1, .8), (1.3, 0, .2), mat=leaf)
     obj(s, 'leaf2', prim('plane', size=1.1), (1.9, 1.3, .7), (1.4, 0, -.2), mat=P('thin2', Base_Color=(.7, .5, .2, 1), Roughness=.5, Diffuse_Roughness=.7, Subsurface_Weight=1., Subsurface_Anisotropy=-.2, Thin_Wall=True)); return [1]
-S = dict(subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def vol(name, kind, surface=None, emit=None, **k):
+    """A material with one volume node: kind is the type of the node, with the phase function after a dot."""
+    q = M(name); t, _, ph = kind.partition('.'); a = {**({'phase': ph} if ph else {})}; b = q.n(t, {x.replace('_', ' '): v for x, v in k.items()}, **a).outputs[0]
+    if emit: b = q.n('AddShader', {0: b, 1: q.n('Emission', {'Color': emit, 'Strength': 1.}).outputs[0]}).outputs[0]
+    q.nt.links.new(b, q.out.inputs['Volume']); surface and q.nt.links.new(surface(q), q.out.inputs['Surface']); return q.m
+def fog():
+    """The camera inside a box of fog, sky and lamps; glass, a half transparent card and a cut-out one in it; one scattering."""
+    s = reset(320, 240, elev=.35); cyc(s, max_bounces=6, volume_bounces=1, sample_clamp_indirect=0.); cam(s, (0, -6, 1.8), (0, 0, .9), 32); floor(s); s.world.node_tree.nodes['Background'].inputs['Strength'].default_value *= .5
+    obj(s, 'air', prim('cube', size=1.), (0, 0, 2.4), sc=(16, 18, 6), mat=vol('air', 'VolumePrincipled', Color=(.8, .87, .95, 1), Density=.06, Anisotropy=.3))
+    lamp(s, 'bulb', 'POINT', (-1.8, 1., 2.), color=(1, .6, .3), energy=120., shadow_soft_size=.15, cam_vis=True); lamp(s, 'spot', 'SPOT', (2.6, 1.5, 3.4), (.5, .5, 0), color=(.5, .7, 1), energy=500., shadow_soft_size=.05, spot_size=.7)
+    q = M('red'); ball(s, 'red', (-1.1, .2, .6), q.end(q.pbr(Base_Color=(.6, .1, .06, 1), Roughness=.6).outputs[0])); q = M('glass'); ball(s, 'glass', (.5, -.2, .6), q.end(q.n('BsdfGlass', {'Roughness': 0., 'IOR': 1.45}).outputs[0]))
+    q = M('half'); b = q.n('MixShader', {0: .5, 1: q.n('BsdfTransparent', {'Color': (.9, .6, .3, 1)}).outputs[0], 2: q.n('BsdfDiffuse', {'Color': (.2, .5, .3, 1)}).outputs[0]}); obj(s, 'half', prim('plane', size=1.6), (1.8, .4, .85), (1.4, 0, .4), mat=q.end(b.outputs[0]))
+    q = M('holes'); ch = q.n('TexChecker', {'Vector': q.n('TexCoord').outputs['UV'], 'Scale': 6.}); b = q.pbr(Base_Color=(.3, .3, .6, 1), Alpha=ch.outputs['Fac']); obj(s, 'holes', prim('plane', size=1.6), (-2.4, .2, 1.), (1.3, 0, -.4), mat=q.end(b.outputs[0])); return [1]
+def volumes():
+    """Every volume node and phase function on objects seen from outside: scaled, mirrored, overlapping, inside glass, glowing, hidden from some rays."""
+    s = reset(400, 260, elev=.6); cyc(s, max_bounces=8, volume_bounces=4, transmission_bounces=8, sample_clamp_indirect=0.); cam(s, (0, -8.5, 3.4), (0, .2, .8), 40); floor(s); s.world.node_tree.nodes['Background'].inputs['Strength'].default_value *= .5
+    lamp(s, 'back', 'AREA', (0, 5, 3.5), (-1.1, 0, 0), color=(1, .85, .7), energy=300., shape='RECTANGLE', size=2., size_y=1.)
+    kinds = (('hg', dict(Color=(.9, .6, .3, 1), Density=2.5, Anisotropy=.6), 'HENYEY_GREENSTEIN'), ('rayleigh', dict(Color=(.35, .55, .9, 1), Density=2.), 'RAYLEIGH'), ('draine', dict(Color=(.6, .8, .5, 1), Density=2., Anisotropy=-.3, Alpha=2.), 'DRAINE'), ('ff', dict(Color=(.5, .7, .8, 1), Density=3., IOR=1.33, Backscatter=.1), 'FOURNIER_FORAND'), ('mie', dict(Color=(.8, .8, .8, 1), Density=3., Diameter=4.), 'MIE'))
+    for i, (n, k, ph) in enumerate(kinds): ball(s, n, (i*1.35-2.7, -.9, .62), vol(n, 'VolumeScatter.'+ph, **k), .55, 48)
+    glass = lambda q: q.n('BsdfGlass', {'Roughness': 0., 'IOR': 1.4}).outputs[0]; cube = lambda: prim('cube', size=1.)
+    obj(s, 'ink', cube(), (-3., 1., .55), (0, 0, .4), mat=vol('ink', 'VolumeAbsorption', glass, Color=(.2, .6, .9, 1), Density=2.)); ball(s, 'milk', (-1.6, 1., .62), vol('milk', 'VolumeScatter.HENYEY_GREENSTEIN', glass, Color=(.9, .85, .7, 1), Density=4., Anisotropy=.2), .55, 48)
+    obj(s, 'long', cube(), (-.2, 1.2, .5), (0, 0, .3), (1.4, .6, -.9), mat=vol('long', 'VolumePrincipled', Color=(.7, .3, .5, 1), Density=3., Anisotropy=0., Absorption_Color=(.3, .1, .05, 1), Emission_Strength=.15, Emission_Color=(.2, .4, 1, 1)))
+    obj(s, 'under', cube(), (.4, 1., .5), (0, 0, -.2), (.9, .7, .7), mat=vol('under', 'VolumeCoefficients.DRAINE', Absorption_Coefficients=(.2, 1., 2.), Scatter_Coefficients=(1., .8, .4), Emission_Coefficients=(.02, .05, .01), Anisotropy=.5, Alpha=1.))
+    ball(s, 'hot', (1.9, 1.1, .6), vol('hot', 'VolumePrincipled', Color=(.3, .3, .3, 1), Density=1., Blackbody_Intensity=1., Temperature=1100., Blackbody_Tint=(1, .8, .6, 1)), .5, 48)
+    o = ball(s, 'unseen', (3.1, 1., .6), vol('unseen', 'VolumeScatter.HENYEY_GREENSTEIN', emit=(.05, .02, .1, 1), Color=(.5, .9, .6, 1), Density=3.), .55, 48); o.visible_glossy = o.visible_shadow = False; return [1]
+def world_fog():
+    """A world full of fog and lamps of every kind in it, direct light only (no volume bounces); a box with thicker fog and one lamp that does not light volumes.
+    The round lamp has no MIS: with it Cycles loses 1 % of the light in a world volume (its picture with and without MIS differs, ours does not)."""
+    s = reset(320, 240, sky=False); stage(s); cyc(s, max_bounces=5, volume_bounces=0); q = s.world.node_tree; k = q.nodes.new('ShaderNodeVolumeScatter'); k.inputs['Density'].default_value = .05; k.inputs['Anisotropy'].default_value = .4; k.inputs['Color'].default_value = (.9, .8, .7, 1); q.links.new(k.outputs[0], q.nodes['World Output'].inputs['Volume'])
+    lamp(s, 'spot', 'SPOT', (-2.6, .5, 3.2), (0, -.6, 0), color=(1, .7, .4), energy=700., shadow_soft_size=.05, spot_size=.6, spot_blend=.3); lamp(s, 'sphere', 'POINT', (2.4, .2, 1.9), color=(.3, .6, 1), energy=60., shadow_soft_size=.3, use_soft_falloff=False, cam_vis=True, mis=False)
+    lamp(s, 'delta', 'POINT', (.2, -1.6, 1.), color=(.5, 1, .5), energy=15., shadow_soft_size=0); lamp(s, 'area', 'AREA', (.4, 1.6, 3.), (0, 0, 0), color=(1, .9, .8), energy=60., shape='DISK', size=1., cam_vis=True, spread=1.2)
+    o = lamp(s, 'surface', 'POINT', (-1., -2.2, 1.6), color=(1, .2, .6), energy=30., shadow_soft_size=.2); o.visible_volume_scatter = False
+    obj(s, 'thick', prim('cube', size=1.), (1.6, -1.4, .6), (0, 0, .4), mat=vol('thick', 'VolumeScatter.HENYEY_GREENSTEIN', Color=(.8, .8, .9, 1), Density=1.2)); return [1]
+S = dict(fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

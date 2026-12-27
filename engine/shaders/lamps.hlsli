@@ -11,6 +11,9 @@ uint lamp_type(LampRec l) { return l.flags & LF_TYPE; }
 // without an extent (or with MIS off) a lamp can only be reached by next event estimation
 bool lamp_mis(LampRec l) { return (l.flags & LF_MIS) && (lamp_type(l) == LAMP_AREA || l.radius > 0.0f); }
 bool lamp_visible(uint f, uint vis, bool reflect_) {
+#if HY_VOLUME
+  if ((vis & HY_VIS_VOLUME_SCATTER) && !(f & LF_VOLUME)) return false;
+#endif
   return !(((vis & HY_VIS_DIFFUSE) && !(f & LF_DIFFUSE)) || ((vis & HY_VIS_GLOSSY) && reflect_ && !(f & LF_GLOSSY)) ||
            ((vis & HY_VIS_TRANSMIT) && !(f & LF_TRANSMIT)) || ((vis & HY_VIS_CAMERA) && !(f & LF_CAMERA)));
 }
@@ -208,6 +211,9 @@ float3 lamps_on_segment(float3 O, float3 D, float tmin, float tmax, uint vis, bo
       pdf *= wsum > 0.0f ? lamp_weight(l, O) / wsum : 0.0f;
       E *= power_heuristic(mis_pdf, pdf);
     }
+#ifdef HY_LAMP_ATTEN
+    E *= HY_LAMP_ATTEN(t);
+#endif
     sum += E;
   }
   return sum;
@@ -273,4 +279,34 @@ float env_pick(float3 P, float3 N, bool through) {
   float left = 0.5f * (lo.x / (lo.x + far_) + (lo.y > 0.0f ? 1.0f : 0.5f * (lo.x > 0.0f ? 1.0f : 0.0f)));
   return (1.0f - left) * 0.5f * (F.env_energy / smax + (smin > 0.0f ? 0.0f : 1.0f / n));
 }
+#if HY_VOLUME
+// compute_v(): the direction from co to the segment that is closest to the axis of the light
+float3 tree_v(float3 co, float3 P, float3 D, float3 axis, float t) {
+  const float3 u0 = P - co, v0 = normalize(u0), v1 = normalize(u0 + D * min(t, 1e12f)); float3 o1 = v1 - v0 * dot(v0, v1); const float n = length(o1); o1 = n > 1e-12f ? o1 / n : 0.0f;
+  const float a = dot(v0, axis), b = dot(o1, axis), il = 1.0f / sqrt(max(a * a + b * b, 1e-30f)), c = a * il;
+  return b < 0.0f || dot(v0, v1) > c ? (a > dot(v1, axis) ? v0 : v1) : c * v0 + b * il * o1;
+}
+// The same for a volume along P + D * [0, t]: what a light can send into the whole segment
+float env_pick_segment(float3 P, float3 D, float t) {
+  if (!(F.env_energy > 0.0f)) return 0.0f;
+  const bool endless = t > 1e24f; const float ts = endless ? 1.0f : t; float lo = 0.0f, far_ = F.env_energy, smax = F.env_energy; uint n = 1;
+  for (uint i = 0; i < F.nlamp; i++) { LampRec l = lamp_get(i); if (lamp_type(l) == LAMP_SUN) { far_ += l.weight; smax += l.weight; n++; } }
+  if (F.lt_count > 0) {
+    float3 co = 0.5f * (F.lt_min + F.lt_max), axis = F.lt_axis; float to = F.lt_o, te = F.lt_e, e = F.lt_energy, cu, d; LampRec l = (LampRec)0;
+    if (F.lt_count == 1) { for (uint i = 0; i < F.nlamp; i++) { LampRec q = lamp_get(i); if (lamp_type(q) != LAMP_SUN) l = q; } co = l.co; }
+    const float tc = dot(co - P, D), di = max(length(co - P - D * tc), 1e-12f); const float3 Pc = P + D * clamp(tc, 0.0f, t); const float dc = length(co - Pc);
+    const float th = endless ? atan2_p(tc, di) + HY_PI * 0.5f : atan2_p(tc, di) + atan2_p(t - tc, di);
+    if (F.lt_count > 1) { const float3 x = F.lt_max - co; const float r2 = dot(x, x); cu = dc * dc <= r2 ? -1.0f : sqrt(max(1.0f - r2 / (dc * dc), 0.0f)); d = max(0.5f * sqrt(r2), di); }
+    else {
+      const uint type = lamp_type(l); d = max(dc, 1e-12f); to = 0.0f; e = l.weight; axis = l.dir; cu = 1.0f; te = HY_PI * 0.5f;
+      if (type == LAMP_POINT) axis = normalize(P - co);
+      else if (type == LAMP_AREA) { te = atan2_p(l.p0, 1.0f); for (uint i = 0; i < 4; i++) cu = min(cu, dot((co - Pc) / d, normalize(co - Pc + ((i & 1u) - 0.5f) * l.ax * l.len_u + 0.5f * (float(i & 2u) - 1.0f) * l.ay * l.len_v))); }
+      else { te = l.p2; cu = l.flags & LF_SPHERE ? (d > l.radius ? sqrt(max(1.0f - l.radius * l.radius / (d * d), 0.0f)) : -1.0f) : d / sqrt(l.radius * l.radius + d * d); }
+    }
+    const float3 v = -tree_v(co, P, D, axis, t); lo = tree_importance(v, true, v, cu, axis, to, te, d, d, e * th * d).x;
+  }
+  const float left = lo > 0.0f ? 0.5f * (lo / (lo + far_ * ts) + 0.5f) : 0.0f;
+  return (1.0f - left) * 0.5f * (F.env_energy / smax + 1.0f / n);
+}
+#endif
 #endif

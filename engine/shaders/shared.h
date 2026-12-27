@@ -71,6 +71,8 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define H_WORLDTEX    (U_DOUT + 6)        // two textures for each entry
 #define U_SSS         (U_DOUT + 40)       // SssRec per slot, only with subsurface scattering
 #define U_WALKQ       (U_DOUT + 41)       // slots whose path is inside an object
+#define U_VSTACK      (U_DOUT + 42)       // uint4[2] per ray (3 ranges of nslots): the volumes around its start, see vol.hlsli
+#define U_VREC        (U_DOUT + 43)       // VolRec per slot
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
 #define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO
@@ -97,6 +99,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define KEY_DONE  0xfffffff0u   // pixel finished
 #define KEY_DIRECT 0x10000000u  // bit of the key of a hit: cacheable material on an instance that is not cached, goes straight to the miss queue
 #define KEY_NOWAIT 0x40000000u  // bit cleared: a shadow ray goes on in the next iteration, the slot has to wait
+#define KEY_NOWAIT2 0x20000000u // the same for the shadow ray of a volume
 #define CNT_N         16
 
 // indirect args layout (bytes in U_ARGS)
@@ -116,6 +119,9 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define MF_EMISSIVE    4
 #define MF_CACHE       16  // surface values may come from the material cache
 #define MF_NOTSHADOW   8   // transparent shadows disabled: opaque for shadow rays
+#define MF_VOLUME      32  // has a volume
+#define MF_NOSURF      64  // only a volume: rays go through
+#define VOLUME_MASK    128 // bit of the instance mask: some material has a volume. The others are HY_VIS_*
 
 // stream kinds: components | (fmt << 4) | (domain << 8)
 #define ST_F32     0
@@ -140,7 +146,7 @@ struct InstRec {
   float4 o2w[3];
   float4 w2o[3];
   float4 color;
-  uint mesh, object_index;
+  uint mesh, hidden;   /* hidden: HY_VIS_* of the rays that do not see it */
   float random;
   uint pad;     /* particle index of a particle instance, else 0 */
 };
@@ -156,6 +162,7 @@ struct SssRec { float3 N; float aniso; float3 radius; uint flags; float3 albedo;
 #define SSS_DISK 1u      // Burley's profile, else a random walk
 #define SSS_LEGACY 2u    // fitted coefficients of the older random walks
 #define SSS_BACK 4u      // entered through the back of a face
+struct VolRec { float prob; uint state; };   // Russian roulette of the segment (-1: stopped); volume bounces | parts of the ray that are done << 8
 struct SkyRec { float3 sun_bottom; uint tex; float3 sun_top; uint hor; };   // textures: 0 none, else descriptor
 struct HitRec { float t, u, v; uint inst, prim; };
 struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint pad; };
@@ -173,6 +180,7 @@ struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint 
 #define LF_DIFFUSE   256u
 #define LF_GLOSSY    512u
 #define LF_TRANSMIT  1024u
+#define LF_VOLUME    2048u
 #define HY_MAX_LAMPS 256
 struct LampRec {
   float3 co; uint flags;
@@ -210,7 +218,7 @@ struct FrameCB {
   uint cache_buckets; float cache_p1, cache_p2, cache_q1;   // refresh probability (camera hits, later hits), cell size in pixels
   float cache_q2; uint cache_age; float env_mis, env_energy;   // env_mis: factor of the map's pdf in the MIS weights, see Scene::init; cell size after a bounce / width of the lobe; running frame number
   // all lamps but suns as one node of Cycles' light tree: box, cone of the directions they shine in (axis, half angle, how far beyond it), power; see env_pick()
-  float3 lt_min; float lt_energy; float3 lt_max; float lt_o; float3 lt_axis; float lt_e; uint lt_count, ninstattr, lt_pad1, lt_pad2;
+  float3 lt_min; float lt_energy; float3 lt_max; float lt_o; float3 lt_axis; float lt_e; uint lt_count, ninstattr, world_volume, max_volume;   // material that fills the world or ST_NONE
 };
 #define FF_AOV        1
 #define FF_NO_CUTOUT  2

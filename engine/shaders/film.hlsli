@@ -15,4 +15,12 @@ void film_add(uint slot, uint k, float3 L) {
   uint s = F.sample_base + k * F.slots_per_pixel + slot % F.slots_per_pixel;
   uint i = slot * 2u + (s & 1u); f[i].rgb = f[i].rgb + L;
 }
+#if HY_VOLUME
+// Light on a volume has entries of its own: two shadow rays of a slot can end at the same time
+void film_add_volume(uint slot, uint k, float3 L) {
+  RWStructuredBuffer<float4> f = ResourceDescriptorHeap[U_FILM];
+  uint s = F.sample_base + k * F.slots_per_pixel + slot % F.slots_per_pixel;
+  uint i = (F.nslots + slot) * 2u + (s & 1u); f[i].rgb = f[i].rgb + L;
+}
+#endif
 #endif

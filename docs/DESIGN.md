@@ -166,3 +166,21 @@ A closure slot can hold a BSSRDF. It has no value for a pair of directions; when
 - With a radius of zero a channel is plain diffuse; Burley turns into plain diffuse after a diffuse bounce.
 - Burley: Cycles keeps four random hits of the probe ray, here all of them take part.
 - With clamping the two renderers can differ by some tenths of a percent on bright objects, because they put different amounts of light into one sample. Without clamping they agree to about .01 %.
+
+## Volumes
+
+Compiled only into scenes that have volumes (`HY_VOLUME`); all others trace exactly as before. The density has to be constant within an object. The exporter and the compiler refuse everything else.
+
+- Every path carries a stack of the volumes it is in (`U_VSTACK`, eight entries, instance and material). `prepare.hlsl` finds the volumes around the camera, crossing a boundary adds or removes an entry, and the world's volume is an entry that never leaves.
+- `volume.hlsl` runs between the trace and the shade pass. It collects the boundaries in front of the hit, so a ray crosses several volumes in one step, and has closed forms for transmittance and emission. A path either scatters in one of the pieces or goes on to the surface.
+- Light at a scatter point: one candidate each for the map, the sun and a lamp. Points for lamps are chosen half by the angle seen from the lamp (equiangular), half by the density, combined with MIS.
+- Shadow rays pass through volumes and are weakened by them. The generated file `volume_mat.hlsli` holds the volume code of all materials, so that any pass can evaluate any volume.
+- Russian roulette is decided once per ray, not once per piece of it. Otherwise the pieces would count light twice.
+- Lengths are kept finite (`vol_span()`): an endless ray through empty space would give 0 times infinity.
+- If the density depends on the kind of ray, shadow rays and scattered rays disagree and the picture depends on the MIS weights. `env_pick_segment()` then repeats how often Cycles' light tree picks the world for a segment.
+
+Findings about Cycles:
+- A volume that is hidden from shadow rays does not weaken light, but it still scatters it.
+- With a volume in the world, lamps with an extent and MIS lose about 1 % of their light. Its pictures with and without MIS of the lamp differ by that much, ours do not. The test scene switches MIS off for its round lamp.
+- Lamps with MIS switched off are visible to the camera only if some other lamp with an extent has MIS.
+- The light tree counts the sun of a sky texture as part of the world's energy.

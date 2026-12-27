@@ -10,13 +10,13 @@ static u32 make_kind(const std::string &f, const std::string &d, u32 &bytes) {
   bytes = k == ST_F32 ? c * 4 : k == ST_SN16 ? 8 : 4; return c | (k << 4) | (dom << 8);
 }
 const u32 *Scene::index_of(u32 mesh) { auto &d = j["meshes"][mesh]["streams"]["idx"]; return (const u32 *)file(d["file"].str(), d["offset"].u64_(), u64(meshes[mesh].nt) * 12); }
-std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps) d.push_back("HY_LAMPS=1"); if (motion && frame) d.push_back("HY_MOTION=1"); return d; }
+std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps || (has_volume && frame)) d.push_back("HY_LAMPS=1"); if (has_volume && frame) d.push_back("HY_VOLUME=1"); if (motion && frame) d.push_back("HY_MOTION=1"); return d; }
 
 void Scene::load() {
   double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); if (j.has("instance_attrs")) ninstattr = (u32)j["instance_attrs"].size(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
   load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
-  // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
-  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
+  // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; volumes that depend on the kind of ray; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
+  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; for (size_t i = 0; i < mats.size(); i++) differ |= mats[i].volume_by_ray && (mats[i].used || i == cb.world_volume); cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
   displace_static(); double t1 = now();
   build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
@@ -37,7 +37,7 @@ void Scene::load_materials() {
   auto names = [](const Json &x, const char *pre) { std::vector<std::string> r; for (auto &s : x.a) r.push_back(s.str().rfind(pre, 0) == 0 || std::string(pre).empty() ? s.str() : pre + s.str()); return r; };
   for (auto &x : a.a) {
     size_t i = x["index"].u(); if (i >= mats.size()) fail("materials_meta.json: index out of range"); Material &m = mats[i]; if (x["name"].str() != m.name) fail("material %zu: meta says '%s', scene says '%s'", i, x["name"].str().c_str(), m.name.c_str());
-    m.file = x["file"].str(); m.attrs = names(x["attrs"], ""); m.uvs = names(x["uvs"], "uv:"); m.tangents = names(x["tangents"], "tan:"); m.emissive = x["emissive"].boolean(); m.uses_ao = x["uses_ao"].boolean(); m.thin = x["thin"].boolean(); m.uses_bevel = x["uses_bevel"].boolean(); m.sss = x.has("subsurface") && x["subsurface"].boolean(); m.nclosures = x["max_closures"].i(); u32 f = 0; for (auto &v : x["values"].a) m.values.push_back(v["index"].i());
+    m.file = x["file"].str(); m.attrs = names(x["attrs"], ""); m.uvs = names(x["uvs"], "uv:"); m.tangents = names(x["tangents"], "tan:"); m.emissive = x["emissive"].boolean(); m.uses_ao = x["uses_ao"].boolean(); m.thin = x["thin"].boolean(); m.uses_bevel = x["uses_bevel"].boolean(); m.sss = x.has("subsurface") && x["subsurface"].boolean(); m.nclosures = x["max_closures"].i(); u32 f = 0; if (x.has("volume") && x["volume"].t == Json::Obj) { m.volume = true; m.volume_by_ray = x["volume"]["by_ray"].boolean(); f |= MF_VOLUME; if (!x["volume"]["surface"].boolean()) f |= MF_NOSURF; } for (auto &v : x["values"].a) m.values.push_back(v["index"].i());
     if (x.has("cache") && x["cache"].t == Json::Obj) m.cost = x["cache"]["cost"].f();
     if (o.cache_mb > 0 && x.has("cache") && x["cache"].t == Json::Obj) { m.cache_words = x["cache"]["words"].i(); if (m.cache_words > 6) m.cache_words = 0; if (m.cache_words) f |= MF_CACHE; }
     auto &c = x["cutout"]; std::string k = c["kind"].str(); if (k == "binary") f |= MF_CUTOUT; else if (k == "non_binary") f |= MF_SEMI; else if (k != "none" && k != "always_opaque") fail("material %s: unknown cutout kind '%s'", m.name.c_str(), k.c_str());
@@ -67,7 +67,8 @@ void Scene::load_meshes() {
     // which materials do the triangles really use?
     std::vector<u8> used(m.mats.size(), 0); if (m.streams.count("mat")) { auto &d = x["streams"]["mat"]; const u16 *p = (const u16 *)file(d["file"].str(), m.streams["mat"].src, u64(m.nt) * 2); for (u32 t = 0; t < m.nt; t++) { if (p[t] >= m.mats.size()) fail("mesh %s: triangle %u has slot %u of %zu", m.name.c_str(), t, p[t], m.mats.size()); used[p[t]] = 1; } } else used[0] = 1;
     bool sss = false; for (size_t k = 0; k < used.size(); k++) sss |= used[k] && mats[m.mats[k]].sss; if (sss) has_sss = m.local = true;   // a path can come out of any face of such an object
-    for (size_t k = 0; k < used.size(); k++) if (used[k]) { Material &q = mats[m.mats[k]]; q.used = true; q.sss_exit |= sss; if (q.flags & MF_CUTOUT) m.cut = true; if (q.flags & MF_SEMI) m.semi = true; if (q.uses_bevel || q.uses_ao) m.local = true; if (q.uses_ao) need_noomm = true; }
+    for (size_t k = 0; k < used.size(); k++) if (used[k]) { Material &q = mats[m.mats[k]]; q.used = true; q.sss_exit |= sss; if (q.flags & MF_CUTOUT) m.cut = true; if (q.flags & MF_SEMI) m.semi = true; if (q.uses_bevel || q.uses_ao) m.local = true; if (q.uses_ao) need_noomm = true; if (q.volume) m.volume = has_volume = true; (q.flags & MF_NOSURF ? m.through : m.surface) = true; }
+    if (m.volume && m.mats.size() > 255) fail("mesh %s: volumes on objects with more than 255 materials are not supported", m.name.c_str());
     if (m.move) {
       auto &v = *m.move; auto at = [&](const char *n) { auto &d = x["streams"][n]; return d["offset"].u64_(); }; auto src = [&](const char *n, u64 b) { return file(x["streams"][n]["file"].str(), at(n), b); };
       const u32 *ix = (const u32 *)src("idx", u64(m.nt) * 12), *vx = (const u32 *)src("dvtx", u64(m.nv) * 4); const u16 *mt = (const u16 *)src("mat", u64(m.nt) * 2); v.idx.assign(ix, ix + u64(m.nt) * 3); v.vtx.assign(vx, vx + m.nv); v.renew.resize(m.nt);
@@ -78,7 +79,7 @@ void Scene::load_meshes() {
       std::string uv = n.rfind("tan:*displaced:", 0) == 0 ? n.substr(15) : ""; bool pos = n == "attr:*position"; if (!pos && n != "tan:*normal" && !m.streams.count("tan:" + uv)) continue;   // no such UV map: reads 0 like any missing stream
       if (!pos && n != "tan:*normal" && m.move && !m.move->uv.count(uv)) { auto &d = x["streams"]; std::string u = "uvt:" + uv; if (!d.has(u.c_str())) fail("mesh %s: no UV map to compute tangents from", m.name.c_str()); const float *p = (const float *)file(d[u.c_str()]["file"].str(), d[u.c_str()]["offset"].u64_(), u64(m.nt) * 24); m.move->uv[uv].assign(p, p + u64(m.nt) * 6); }
       Stream t; t.kind = make_kind(pos ? "f32x3" : "snorm16x4", pos ? "POINT" : "CORNER", t.bytes); m.streams[n] = t; m.derived.push_back(n); moves = true; }
-    m.opaque = !m.cut && !m.semi; has_cut |= m.cut; has_semi |= m.semi;
+    m.opaque = !m.cut && !m.semi && !m.through; has_cut |= m.cut; has_semi |= m.semi;
   }
 }
 void Scene::upload_geometry() {
@@ -154,6 +155,7 @@ void Scene::load_world() {
     std::vector<double> c(size_t(cw) * ch, 0); double tot = 0;
     parallel(ch, 4, [&](i64 a, i64 b) { for (i64 y = a; y < b; y++) for (u32 x = 0; x < cw; x++) { u32 x0 = u32(u64(x) * W / cw), x1 = std::max(x0 + 1, u32(u64(x + 1) * W / cw)), y0 = u32(u64(y) * H / ch), y1 = std::max(y0 + 1, u32(u64(y + 1) * H / ch)); double s = 0; for (u32 v = y0; v < y1; v++) for (u32 u = x0; u < x1; u++) { const float *q = p + (u64(v) * W + u) * 3; s += (double)q[0] + q[1] + q[2]; } c[y * cw + x] = s / ((x1 - x0) * (y1 - y0)) * sin(3.14159265358979 * (y + .5) / ch); } });
     for (double v : c) { if (!std::isfinite(v) || v < 0) fail("the environment map has negative or non finite values"); tot += v; } cb.env_energy = float(tot / (3. * cw * ch) * 3.14159265358979 * 3.14159265358979 / 2);   // average radiance times pi
+    if (w.has("sun")) { const Json &e = w["sun"]["irradiance_normal"]; cb.env_energy += float((e[0].f() + e[1].f() + e[2].f()) / 3); }      // Cycles counts the sun of the sky texture as part of the map
     if (tot > 0) { double floor_ = 0.02 * tot / c.size(); for (u32 y = 0; y < ch; y++) for (u32 x = 0; x < cw; x++) c[y * cw + x] += floor_ * sin(3.14159265358979 * (y + .5) / ch);
       cdf.assign((ch + 1) + size_t(ch) * (cw + 1), 0); double T = 0; for (double v : c) T += v; double m = 0; for (u32 y = 0; y < ch; y++) { double row = 0, a = 0; for (u32 x = 0; x < cw; x++) row += c[y * cw + x]; cdf[y] = float(m / T); m += row; float *q = &cdf[(ch + 1) + size_t(y) * (cw + 1)]; for (u32 x = 0; x < cw; x++) { q[x] = float(a / row); a += c[y * cw + x]; } q[cw] = 1; } cdf[ch] = 1; cb.light_flags |= 1; }
   }
@@ -164,8 +166,9 @@ void Scene::load_world() {
     auto &s = w["sun"]; auto v3 = [](const Json &a) { return hy::float3{a[0].f(), a[1].f(), a[2].f()}; }; hy::float3 d = v3(s["dir"]); float l = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z); cb.sun_dir = {d.x / l, d.y / l, d.z / l}; cb.sun_radius = s["angular_radius"].f(); cb.sun_bottom = v3(s["radiance_bottom"]); cb.sun_top = v3(s["radiance_top"]); cb.sun_limb = (float)s.get("limb", 0); cb.sun_horizon = (float)s.get("horizon", -2);
     double hs = sin(cb.sun_radius * .5), omc = 2 * hs * hs; cb.sun_one_minus_cos = (float)omc; cb.sun_pdf = float(1 / (2 * 3.14159265358979 * omc)); cb.light_flags |= 2;
   }
+  cb.world_volume = ST_NONE; if (w.has("volume") && !o.clay) { cb.world_volume = w["volume"].u(); if (cb.world_volume >= mats.size() || !mats[cb.world_volume].volume) fail("the volume of the world is not a material with a volume"); has_volume = true; }
   rayvis = r.has("ray_visibility") && r["ray_visibility"].boolean();
-  auto &b = r["bounces"]; /* Cycles adds one: 0 bounces still has direct light */ cb.max_bounce = b["total"].u() + 1; cb.max_diffuse = b["diffuse"].u() + 1; cb.max_glossy = b["glossy"].u() + 1; cb.max_transmission = b["transmission"].u() + 1; cb.max_transparent = b["transparent"].u() + 1; if (cb.max_bounce > 200 || cb.max_transparent > 200) fail("more than 200 bounces are not supported");
+  auto &b = r["bounces"]; /* Cycles adds one: 0 bounces still has direct light */ cb.max_bounce = b["total"].u() + 1; cb.max_diffuse = b["diffuse"].u() + 1; cb.max_glossy = b["glossy"].u() + 1; cb.max_transmission = b["transmission"].u() + 1; cb.max_transparent = b["transparent"].u() + 1; cb.max_volume = b.has("volume") ? b["volume"].u() + 1 : 1; if (cb.max_bounce > 200 || cb.max_transparent > 200) fail("more than 200 bounces are not supported");
   cb.clamp_direct = r["clamp_direct"].f() * 3; cb.clamp_indirect = r["clamp_indirect"].f() * 3; float th = (float)r.get("light_sampling_threshold", .01); cb.light_threshold_inv = th > 0 ? 1 / th : 0; cb.widen_scale = o.widen >= 0 ? o.widen : std::clamp((float)r.get("blur_glossy", 0), 0.f, 1.f); if (r.get("shadow_terminator_shading_offset", 0) != 0) fail("shadow terminator shading offset is not supported");
   if (r.has("cycles")) { auto &c = r["cycles"]; if (c.get("min_light_bounces", 0) != 0 || c.get("min_transparent_bounces", 0) != 0) fail("min bounces other than 0 are not supported"); }
   // Sobol byte tables (dims 0-3) with reversed bits, and the pixel filter
@@ -196,7 +199,7 @@ void Scene::tables() {
 }
 D3D12_RAYTRACING_GEOMETRY_DESC Scene::geometry(Mesh &m, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC &t, D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC &l) {
   t = {}; t.IndexFormat = DXGI_FORMAT_R32_UINT; t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT; t.IndexCount = m.nt * 3; t.VertexCount = m.nv; auto g = geo[m.geo].va(); t.IndexBuffer = g + m.streams["idx"].off; t.VertexBuffer = {g + m.pos[0], 12};
-  D3D12_RAYTRACING_GEOMETRY_DESC d{}; d.Flags = m.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+  D3D12_RAYTRACING_GEOMETRY_DESC d{}; d.Flags = m.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE; if (m.volume) d.Flags |= D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
   if (m.omm_index) { l = {}; l.OpacityMicromapIndexBuffer = {m.omm_index.va(), 4}; l.OpacityMicromapIndexFormat = DXGI_FORMAT_R32_UINT; l.OpacityMicromapArray = m.omm ? m.omm.va() : 0; d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES; d.OmmTriangles = {&t, &l}; }
   else { d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES; d.Triangles = t; } return d;
 }
@@ -265,7 +268,7 @@ void Scene::build_local() {
 }
 // ---- displacement: the material's Displacement output moves the vertices (kernel/bake/bake.h, scene/mesh_displace.cpp of Cycles) ----
 double inst_record(const u8 *q, InstRec &r) {   // record of the exporter -> InstRec with the inverse matrix; returns the determinant
-  memcpy(&r.mesh, q, 4); memcpy(&r.object_index, q + 4, 4); memcpy(&r.random, q + 8, 4); memcpy(&r.color, q + 12, 16); memcpy(r.o2w, q + 28, 48); memcpy(&r.pad, q + 124, 4);
+  memcpy(&r.mesh, q, 4); memcpy(&r.hidden, q + 128, 4); memcpy(&r.random, q + 8, 4); memcpy(&r.color, q + 12, 16); memcpy(r.o2w, q + 28, 48); memcpy(&r.pad, q + 124, 4);
   double m[3][4]; for (int k = 0; k < 3; k++) for (int c = 0; c < 4; c++) m[k][c] = ((float *)&r.o2w[k])[c]; double D = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]); double v[3][4] = {}; if (D != 0) { double e = 1 / D; v[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * e; v[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * e; v[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * e; v[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * e; v[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * e; v[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * e; v[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * e; v[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * e; v[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * e; for (int k = 0; k < 3; k++) v[k][3] = -(v[k][0] * m[0][3] + v[k][1] * m[1][3] + v[k][2] * m[2][3]); }
   for (int k = 0; k < 3; k++) r.w2o[k] = {(float)v[k][0], (float)v[k][1], (float)v[k][2], (float)v[k][3]}; return D;
 }

@@ -5,11 +5,18 @@
 #include "engine.hlsli"
 #include "film.hlsli"
 #include "cut.hlsli"
+#if HY_VOLUME
+#include HY_VOLUME_FILE
+#include "vol.hlsli"
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], q = ResourceDescriptorHeap[U_SQUEUE];
-  if (id.x >= cnt[CNT_SHADOW]) return;
-  uint slot = q[id.x]; RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec s = sb[slot];
+  const uint at = queue_index(id); if (at >= cnt[CNT_SHADOW]) return;
+  uint slot = q[at]; RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec s = sb[slot];
+#if HY_VOLUME
+  const uint rec = slot; const bool of_volume = rec >= F.nslots; slot = rec % F.nslots;
+#endif
   RayDesc d; d.Origin = s.P; d.TMin = s.tmin; d.Direction = s.D; d.TMax = HY_FLT_MAX;
 #if HY_LAMPS
   d.TMax = asfloat(s.pad); int bounce = int(s.tbounce >> 16);   // the free word holds the end of the ray, the bounce moved up
@@ -31,6 +38,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     else if (k == 2 && t < h.t) { h.t = t; h.inst = rq.CandidateInstanceID(); h.prim = rq.CandidatePrimitiveIndex(); float2 b = rq.CandidateTriangleBarycentrics(); h.u = b.x; h.v = b.y; mat = m; }
   }
   bool blocked = rq.CommittedStatus() != COMMITTED_NOTHING;
+#if HY_VOLUME
+  RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; const uint bit = of_volume ? KEY_NOWAIT2 : KEY_NOWAIT; uint was; bool on = !blocked;
+  [branch] if (on) {
+    RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; VRay r; r.vis = HY_VIS_SHADOW; r.flags = 0; r.b0 = (pr[slot].b0 & ~255u) | uint(bounce); r.transparent = s.tbounce & 0xffffu;
+    VStack st = vs_load(F.nslots + rec); s.L *= vol_transmittance(s.P, s.D, s.tmin, min(h.t, d.TMax), r, st); on = max3(s.L) > 0.0f;
+    if (on && h.t < HY_FLT_MAX) { sb[rec].L = s.L; vs_store(F.nslots + rec, st); }
+  }
+  if (F.has_semi && (!on || h.t == HY_FLT_MAX)) InterlockedOr(key[slot], bit, was);   // done: free the slot
+  if (!on) return;
+  if (h.t < HY_FLT_MAX) {
+    RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; hb[rec] = h;
+    RWStructuredBuffer<uint> q2 = ResourceDescriptorHeap[U_SQUEUE2], hist = ResourceDescriptorHeap[U_HIST]; uint i; InterlockedAdd(cnt[CNT_SEMI], 1u, i); q2[i] = rec; InterlockedAdd(hist[mat], 1u); return;
+  }
+  RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH]; const float3 L = film_clamp(s.L, bounce);
+  if (of_volume) film_add_volume(slot, path[slot].sample - 1, L); else film_add(slot, path[slot].sample - 1, L);
+#else
   if (F.has_semi && (blocked || h.t == HY_FLT_MAX)) { RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; if (!(kv & KEY_NOWAIT)) key[slot] = kv | KEY_NOWAIT; }   // done: free the slot
   if (blocked) return;
   if (h.t < HY_FLT_MAX) {
@@ -39,4 +62,5 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH];
   film_add(slot, path[slot].sample - 1, film_clamp(s.L, bounce));
+#endif
 }

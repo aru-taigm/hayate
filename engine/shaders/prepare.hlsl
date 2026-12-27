@@ -4,6 +4,10 @@
 // Collects live slots, starts new samples on free ones (camera rays). Follows Cycles kernel/camera/camera.h.
 #include "engine.hlsli"
 #include "film.hlsli"
+#if HY_VOLUME
+#include HY_VOLUME_FILE
+#include "vol.hlsli"
+#endif
 /* SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0 (aperture and camera code) */
 float2 uniform_disk(float2 r) {
   float a = 2.0f * r.x - 1.0f, b = 2.0f * r.y - 1.0f, phi, rad;
@@ -56,6 +60,10 @@ void start_path(uint slot, uint k) {
   p.sample = k + 1; p.fthr = pack_f11(1.0f); p.goal = path[slot].goal & 0xffffffu; path[slot] = p;
   RWStructuredBuffer<float4> film = ResourceDescriptorHeap[U_FILM];
   film[slot * 2 + (g_sample & 1u)].w += 1.0f;
+#if HY_VOLUME
+  VolRec vr; vr.prob = 1.0f; vr.state = 0; RWStructuredBuffer<VolRec> vb = ResourceDescriptorHeap[U_VREC]; vb[slot] = vr;
+  vs_store(slot, vol_enclosing(wP + n * wD, HY_VIS_CAMERA));
+#endif
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {

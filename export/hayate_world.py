@@ -65,7 +65,7 @@ def measure_sun(st, node):
     r = (np.arange(400)+.5)/400*R; w = 2*math.pi*np.sin(r)*np.cos(r)*R/400*(1-.6*(1-np.sqrt(1-(r/R)**2))); sun['irradiance_normal'] = (X.mean(0)*w.sum()).tolist(); return sun, off
 
 # What Light Path says to the world, per kind of ray. The first is light sampling (Cycles asks without any flag), the others are rays that leave the scene; miss.hlsl computes the same numbers.
-KINDS = [set(), {'Camera'}, {'Diffuse', 'Reflection'}, {'Diffuse', 'Transmission'}, {'Glossy', 'Reflection'}, {'Glossy', 'Reflection', 'Singular'}, {'Glossy', 'Transmission'}, {'Glossy', 'Transmission', 'Singular'}]
+KINDS = [set(), {'Camera'}, {'Diffuse', 'Reflection'}, {'Diffuse', 'Transmission'}, {'Glossy', 'Reflection'}, {'Glossy', 'Reflection', 'Singular'}, {'Glossy', 'Transmission'}, {'Glossy', 'Transmission', 'Singular'}, {'Volume Scatter'}]
 def ray_kinds(tree, live):
     """Outputs of Light Path nodes that the world uses."""
     S = {l[1] for l in tree['links'] if live.get(l[0]) == 'LIGHT_PATH'}; bad = sorted(x for x in S if not (x.startswith('Is ') and x.endswith(' Ray')))
@@ -82,8 +82,28 @@ def settle(tree, kind, groups):
         for s in n.outputs:
             for l in list(s.links): v = tree.nodes.new('ShaderNodeValue'); v.outputs[0].default_value = float(s.name[3:-4] in kind); tree.links.new(v.outputs[0], l.to_socket)
 
+def volume_material(ex, w, t):
+    """The volume of the world as one more material without a surface. Returns its number."""
+    N = {n['name']: n for n in t.tree['nodes']}; out = next(n for n in N.values() if n['type'] == 'OUTPUT_WORLD'); links = [l for l in t.tree['links'] if l[2] != out['name'] or l[3] == 'Volume']; seen = {out['name']}; todo = [out['name']]
+    while todo:
+        k = todo.pop()
+        for a, _, b, _ in links:
+            if b == k and a not in seen: seen.add(a); todo.append(a)
+    tree = dict(nodes=[dict(n, type='OUTPUT_MATERIAL') if n is out else n for k, n in N.items() if k in seen], links=[l for l in links if l[2] in seen])
+    ex.mats.append(dict(name='*world volume', tree=tree, transparent_shadow=True, cycles={}, _needs=set(), _moves=None)); ex.trees.append(t); return len(ex.mats)-1
+
 def export(ex, w):
-    """ex: hayate_export.Exporter. Returns scene.json's world. rays: number of the map (0: this one, else maps[i-1]) for every kind of ray, when they differ."""
+    """ex: hayate_export.Exporter. Returns scene.json's world. rays: number of the map (0: this one, else maps[i-1]) for every kind of ray, when they differ. volume: number of the material that fills the world."""
+    out = w and w.node_tree and H.out_world(w.node_tree)
+    if not out or not out.inputs['Volume'].is_linked: return export_surface(ex, w)
+    t = H.Tree(w.node_tree, H.out_world, 'world', None); z = w.copy(); T = z.node_tree
+    try:
+        for l in list(H.out_world(T).inputs['Volume'].links): T.links.remove(l)
+        r = export_surface(ex, z)
+    finally: bpy.data.worlds.remove(z)
+    ex.world_tree = t; r['tree'] = t.tree; r['volume'] = volume_material(ex, w, t); return r
+
+def export_surface(ex, w):
     if w is None or not w.node_tree: return bake(ex, w, None, '')
     t = H.Tree(w.node_tree, H.out_world, 'world', None); used = ray_kinds(t.tree, {n['name']: n['type'] for n in t.tree['nodes']}); hide = not w.cycles_visibility.camera
     if not used and not hide: return bake(ex, w, None, '')
@@ -97,7 +117,6 @@ def bake(ex, w, kind, tag):
     if w is None: return dict(tree=dict(nodes=[], links=[]), env=None, sun=None, color=[0, 0, 0])
     t = H.Tree(w.node_tree, H.out_world, 'world', None); ex.world_tree = t; bad = [n['type'] for n in t.tree['nodes'] if n['type'] in ('CAMERA', 'SCRIPT', 'AMBIENT_OCCLUSION')]
     if bad: raise H.Unsupported(f'world: {bad} (the environment must only depend on the direction)')
-    if t.active and t.active.inputs['Volume'].is_linked: raise H.Unsupported('world volume')
     W = w.copy(); W.cycles_visibility.camera = True; groups = {}
     if kind is not None: settle(W.node_tree, kind, groups)
     st = Stage(W, os.path.join(ex.out, '_world.exr')); live = {n['name'] for n in t.tree['nodes']}; sky = [n for n in W.node_tree.nodes if n.type == 'TEX_SKY' and n.name in live and n.sky_type in ('SINGLE_SCATTERING', 'MULTIPLE_SCATTERING') and n.sun_disc]

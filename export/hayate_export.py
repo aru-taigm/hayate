@@ -502,7 +502,7 @@ class Exporter:
             if L.use_temperature: color = color*np.array(L.temperature_color[:3], 'f8')
             S = color*L.energy*2.0**L.exposure*o.lamp_emission(ob, L)
             d = dict(name=n, type=L.type, m=[float(x) for x in np.ravel(m)], strength=[float(max(x, 0)) for x in S], normalize=bool(L.normalize), cast_shadow=bool(L.use_shadow), mis=bool(c.use_multiple_importance_sampling), max_bounces=int(c.max_bounces),
-                     camera=bool(E.visible_camera), diffuse=bool(E.visible_diffuse), glossy=bool(E.visible_glossy), transmission=bool(E.visible_transmission))
+                     camera=bool(E.visible_camera), diffuse=bool(E.visible_diffuse), glossy=bool(E.visible_glossy), transmission=bool(E.visible_transmission), volume=bool(E.visible_volume_scatter))
             if L.type in ('POINT', 'SPOT'): d.update(radius=L.shadow_soft_size, soft_falloff=bool(L.use_soft_falloff))
             if L.type == 'SPOT': d.update(spot_size=L.spot_size, spot_blend=L.spot_blend)
             if L.type == 'AREA':
@@ -532,8 +532,6 @@ class Exporter:
         m = m.original if m.is_evaluated else m
         if m.node_tree is None: raise Unsupported(f'material {m.name}: no node tree')
         t = Tree(m.node_tree, out_material, m.name, o.images.add); out = t.active
-        if out:
-            if out.inputs['Volume'].is_linked: raise Unsupported(f'material {m.name}: Volume output')
         c = props(m.cycles); d = dict(name=m.name, tree=t.tree, transparent_shadow=m.use_transparent_shadow, cycles=c)
         if out and out.inputs['Displacement'].is_linked: d['displacement'] = m.displacement_method
         for x in t.tree['nodes']:                                            # one value per instance: number of its column in the frame's table
@@ -545,6 +543,8 @@ class Exporter:
 
     # ------------------------------------------------ instances
     def object_check(o, ob):
+        for m in ob.modifiers:
+            if m.type == 'FLUID' and m.fluid_type == 'DOMAIN' and m.domain_settings and m.domain_settings.domain_type == 'GAS': raise Unsupported(f'object {ob.name}: volume varies in space (smoke simulation)')
         n = ob.name
         if ob.is_holdout or ob.is_shadow_catcher: raise Unsupported(f'object {n}: holdout / shadow catcher')
         ll = ob.light_linking
@@ -651,6 +651,10 @@ class Exporter:
         idx = np.empty(nt*3, 'u4'); D.hy_tri_index(cv, tris, nt, cp(idx)); m.idx_hash = D.hy_hash(cp(idx), idx.nbytes)
         mat = np.empty(nt, 'u2'); bad = D.hy_tri_mat(tf, attr_ptr(me, 'material_index')[0], nt, len(ms), cp(mat)); bad and log(f'note: {name}: {bad} triangles point to a missing material slot (clamped like Cycles)')
         used = np.unique(mat); m.materials = ms; need = set().union(*[o.mats[ms[int(u)]]['_needs'] for u in used])
+        for u in used:                                                       # a volume reads an attribute instead of its own value where the mesh has one
+            for x in o.mats[ms[int(u)]]['tree']['nodes']:
+                for a in ('Density Attribute', 'Color Attribute', 'Temperature Attribute') if x['type'] == 'PRINCIPLED_VOLUME' else ():
+                    if me.attributes.get(x['ins'].get(a) or ''): raise Unsupported(f'{name}: the volume varies in space (attribute {x["ins"][a]})')
         bb = np.empty(6, 'f'); D.hy_bounds(pos, nv, cp(bb)); m.bounds = [bb[:3].tolist(), bb[3:].tolist()]
         o.put(m, 'pos', view(pos, 'f', nv*3), 'f32x3', 'POINT'); o.put(m, 'idx', idx, 'u32x3', 'TRI'); o.put(m, 'mat', mat, 'u16', 'TRI')
         m.disp = [int(u) for u in used if o.mats[ms[int(u)]]['_moves']]

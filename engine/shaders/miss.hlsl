@@ -11,6 +11,9 @@
 // Kinds of rays in the order of KINDS in hayate_world.py
 uint sky_kind(uint vis, uint fl) {
   if (vis & HY_VIS_CAMERA) return 1u;
+#if HY_VOLUME
+  if (vis & HY_VIS_VOLUME_SCATTER) return 8u;
+#endif
   if (vis & HY_VIS_DIFFUSE) return fl & PF_REFLECT ? 2u : 3u;
   return (fl & PF_REFLECT ? 4u : 6u) + (fl & PF_SINGULAR ? 1u : 0u);
 }
