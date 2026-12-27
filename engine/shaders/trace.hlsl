@@ -4,6 +4,10 @@
 // Closest hit for every slot in the queue, then counts hits per material.
 #include "engine.hlsli"
 #include "cut.hlsli"
+#if HY_LAMPS
+#include "lamps.hlsli"
+#include "film.hlsli"
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], q = ResourceDescriptorHeap[U_QUEUE], key = ResourceDescriptorHeap[U_KEY], hist = ResourceDescriptorHeap[U_HIST];
@@ -16,6 +20,14 @@ void main(uint3 id : SV_DispatchThreadID) {
   while (rq.Proceed())
     if (classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleRayT(), r1.xyz, false, m) != 0) rq.CommitNonOpaqueTriangleHit();
   uint k = F.nmat, direct = 0;
+#if HY_LAMPS
+  // lamps do not block: what lies on this segment is added, also for paths that end at the next surface
+  if (F.nlamp) {
+    RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH]; PathRec p = path[slot]; uint fl = p.b1 >> 16;
+    float3 L = lamps_on_segment(r0.xyz, r1.xyz, r0.w, rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? rq.CommittedRayT() : r1.w, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0);
+    if (any(L != 0.0f)) film_add(slot, p.sample - 1, film_clamp(p.thr * L, int(p.b0 & 255u) - 1));
+  }
+#endif
   if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
     RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT]; HitRec h;
     h.t = rq.CommittedRayT(); h.inst = rq.CommittedInstanceID(); h.prim = rq.CommittedPrimitiveIndex(); float2 b = rq.CommittedTriangleBarycentrics(); h.u = b.x; h.v = b.y; hb[slot] = h;

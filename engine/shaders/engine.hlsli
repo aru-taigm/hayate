@@ -84,6 +84,8 @@ float3 rng3(uint dim) { return rng3_at(g_sample, g_dim + dim); }
 #define DIM_BSDF 3u
 #define DIM_AO 4u
 #define DIM_BEVEL 5u
+#define DIM_LAMP 6u
+#define DIM_LAMP_UV 7u
 #define DIM_BOUNCE 16u
 
 /* ---- slots and pixels ---- */

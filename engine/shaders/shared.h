@@ -59,6 +59,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define H_PARAMS      58  // SRV uint: numbers of the shared shaders, offset per material first (params.bin)
 #define U_ADAPT       59  // adaptive sampling: 4 planes of one float per pixel
 #define U_AHIST       60  // histogram of the wanted number of samples (log scale)
+#define H_LAMPS       61  // StructuredBuffer<LampRec>, only with lamps
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
 #define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO
@@ -140,6 +141,30 @@ struct PathRec {
 };
 struct HitRec { float t, u, v; uint inst, prim; };
 struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint pad; };
+// LampRec.flags
+#define LF_TYPE      7u
+#define LAMP_POINT   0u
+#define LAMP_SPOT    1u
+#define LAMP_AREA    2u
+#define LAMP_SUN     3u
+#define LF_SPHERE    8u
+#define LF_ELLIPSE   16u
+#define LF_MIS       32u
+#define LF_SHADOW    64u
+#define LF_CAMERA    128u     // visibility to the kinds of rays
+#define LF_DIFFUSE   256u
+#define LF_GLOSSY    512u
+#define LF_TRANSMIT  1024u
+#define HY_MAX_LAMPS 256
+struct LampRec {
+  float3 co; uint flags;
+  float3 ax; float len_u;       // area: unit axes and size. spot: rows of the world -> lamp matrix
+  float3 ay; float len_v;
+  float3 az; float radius;      // sun: half the angle
+  float3 dir; uint max_bounces; // unit, where the lamp shines
+  float3 strength; float weight;// radiance with the lamp's normalisation; weight for choosing a lamp
+  float p0, p1, p2, p3;         // spot: cos half angle, blend, half angle of the bounding cone, 1 - cos of it. area: tan half spread, normalisation, 1 / area. sun: 1 - cos
+};
 struct AovRec {
   float3 albedo; uint obj;
   float3 normal; uint votes;       // votes: majority counter
@@ -161,7 +186,7 @@ struct FrameCB {
   float sun_one_minus_cos, sun_pdf; uint env_w, env_h;    // CDF size
   uint env_tex_w, env_tex_h, frame, flags;
   float light_threshold_inv, widen_scale; uint has_semi, filter_n;
-  float hor_min, hor_max, pad0, pad1;               // elevation range of the horizon strip
+  float hor_min, hor_max; uint nlamp, pad1;             // elevation range of the horizon strip
   float4 w2c[3];                                    // world -> camera, +Z forward, shutter centre
   float4 cam_pos;
   uint cache_buckets; float cache_p1, cache_p2, cache_q1;   // refresh probability (camera hits, later hits), cell size in pixels

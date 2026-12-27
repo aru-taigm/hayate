@@ -2,6 +2,41 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "render.h"
 #include "../../denoise/hayate_denoise.h"
+// One lamp of a frame as the exporter wrote it -> the record of the shaders (conventions of Cycles scene/light.cpp).
+static LampRec lamp_record(const Json &x) {
+  const double PI = 3.14159265358979323846; std::string type = x["type"].str(); auto &m = x["m"]; double c[3][3], len[3], t[3];
+  for (int k = 0; k < 3; k++) { for (int r = 0; r < 3; r++) c[k][r] = m[r * 4 + k].num(); len[k] = sqrt(c[k][0] * c[k][0] + c[k][1] * c[k][1] + c[k][2] * c[k][2]); t[k] = m[k * 4 + 3].num(); }
+  auto unit = [&](int k, double s) { double l = len[k] > 0 ? s / len[k] : 0; return hy::float3{float(c[k][0] * l), float(c[k][1] * l), float(c[k][2] * l)}; };
+  LampRec l{}; l.co = {float(t[0]), float(t[1]), float(t[2])}; l.dir = unit(2, -1); l.max_bounces = x["max_bounces"].u(); bool norm = x["normalize"].boolean();
+  u32 f = (x["mis"].boolean() ? LF_MIS : 0) | (x["cast_shadow"].boolean() ? LF_SHADOW : 0) | (x["camera"].boolean() ? LF_CAMERA : 0) | (x["diffuse"].boolean() ? LF_DIFFUSE : 0) | (x["glossy"].boolean() ? LF_GLOSSY : 0) | (x["transmission"].boolean() ? LF_TRANSMIT : 0);
+  double inv = 1, fac = 1;   // 1 / area of the emitter; factor on the strength
+  if (type == "POINT" || type == "SPOT") {
+    double r = x["radius"].num(); l.radius = float(r); f |= type == "SPOT" ? LAMP_SPOT : LAMP_POINT; if (!x["soft_falloff"].boolean()) f |= LF_SPHERE;
+    if (r > 0 && norm) inv = 1 / (PI * r * r); fac = inv / (4 * PI);
+    if (type == "SPOT") {
+      // rows of the inverse of the object's matrix
+      double D = c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1]) - c[1][0] * (c[0][1] * c[2][2] - c[0][2] * c[2][1]) + c[2][0] * (c[0][1] * c[1][2] - c[0][2] * c[1][1]); double e = D != 0 ? 1 / D : 0; hy::float3 *row[3] = {&l.ax, &l.ay, &l.az};
+      for (int k = 0; k < 3; k++) { const double *a = c[(k + 1) % 3], *b = c[(k + 2) % 3]; *row[k] = {float((a[1] * b[2] - a[2] * b[1]) * e), float((a[2] * b[0] - a[0] * b[2]) * e), float((a[0] * b[1] - a[1] * b[0]) * e)}; }
+      double half = x["spot_size"].num() * .5, blend = x["spot_blend"].num(), cs = cos(half), big = atan(tan(std::min(half, PI / 2 - 1e-6)) * std::max(len[0], len[1]) / std::max(len[2], 1e-12));
+      l.p0 = float(cs); l.p1 = float(1 / std::max((1 - cs) * blend, 1e-8)); l.p2 = float(big); l.p3 = float(2 * sin(big * .5) * sin(big * .5));
+    }
+  }
+  else if (type == "AREA") {
+    std::string shape = x["shape"].str(); bool round = shape == "DISK" || shape == "ELLIPSE", two = shape == "RECTANGLE" || shape == "ELLIPSE";
+    double u = std::max(x["size"].num() * len[0], 1e-4), v = std::max((two ? x["size_y"].num() : x["size"].num()) * len[1], 1e-4); f |= LAMP_AREA | (round ? LF_ELLIPSE : 0);
+    l.ax = unit(0, 1); l.ay = unit(1, 1); l.len_u = float(u); l.len_v = float(v); double g = (round ? 4 / PI : 1) / (u * v); if (norm) inv = g; fac = inv / PI;
+    double half = x["spread"].num() * .5; l.p2 = float(g);
+    if (half < PI / 2 - 1e-4) { double th = tan(half); l.p0 = float(th); l.p1 = float(half > .05 ? 1 / (th - half) : 3 / (half * half * half)); } else l.p0 = 1e30f;
+  }
+  else if (type == "SUN") {
+    double h = x["angle"].num() * .5; f |= LAMP_SUN; l.radius = float(h); double s = sin(h), s2 = sin(h * .5); if (h > 0 && norm) inv = 1 / (PI * s * s); fac = inv; l.p0 = float(2 * s2 * s2);
+  }
+  else fail("lamp type %s is not supported", type.c_str());
+  auto &col = x["strength"]; l.strength = {float(col[0].num() * fac), float(col[1].num() * fac), float(col[2].num() * fac)};
+  double lum = .2126 * l.strength.x + .7152 * l.strength.y + .0722 * l.strength.z; double area = 1;   // weight: intensity of a point, irradiance of a sun
+  if (type == "AREA") area = 1 / l.p2; else if (type == "SUN") area = l.radius > 0 ? PI * pow(sin(l.radius), 2) : 1; else area = l.radius > 0 ? PI * double(l.radius) * l.radius : 1;
+  l.weight = float(std::max(lum * area, 0.0)); l.flags = f; return l;
+}
 std::unique_ptr<FrameData> Scene::load_frame(int f) {
   double t0 = now(); auto d = std::make_unique<FrameData>(); d->frame = f; std::string p = o.pkg + fmt("/frames/%04d", f), js = p + ".json"; double t = now(); bool told = false;
   while (!exists(js)) { if (now() - t > o.wait) fail("frame %d: %s did not appear within %.0f s", f, js.c_str(), o.wait); if (!told && now() - t > 5) { LOG("[wait] frame %d is not exported yet", f); told = true; } Sleep(10); }
@@ -22,6 +57,7 @@ std::unique_ptr<FrameData> Scene::load_frame(int f) {
   for (auto &x : d->j["dynamic"].a) { FrameData::Dyn y; y.mesh = x["mesh"].u(); if (y.mesh >= meshes.size() || !meshes[y.mesh].dynamic) fail("frame %d: mesh %u is not dynamic", f, y.mesh); y.pos = x["pos"].u64_(); y.nrm = x["nrm"].u64_(); need(y.pos, u64(meshes[y.mesh].nv) * 12); need(y.nrm, u64(meshes[y.mesh].nt) * 12); if (x.has("tan")) for (auto &t : x["tan"].o) { y.tan.push_back({"tan:" + t.first, t.second.u64_()}); need(t.second.u64_(), u64(meshes[y.mesh].nt) * 24); } d->dyn.push_back(y); }
   auto &V = d->j["values"]; for (auto &v : values) { const Json *x = V.find(v.key.c_str()); float a = v.def; if (x) a = x->t == Json::Arr ? (*x)[0].f() : x->f(); for (int k = 0; k < 4; k++) d->values.push_back(x && x->t == Json::Arr ? (k < (int)x->size() ? (*x)[k].f() : 1.f) : a); }
   for (auto &k : fixed_rgb) if (const Json *x = V.find(k.first.c_str())) for (size_t i = 0; i < 3 && i < x->size() && i < k.second.size(); i++) if (fabs((*x)[i].f() - k.second[i]) > 1e-6) fail("frame %d: the RGB node '%s' is animated; it was compiled as a constant", f, k.first.c_str());
+  if (has_lamps) { for (auto &x : d->j["lamps"].a) { LampRec l = lamp_record(x); if (l.weight > 0) d->lamps.push_back(l); } if (d->lamps.size() > HY_MAX_LAMPS) fail("frame %d: %zu lamps, more than %d are not supported yet", f, d->lamps.size(), HY_MAX_LAMPS); }
   d->t_load = now() - t0; return d;
 }
 
@@ -37,6 +73,7 @@ void Renderer::init() {
   if (S.has_semi) { ub(U_SQUEUE2, squeue2, 4, n); ub(U_SHIT, shit, sizeof(HitRec), n); } if (o.aov_on) ub(U_AOV, aov, sizeof(AovRec), n);
   if (o.cache_mb > 0) { // material cache; the number of buckets is odd so that any hash bit counts
     u64 nb = (u64(o.cache_mb) << 20) / 64; nb = (nb - 1) | 1; S.cb.cache_buckets = (u32)nb; G.zeroed = true; cache = G.buffer(nb * 64, L"material cache"); G.zeroed = false; G.uav_struct(U_CACHE, cache, 16); ub(U_MISSQ, missq, 4, n); ub(U_MISSN, missn, 4, S.mats.size() * 10 + 2); if (o.stats_mat) rb_missn = G.readback(S.mats.size() * 40, L"cache statistics"); matkey = G.buffer(S.mats.size() * 4, L"material keys", false); G.srv_struct(H_MATKEY, matkey, 4); }
+  if (S.has_lamps) { lamps = G.buffer(u64(HY_MAX_LAMPS) * sizeof(LampRec), L"lamps", false); G.srv_struct(H_LAMPS, lamps, sizeof(LampRec)); }
   // output layers
   u64 px = np; auto layer = [&](const char *nm, const char *f, int ch, u32 bpp, const char *ff) { Layer l; l.name = nm; l.off = out_size; l.bpp = bpp; l.channels = ch; l.format = ff; out_size += (px * bpp + 15) & ~15ull; layers.push_back(l); (void)f; };
   layer("color", "", 4, 8, "f16"); if (o.aov_on) { layer("color_a", "", 4, 8, "f16"); layer("color_b", "", 4, 8, "f16"); layer("albedo", "", 4, 8, "f16"); layer("normal", "", 4, 8, "f16"); layer("position", "", 3, 12, "f32"); layer("object", "", 1, 4, "u32"); layer("coverage", "", 1, 4, "f32"); layer("dprev", "", 4, 8, "f16"); layer("dnext", "", 4, 8, "f16"); }
@@ -69,7 +106,7 @@ void Renderer::init() {
 void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
   // Everything that changes per frame goes through one upload buffer; the copies run at the start of the frame.
   u32 n = d.ninst; bool hist_ok = last_frame == d.frame - 1 && last_id >= 0; int cur = hist_ok ? (last_id + 1) % 3 : 0; if (!o.aov_on) cur = 0;
-  u64 size = 65536 + sizeof(FrameCB) + S.mesh_rec.size() * sizeof(MeshRec) + d.values.size() * 4 + u64(n) * (sizeof(InstRec) + 128 + 96 + 4) + 4096 * 8; auto dyn_size = [&](FrameData &q, bool all) { u64 z = 0; for (auto &y : q.dyn) { auto &m = S.meshes[y.mesh]; z += ((u64(m.nv) * 12 + 255) & ~255ull) + (all ? ((u64(m.nt) * 12 + 255) & ~255ull) + y.tan.size() * ((u64(m.nt) * 24 + 255) & ~255ull) : 0); } return z; }; size += dyn_size(d, true); if (next && o.aov_on) size += dyn_size(*next, false);
+  u64 size = 65536 + d.lamps.size() * sizeof(LampRec) + 256 + sizeof(FrameCB) + S.mesh_rec.size() * sizeof(MeshRec) + d.values.size() * 4 + u64(n) * (sizeof(InstRec) + 128 + 96 + 4) + 4096 * 8; auto dyn_size = [&](FrameData &q, bool all) { u64 z = 0; for (auto &y : q.dyn) { auto &m = S.meshes[y.mesh]; z += ((u64(m.nv) * 12 + 255) & ~255ull) + (all ? ((u64(m.nt) * 12 + 255) & ~255ull) + y.tan.size() * ((u64(m.nt) * 24 + 255) & ~255ull) : 0); } return z; }; size += dyn_size(d, true); if (next && o.aov_on) size += dyn_size(*next, false);
   if (!s.up || s.up.size < size) s.up = G.upload(size + size / 8, L"frame upload"); s.at = 0; s.copies.clear(); auto take = [&](u64 k) { u64 a = s.at; s.at = (s.at + k + 255) & ~255ull; if (s.at > s.up.size) fail("internal: frame upload buffer too small"); return a; };
   auto copy = [&](const Buffer &b, u64 off, const void *p, u64 k) { u64 a = take(k); parallel((i64)k, 8 << 20, [&](i64 x, i64 y) { memcpy(s.up.map + a + x, (const u8 *)p + x, y - x); }); s.copies.push_back({b.r.Get(), off, a, k}); };
   if (n > cap_inst) { G.flush(); cap_inst = n + n / 4 + 16; auto mk = [&](Buffer &b, u32 slot, u32 st, u64 cnt) { b = G.buffer(cnt * st, L"instances", false); G.srv_struct(slot, b, st); }; mk(inst, H_INST, sizeof(InstRec), cap_inst); mk(xprev, H_XPREV, 16, u64(cap_inst) * 3); mk(xnext, H_XNEXT, 16, u64(cap_inst) * 3); mk(instkey, H_INSTKEY, 4, cap_inst); tdesc = G.buffer(u64(cap_inst) * 64, L"tlas instances", false); if (S.need_noomm) tdesc2 = G.buffer(u64(cap_inst) * 64, L"tlas instances 2", false);
@@ -92,7 +129,9 @@ void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
   if (!d.dyn.empty()) copy(S.mesh_buf, 0, recs.data(), recs.size() * sizeof(MeshRec)); s.cur = cur;
   // camera, values, constants
   u64 cs = d.cam.steps.size() * 4; if (!cam || cam.size < cs) { G.flush(); cam = G.buffer(std::max<u64>(cs, 4096), L"camera", false); G.srv_struct(H_CAM, cam, 16); } copy(cam, 0, d.cam.steps.data(), cs); u64 vs = std::max<u64>(d.values.size() * 4, 16); if (!vals || vals.size < vs) { G.flush(); vals = G.buffer(vs, L"values", false); G.srv_struct(H_VALUES, vals, 16); } if (!d.values.empty()) copy(vals, 0, d.values.data(), d.values.size() * 4);
+  if (!d.lamps.empty()) copy(lamps, 0, d.lamps.data(), d.lamps.size() * sizeof(LampRec));
   FrameCB c = S.cb; c.w = w; c.h = h; c.full_w = full_w; c.full_h = full_h; c.crop_x = (float)x0; c.crop_y = (float)y0; c.spp = o.amin ? o.amin : o.spp; c.sample_base = u32((o.spf_offset >= 0 ? o.spf_offset : d.frame) * u64(o.amin ? o.amax : o.spp) & 0xfffff); c.nslots = nslots; c.slots_per_pixel = per_pixel; u32 sd = (u32)o.seed; sd = (sd ^ 61) ^ (sd >> 16); c.seed = o.seed ? sd * 0x27d4eb2d : 0; c.viewplane = {d.cam.vp[0], d.cam.vp[1], d.cam.vp[2], d.cam.vp[3]}; c.cam_near = d.cam.clip[0]; c.cam_far = d.cam.clip[1]; c.focus = d.cam.focus; c.aperture = d.cam.aperture; c.blade_rot = d.cam.rotation; c.blade_ratio = d.cam.ratio; c.cache_p1 = o.cache_p1; c.cache_p2 = o.cache_p2; c.cache_q1 = o.cache_q1; c.cache_q2 = o.cache_q2; c.cache_age = uploads & 15u; c.blades = d.cam.blades; c.cam_steps = u32(d.cam.steps.size() / 8); c.frame = d.frame; c.flags = (o.aov_on ? FF_AOV : 0) | (o.no_cutout ? FF_NO_CUTOUT : 0);
+  c.nlamp = (u32)d.lamps.size(); if (c.nlamp) c.light_flags |= 8;
   const float *M = d.cam.center; for (int k = 0; k < 3; k++) { float sg = k == 2 ? -1.f : 1.f; float *q = (float *)&c.w2c[k]; for (int r = 0; r < 3; r++) q[r] = sg * M[r * 4 + k]; q[3] = -(q[0] * M[3] + q[1] * M[7] + q[2] * M[11]); } c.cam_pos = {M[3], M[7], M[11], 1}; s.cb_at = take(sizeof c); memcpy(s.up.map + s.cb_at, &c, sizeof c); s.cb = c; last_frame = d.frame; last_id = cur; uploads++;
 }
 // The next frame's upload buffer is filled on another thread while the GPU traces this one. Nothing the GPU uses is touched: when a buffer would have to grow, render() does it later.

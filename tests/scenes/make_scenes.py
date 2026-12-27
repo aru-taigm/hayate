@@ -72,7 +72,26 @@ def box():
     Y, X = np.mgrid[0:n, 0:n]/n; row = np.floor(Y*8); bx = (X*4+.5*(row % 2)) % 1; by = (Y*8) % 1; mort = np.clip(np.minimum(np.minimum(bx, 1-bx)*4, np.minimum(by, 1-by)*2)*10, 0, 1); nz = smooth_noise(n, 32); c = np.stack([.25+.40*mort+.1*nz, .22+.12*mort+.1*nz, .20+.05*mort+.08*nz], -1); ci = png('brick_color', c, 'sRGB'); hi = png('brick_height', np.repeat((mort*.8+.2*nz)[..., None], 3, 2), 'Non-Color')
     q = M('brick'); t1 = q.n('TexImage'); t1.image = ci; uv = q.n('TexCoord'); t2 = q.n('TexImage', {'Vector': uv.outputs['UV']}); t2.image = hi; b2 = q.n('Bump', {'Height': t2.outputs[0], 'Distance': .02, 'Strength': .9}); at = q.n('Attribute', attribute_name='dirt'); mx = q.n('Mix', data_type='RGBA'); q.nt.links.new(at.outputs['Fac'], mx.inputs[0]); q.nt.links.new(t1.outputs[0], mx.inputs[6]); mx.inputs[7].default_value = (.05, .07, .02, 1); mt = q.end(q.pbr(Base_Color=mx.outputs[2], Roughness=.65, Normal=b2.outputs[0]).outputs[0]); me = prim('cube', size=1.5)
     a = me.attributes.new('dirt', 'FLOAT', 'POINT'); a.data.foreach_set('value', np.array([.8 if v.co.z < 0 else 0. for v in me.vertices], 'f')); obj(s, 'box', me, (0, 0, .75), (0, 0, .3), mat=mt); q = M('noisy'); tc = q.n('TexCoord'); vo = q.n('TexVoronoi', {'Vector': tc.outputs['Object'], 'Scale': 6.}); ao = q.n('AmbientOcclusion', {'Distance': .5}, samples=8); m3 = q.n('Mix', data_type='RGBA', blend_type='MULTIPLY'); m3.inputs[0].default_value = 1; q.nt.links.new(vo.outputs['Color'], m3.inputs[6]); q.nt.links.new(ao.outputs['Color'], m3.inputs[7]); me = prim('uv_sphere', radius=.45, segments=32, ring_count=16); shade(me, True); obj(s, 'ball', me, (1.25, -.6, .45), mat=q.end(q.pbr(Base_Color=m3.outputs[2], Roughness=.4).outputs[0])); return [1]
-S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box)
+def lamp(s, name, kind, loc, rot=(0, 0, 0), color=(1, 1, 1), energy=50., sc=(1, 1, 1), cam_vis=False, mis=True, **k):
+    d = bpy.data.lights.new(name, kind); d.color = color; d.energy = energy; d.cycles.use_multiple_importance_sampling = mis
+    for a, v in k.items(): setattr(d, a, v)
+    o = bpy.data.objects.new(name, d); s.collection.objects.link(o); o.location, o.rotation_euler, o.scale = loc, rot, sc; o.visible_camera = cam_vis; return o
+def stage(s, w=320, h=240, wall=True):
+    """Floor, back wall, a diffuse, a plastic and a metal ball: lamp scenes without sky and without clamping."""
+    s.cycles.sample_clamp_indirect = 0; s.world.node_tree.nodes['Background'].inputs['Color'].default_value = (0, 0, 0, 1)
+    cam(s, (0, -7, 3.6), (0, 0, .7), 36); g = M('ground'); gm = g.end(g.pbr(Base_Color=(.4, .38, .35, 1), Roughness=.8).outputs[0]); obj(s, 'plane', prim('plane', size=14), mat=gm)
+    if wall: q = M('wall'); obj(s, 'wall', prim('plane', size=14), (0, 3, 0), (math.pi/2, 0, 0), mat=q.end(q.n('BsdfDiffuse', {'Color': (.5, .5, .55, 1)}).outputs[0]))
+    for i, (nm, k) in enumerate((('red', dict(Base_Color=(.6, .08, .05, 1), Roughness=1., Specular_IOR_Level=0.)), ('plastic', dict(Base_Color=(.05, .2, .5, 1), Roughness=.25)), ('metal', dict(Base_Color=(.9, .7, .4, 1), Roughness=.2, Metallic=1.)))):
+        q = M(nm); me = prim('uv_sphere', radius=.6, segments=48, ring_count=24); shade(me, i != 0); obj(s, nm, me, (i*1.6-1.6, .3, .6), mat=q.end(q.pbr(**k).outputs[0]))
+def lamps_point():
+    s = reset(320, 240, sky=False); stage(s)
+    lamp(s, 'delta', 'POINT', (-2.4, -.8, 2.2), color=(1, .5, .2), energy=80, shadow_soft_size=0)
+    lamp(s, 'small', 'POINT', (0, -1.2, 2.4), color=(.9, .9, 1), energy=80, shadow_soft_size=.1, use_soft_falloff=False, cam_vis=True)
+    lamp(s, 'sphere', 'POINT', (2.4, .2, 1.7), color=(.3, .6, 1), energy=80, shadow_soft_size=.5, use_soft_falloff=False, cam_vis=True)
+    lamp(s, 'disk', 'POINT', (-1., 1.5, 1.8), color=(.4, 1, .4), energy=60, shadow_soft_size=.45, use_soft_falloff=True, cam_vis=True)
+    lamp(s, 'nomis', 'POINT', (1.2, -1.7, .7), color=(1, .3, .6), energy=20, shadow_soft_size=.15, use_soft_falloff=True, mis=False)
+    return [1]
+S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

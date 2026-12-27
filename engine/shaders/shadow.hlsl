@@ -11,6 +11,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= cnt[CNT_SHADOW]) return;
   uint slot = q[id.x]; RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec s = sb[slot];
   RayDesc d; d.Origin = s.P; d.TMin = s.tmin; d.Direction = s.D; d.TMax = HY_FLT_MAX;
+#if HY_LAMPS
+  d.TMax = asfloat(s.pad); int bounce = int(s.tbounce >> 16);   // the free word holds the end of the ray, the bounce moved up
+#else
+  int bounce = int(s.pad);
+#endif
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
   RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq; rq.TraceRayInline(as, 0, 0xff, d);
   HitRec h; h.t = HY_FLT_MAX; h.u = h.v = 0; h.inst = h.prim = 0; uint mat = 0;
@@ -27,5 +32,5 @@ void main(uint3 id : SV_DispatchThreadID) {
     RWStructuredBuffer<uint> q2 = ResourceDescriptorHeap[U_SQUEUE2], hist = ResourceDescriptorHeap[U_HIST]; uint i; InterlockedAdd(cnt[CNT_SEMI], 1u, i); q2[i] = slot; InterlockedAdd(hist[mat], 1u); return;
   }
   RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH];
-  film_add(slot, path[slot].sample - 1, film_clamp(s.L, int(s.pad)));
+  film_add(slot, path[slot].sample - 1, film_clamp(s.L, bounce));
 }

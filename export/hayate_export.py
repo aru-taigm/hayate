@@ -313,7 +313,7 @@ def action_curves(ad):
 class Exporter:
     def __init__(o, a):
         o.mats_out = None; o.names = {}; o.flex = set(); o.cache_state = None; o.late = []; o.quick = None; o.objmat = set(); o.flip = 0; o.writer = None; o.write_error = None; o.work_time = []
-        o.a = a; o.out = os.path.abspath(a.out); os.makedirs(os.path.join(o.out, 'frames'), exist_ok=True); o.s = bpy.context.scene; o.T = {}; o.meshes = []; o.key2mesh = {}; o.mats = []; o.mat_i = {}; o.trees = []; o.prev = None; o.prev_frame = None; o.cur = None; o.hint = set(x for x in (a.dynamic or '').split(',') if x); o.dyn = set(); o.rand = {}; o.warned = set(); o.frame_log = []
+        o.a = a; o.out = os.path.abspath(a.out); os.makedirs(os.path.join(o.out, 'frames'), exist_ok=True); o.s = bpy.context.scene; o.T = {}; o.meshes = []; o.key2mesh = {}; o.mats = []; o.mat_i = {}; o.trees = []; o.prev = None; o.prev_frame = None; o.cur = None; o.hint = set(x for x in (a.dynamic or '').split(',') if x); o.dyn = set(); o.rand = {}; o.warned = set(); o.frame_log = []; o.kelvin = None; o.lamp_list = []; o.has_lamps = False; o.prev_lamps = {}
         o.hook = None
         if a.hook:
             sp = importlib.util.spec_from_file_location('hayate_hook', a.hook); o.hook = importlib.util.module_from_spec(sp); sp.loader.exec_module(o.hook)
@@ -374,6 +374,56 @@ class Exporter:
             v = w.cycles_visibility
             if not all((v.camera, v.diffuse, v.glossy, v.transmission, v.scatter)): bad.append('world ray visibility')
         if bad: raise Unsupported('scene settings: '+', '.join(bad))
+        o.has_lamps = any(x.type == 'LIGHT' and (not x.hide_render or x.animation_data) for x in bpy.data.objects)
+
+    # ------------------------------------------------ lamps
+    def lamp_emission(o, ob, L):
+        """Colour times strength of the lamp's node tree. Only an Emission shader with constant inputs."""
+        if not getattr(L, 'use_nodes', False) or L.node_tree is None: return np.ones(3)
+        def bad(n): raise Unsupported(f'lamp {ob.name}: node {n.name} ({n.type}) is not supported')
+        def source(s):
+            while s.links and s.links[0].is_valid and not s.links[0].is_muted:
+                l = s.links[0]; n = l.from_node
+                if n.mute: bad(n)
+                if n.type == 'REROUTE': s = n.inputs[0]; continue
+                return l.from_socket, n
+            return s, None
+        out = L.node_tree.get_output_node('CYCLES')
+        if out is None or not out.inputs['Surface'].links: return np.zeros(3)
+        _, e = source(out.inputs['Surface'])
+        if e is None: return np.zeros(3)
+        if e.type != 'EMISSION': bad(e)
+        def value(sock, color):
+            s, n = source(sock)
+            if n is not None and n.type not in ('RGB', 'VALUE', 'BLACKBODY'): bad(n)
+            if n is not None and n.type == 'BLACKBODY':
+                if not color: bad(n)
+                if o.kelvin is None: o.kelvin = bpy.data.lights.new('__hayate_kelvin__', 'POINT')
+                o.kelvin.temperature = float(value(n.inputs[0], False)); return np.array(o.kelvin.temperature_color[:3], 'f8')
+            v = s.default_value
+            if not hasattr(v, '__len__'): return np.full(3, v) if color else float(v)
+            v = np.array(v[:3], 'f8'); return v if color else float(.2126*v[0]+.7152*v[1]+.0722*v[2])
+        return value(e.inputs['Color'], True)*value(e.inputs['Strength'], False)
+    def lamp_records(o):
+        out = []
+        for ob, m, inst in o.lamp_list:
+            E = ob.evaluated_get(o.dg); L = E.data; c = L.cycles; n = ob.name
+            if c.is_portal: raise Unsupported(f'lamp {n}: portal')
+            ll = E.light_linking
+            if ll.receiver_collection or ll.blocker_collection: raise Unsupported(f'lamp {n}: light linking')
+            color = np.array(L.color[:3], 'f8')
+            if L.use_temperature: color = color*np.array(L.temperature_color[:3], 'f8')
+            S = color*L.energy*2.0**L.exposure*o.lamp_emission(ob, L)
+            d = dict(name=n, type=L.type, m=[float(x) for x in np.ravel(m)], strength=[float(max(x, 0)) for x in S], normalize=bool(L.normalize), cast_shadow=bool(L.use_shadow), mis=bool(c.use_multiple_importance_sampling), max_bounces=int(c.max_bounces),
+                     camera=bool(E.visible_camera), diffuse=bool(E.visible_diffuse), glossy=bool(E.visible_glossy), transmission=bool(E.visible_transmission))
+            if L.type in ('POINT', 'SPOT'): d.update(radius=L.shadow_soft_size, soft_falloff=bool(L.use_soft_falloff))
+            if L.type == 'SPOT': d.update(spot_size=L.spot_size, spot_blend=L.spot_blend)
+            if L.type == 'AREA':
+                if L.spread < math.radians(1): raise Unsupported(f'lamp {n}: area spread below 1 degree is not supported')
+                d.update(shape=L.shape, size=L.size, size_y=L.size_y, spread=L.spread)
+            if L.type == 'SUN': d['angle'] = L.angle
+            out.append(d)
+        return out
     def shutter_curve(o):
         c = o.s.render.motion_blur_shutter_curve; c.initialize(); return [c.evaluate(c.curves[0], i/16) for i in range(17)]
     def set_frame(o, f):
@@ -426,6 +476,7 @@ class Exporter:
             ob = org.evaluated_get(o.dg)
             if own and o.geometry_key(ob, False, None, seen)[0] != g: return None
             live[g] = o.live(g, ob)
+        o.lamp_list = [(x, np.array(x.evaluated_get(o.dg).matrix_world)[:3], False) for x in q['lamps']]
         return R, mi, q['keys'], live
     def scan(o, hidden=False):
         """Instances of the current frame -> record array, mesh datablock per package mesh. hidden: also what is hidden now but animated (may appear later)."""
@@ -433,7 +484,7 @@ class Exporter:
         if F: return F
         if o.cache_state != (st[1], st[4], st[6]): o.obcache.clear(); o.cache_state = (st[1], st[4], st[6])           # an object got other data or other materials
         o.quick = None; no = len(o.objmat); cache = o.obcache; dupli = False; first = {}
-        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; rnd = []; col = []; frame_seen = {}
+        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; rnd = []; col = []; frame_seen = {}; lamps = []
         for i in o.dg.object_instances:
             if not i.show_self: continue
             ob = i.object; ty = ob.type
@@ -446,6 +497,7 @@ class Exporter:
             c = cache.get(k)
             if c is None or c[2]:                                            # c[2]: data can be re-created every frame
                 nm = o.names[k] = ob.name
+                if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); continue
                 if ty not in ('MESH', 'META'):
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob); o.checked.add(k)
@@ -456,10 +508,17 @@ class Exporter:
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
             if n == len(M): M = np.concatenate([M, np.empty_like(M)])
             M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); col.append(ob.color[:]); keys.append(k); n += 1
-        o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
+        o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
         if not dupli and not hidden:
-            w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first)
+            w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
         return R, mi, keys, live
+    def lamp_places(o):
+        P_ = {}
+        for ob, m, inst in o.lamp_list:
+            k = (ob.name, 0)
+            while k in P_: k = (ob.name, k[1]+1)
+            P_[k] = m
+        return P_
     def live(o, g, ob):
         """What must be known about a geometry after the instance iterator is gone (its objects are temporary): mesh or curve object, name, original, material slots."""
         mesh = ob.type == 'MESH'; me = ob.data if mesh else None; L = dict(me=me, name=ob.name, org=ob.original, ob=None if mesh else ob.original.evaluated_get(o.dg))
@@ -572,6 +631,7 @@ class Exporter:
         def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] != 'VALUE'} for n in m['tree']['nodes']], m['tree']['links']
         for m in o.mats:
             if m['name'] not in JM or js(strip(m)) != js(strip(JM[m['name']])): raise Stale(f'material {m["name"]}')
+        if J.get('lamps', False) != o.has_lamps: raise Stale('lamps')
         if js(o.render_dict()) != J['render']: raise Stale('render settings')
         w = o.s.world; o.world_tree = Tree(w.node_tree, out_world, 'world', None) if w else None
         if js(o.world_tree.tree if w else dict(nodes=[], links=[])) != J['world']['tree']: raise Stale('world')
@@ -656,7 +716,7 @@ class Exporter:
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
         ren = o.render_dict()
-        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams) for m in o.meshes], world=o.world, source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
+        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams) for m in o.meshes], world=o.world, lamps=o.has_lamps, source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world
@@ -723,7 +783,8 @@ class Exporter:
     def frame(o, f):
         """Export one frame. The caller guarantees that the scene was at f-1 (or prepares it for the first frame of a run)."""
         T0 = time.perf_counter(); o.T = {}; r = o.s.render
-        if o.prev_frame != f-1 and f > 1 and not o.a.no_prev: o.set_frame(f-1); t = time.perf_counter(); R, _, keys, _ = o.scan(); o.prev = dict(keys=keys, tfm=R['tfm']); o.T = {'previous_frame': time.perf_counter()-T0}; T1 = time.perf_counter()
+        if o.prev_frame != f-1: o.prev_lamps = {}
+        if o.prev_frame != f-1 and f > 1 and not o.a.no_prev: o.set_frame(f-1); t = time.perf_counter(); R, _, keys, _ = o.scan(); o.prev = dict(keys=keys, tfm=R['tfm']); o.prev_lamps = o.lamp_places(); o.T = {'previous_frame': time.perf_counter()-T0}; T1 = time.perf_counter()
         else:
             T1 = T0
             if o.prev_frame != f-1: o.prev = None
@@ -739,6 +800,9 @@ class Exporter:
         o.prev = dict(keys=keys, tfm=R['tfm'].copy()); o.prev_frame = f; R = R[ok]; t = o.tick('instances', t); old = {m.name: getattr(m, 'now', None) for m in o.meshes if getattr(m, 'now_frame', None) == f-1}
         late = [m for m in o.compare(live) if not m.dynamic]; t = time.perf_counter()
         if blur: still += [m.name for m in o.meshes if m.key in live and old.get(m.name, m.now) != m.now]
+        lamps = o.lamp_records() if o.has_lamps else []; here = o.lamp_places()
+        if blur: still += [k[0] for k, m in here.items() if k in o.prev_lamps and np.abs(m-o.prev_lamps[k]).max() > 1e-6]
+        o.prev_lamps = here
         if still: raise Unsupported(f'{len(still)} objects move inside the shutter (only the camera may): {still[:8]} at frame {f}. --allow-object-motion exports them without their own blur')      # they moved since the last frame and nothing but Blender moves them
         if late: raise LateDynamic([m.name for m in late])
         V = o.animated_values(f); t = o.tick('values', t); out = []; jobs = []; bufs = [R]; off = -R.nbytes % 16+R.nbytes
@@ -758,6 +822,7 @@ class Exporter:
             out.append(e); tmp and tmp.to_mesh_clear()
         work = time.perf_counter(); o.join_writer(); o.tick('wait_for_worker', work); o.T.update(zip(('(worker) normals', '(worker) write'), o.work_time)); w0 = time.perf_counter(); o.wait_ring(f); wait = time.perf_counter()-w0
         J = dict(frame=f, bin=f'{f:04d}.bin', cam=cam, instances=dict(offset=0, count=len(R), stride=INST.itemsize), dynamic=out, values=V)
+        if o.has_lamps: J['lamps'] = lamps
         o.writer = threading.Thread(target=o.write_frame, args=(f, bufs, J, jobs)); o.writer.start(); o.written.append(f); o.flip ^= 1
         o.T['total'] = time.perf_counter()-T1-wait; o.T['MB'] = sum(a.nbytes for a in bufs)/1e6; o.frame_log.append((f, dict(o.T))); log(f'frame {f}: '+'  '.join(f'{k} {v:.3f}' for k, v in o.T.items()))
     def write_frame(o, f, bufs, J, jobs):

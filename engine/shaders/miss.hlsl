@@ -5,6 +5,9 @@
 #include "engine.hlsli"
 #include "light.hlsli"
 #include "film.hlsli"
+#if HY_LAMPS
+#include "lamps.hlsli"
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= P.b) return;
@@ -14,6 +17,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   bool skip = fl & PF_MIS_SKIP;
   if (F.light_flags & 1u) L += env_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D)));
   if (in_sun(D)) L += sun_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
+#if HY_LAMPS
+  if (F.nlamp) L += lamps_in_sky(ray[slot * 2].xyz, D, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, skip);
+#endif
   float3 c = film_clamp(p.thr * L, int(p.b0 & 255u) - 1);
   film_add(slot, p.sample - 1, c);
   if (F.flags & FF_AOV) {

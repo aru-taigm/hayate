@@ -9,10 +9,10 @@ static u32 make_kind(const std::string &f, const std::string &d, u32 &bytes) {
   u32 dom = d == "POINT" ? ST_POINT : d == "CORNER" ? ST_CORNER : d == "TRI" ? ST_TRI : 99; if (dom == 99) fail("stream domain '%s' is not supported", d.c_str());
   bytes = k == ST_F32 ? c * 4 : k == ST_SN16 ? 8 : 4; return c | (k << 4) | (dom << 8);
 }
-std::vector<std::string> Scene::common_defs() { return {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; }
+std::vector<std::string> Scene::common_defs() { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps) d.push_back("HY_LAMPS=1"); return d; }
 
 void Scene::load() {
-  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i());
+  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean();
   load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables(); double t1 = now();
   build_blas(false); build_blas(true); build_local(); u64 u, b; G.vram(u, b);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);

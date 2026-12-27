@@ -18,6 +18,9 @@
 #include "cache.hlsli"
 #endif
 #include "light.hlsli"
+#if HY_LAMPS
+#include "lamps.hlsli"
+#endif
 #include "film.hlsli"
 #include "rt_nodes.hlsli"
 
@@ -138,16 +141,52 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (F.light_flags & 2u) {
       Ds = sun_sample(ul.xy); bsdf_eval(s, c, Ds, g, q, rs); if (any(g > 0.0f)) Ls = g * sun_radiance(Ds) * (power_heuristic(F.sun_pdf, q) / F.sun_pdf);
     }
+#if HY_LAMPS
+    // third candidate: one lamp
+    float3 Ll = 0, Dl = 0, Pl = 0; float tl = HY_FLT_MAX; bool lamp_shadow = true;
+    if (F.nlamp) {
+      float prob; int i = lamp_pick(c.P, rng1(DIM_LAMP), prob);
+      if (i >= 0) {
+        LampRec l = lamp_get(i); float3 E; float pl;
+        if (c.bounce <= l.max_bounces && lamp_sample(l, c.P, rng2(DIM_LAMP_UV), Pl, Dl, tl, E, pl) && pl > 0.0f) {
+          Surface se = s;   // closures that the lamp is invisible to contribute nothing, the pdf stays
+#if HY_MAX_CLOSURES > 0
+          [unroll] for (uint j = 0; j < HY_MAX_CLOSURES; j++) if (hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & LF_GLOSSY)) se.cl[j].weight = 0;
+#endif
+          bsdf_eval(se, c, Dl, g, q, rs);
+          pl *= prob; if (any(g > 0.0f)) Ll = g * E * ((lamp_mis(l) ? power_heuristic(pl, q) : 1.0f) / pl);
+          lamp_shadow = (l.flags & LF_SHADOW) != 0;
+        }
+      }
+    }
+    Ll = max(Ll * p.thr, 0.0f);
+#endif
     Le = max(Le * p.thr, 0.0f); Ls = max(Ls * p.thr, 0.0f);
     float ae = sum3(Le), as_ = sum3(Ls), at = ae + as_;
+#if HY_LAMPS
+    float al = sum3(Ll); at += al;
+#endif
     if (at > 0.0f && isfinite(at)) {
       float ps = as_ / at; bool sun = ul.z < ps; float3 L = sun ? Ls / ps : Le / (1.0f - ps), D = sun ? Ds : De;
+#if HY_LAMPS
+      float pa = al / at; bool lamp = ul.z >= 1.0f - pa;
+      if (!sun) L = Le / (ae / at); if (lamp) { L = Ll / pa; D = Dl; }
+#endif
       // weak contributions are dropped at random, without bias
       float keep = F.light_threshold_inv > 0.0f ? min(max3(L) * F.light_threshold_inv, 1.0f) : 1.0f;
       if (keep >= 1.0f || rng1(DIM_LIGHT_TERM) < keep) {
         RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr;
-        sr.P = shadow_origin(c, D); sr.tmin = 0.0f; sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce; sb[slot] = sr;
+        sr.P = shadow_origin(c, D); sr.tmin = 0.0f; sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce;
+#if HY_LAMPS
+        float tmax = HY_FLT_MAX; if (lamp && tl < HY_FLT_MAX) { float3 v = Pl - sr.P; tmax = length(v); sr.D = v / tmax; }
+        sr.tbounce |= c.bounce << 16; sr.pad = asuint(tmax);
+        if (lamp && !lamp_shadow) film_add(slot, k, film_clamp(sr.L, int(c.bounce))); else {
+#endif
+        sb[slot] = sr;
         RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], sq = ResourceDescriptorHeap[U_SQUEUE]; uint i; InterlockedAdd(cnt[CNT_SHADOW], 1u, i); sq[i] = slot;
+#if HY_LAMPS
+        }
+#endif
       }
     }
 #endif
@@ -191,13 +230,21 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> sorted = ResourceDescriptorHeap[U_SORTED]; uint slot = sorted[P.a + id.x];
   RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr = sb[slot]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; HitRec h = hb[slot];
   RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; PathRec p = pb[slot];
-  uint depth = sr.pad; RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; key[slot] = kv | KEY_NOWAIT;   // free unless the ray is queued again
+#if HY_LAMPS
+  uint depth = sr.tbounce >> 16; sr.tbounce &= 0xffffu;
+#else
+  uint depth = sr.pad;
+#endif
+  RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; key[slot] = kv | KEY_NOWAIT;   // free unless the ray is queued again
   sr.tbounce++; if (sr.tbounce > F.max_transparent) return;
   ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, sr.D, 0, 0); g_streams = tri_binding(h.prim).y;
   c.vis = HY_VIS_SHADOW; c.bounce = depth; c.transparent_bounce = sr.tbounce; c.min_ray_pdf = HY_FLT_MAX;
   c.diffuse_bounce = (p.b0 >> 8) & 255u; c.glossy_bounce = (p.b0 >> 16) & 255u; c.transmission_bounce = p.b0 >> 24;
   rng_setup(slot, p.sample - 1); g_dim = (depth + sr.tbounce + 1u) * DIM_BOUNCE;
   sr.L *= material_transparency(c); sr.tmin = next_t(h.t);
+#if HY_LAMPS
+  sr.tbounce |= depth << 16;
+#endif
   if (!(max3(sr.L) > 0.0f)) return;
   sb[slot] = sr; key[slot] = kv & ~KEY_NOWAIT;
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], sq = ResourceDescriptorHeap[U_SQUEUE]; uint i; InterlockedAdd(cnt[CNT_SHADOW], 1u, i); sq[i] = slot;
