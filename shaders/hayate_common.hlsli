@@ -150,6 +150,7 @@ struct Surface {
 float hy_attr_f(ShadeCtx c, uint slot, float2 bary);
 float3 hy_attr3(ShadeCtx c, uint slot, float2 bary);
 float4 hy_attr4(ShadeCtx c, uint slot, float2 bary);
+float4 hy_inst_attr(ShadeCtx c, uint slot);              /* Attribute node of the types Object, Instancer and View Layer */
 float2 hy_uv(ShadeCtx c, uint slot, float2 bary);
 /* Tangent of a UV map: xyz object space, interpolated without normalizing; w = sign. */
 float4 hy_tangent(ShadeCtx c, uint slot);

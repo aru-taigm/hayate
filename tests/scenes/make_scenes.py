@@ -340,7 +340,54 @@ def lamps_sky():
     lamp(s, 'point', 'POINT', (-2.6, -1.6, 2.), color=(1, .6, .3), energy=60, shadow_soft_size=.2, use_soft_falloff=False); lamp(s, 'soft', 'POINT', (2.6, 1.6, 1.6), color=(.5, 1, .6), energy=40, shadow_soft_size=.3, use_soft_falloff=True)
     p = (.6, -2.2, 2.6); lamp(s, 'spot', 'SPOT', p, aim((0, 0, .5), p), color=(1, .9, .5), energy=150, spot_size=math.radians(50), spot_blend=.5, shadow_soft_size=.1); p = (-.8, 2.8, 2.4); lamp(s, 'area', 'AREA', p, aim((0, 0, .5), p), color=(.5, .6, 1), energy=70, shape='RECTANGLE', size=1.2, spread=math.radians(120)).data.size_y = .5
     lamp(s, 'sun', 'SUN', (0, 0, 5), (math.radians(50), 0, math.radians(-40)), color=(1, .9, .75), energy=1., angle=math.radians(8)); return [1]
-S = dict(lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def inst_attrs():
+    """Attribute nodes that read objects, instancers and the view layer: geometry nodes (one and two levels, with and without ids, inside a collection), particles, custom and built in properties."""
+    s = reset(); cam(s, (0, -8, 5), (0, .3, .3), 40); floor(s)
+    def mat(name, kind, attr, out='Color'):
+        q = M(name); a = q.n('Attribute', attribute_type=kind, attribute_name=attr); return q.end(q.n('BsdfDiffuse', {'Color': a.outputs[out]}).outputs[0])
+    def tree(name, build):
+        g = bpy.data.node_groups.new(name, 'GeometryNodeTree'); g.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry'); g.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        def n(t, ins={}, **k):
+            x = g.nodes.new(t); [setattr(x, a, v) for a, v in k.items()]
+            for i, v in ins.items(): g.links.new(v, x.inputs[i]) if isinstance(v, bpy.types.NodeSocket) else setattr(x.inputs[i], 'default_value', v)
+            return x
+        out = n('NodeGroupOutput'); g.links.new(build(n, n('NodeGroupInput').outputs[0]), out.inputs[0]); return g
+    def store(n, geo, name, kind, lo, hi, seed):
+        r = n('FunctionNodeRandomValue', data_type=kind); f = [x for x in r.inputs if x.enabled]; f[0].default_value, f[1].default_value = lo, hi; [setattr(x, 'default_value', seed) for x in f if x.name == 'Seed']; v = next(x for x in r.outputs if x.enabled)
+        return n('GeometryNodeStoreNamedAttribute', {0: geo, 'Name': name, 'Value': v}, data_type=kind, domain='INSTANCE').outputs[0]
+    cone = lambda n, m, r=.1: n('GeometryNodeSetMaterial', {0: n('GeometryNodeMeshCone', {'Vertices': 7, 'Radius Bottom': r, 'Depth': .3}).outputs[0], 'Material': m}).outputs[0]
+    vec, fac = mat('vec', 'INSTANCER', 'tint'), mat('fac', 'INSTANCER', 'tint', 'Fac'); mats = {}
+    def flat(ids, m):
+        def b(n, geo):
+            p = n('GeometryNodeDistributePointsOnFaces', {0: geo, 'Density': 14.}).outputs[0] if ids else n('GeometryNodeMeshToPoints', {0: geo}).outputs[0]
+            i = store(n, n('GeometryNodeInstanceOnPoints', {0: p, 'Instance': cone(n, m)}).outputs[0], 'tint', 'FLOAT_VECTOR', (0, 0, 0), (1, 1, 1), 3); return n('GeometryNodeJoinGeometry', {0: i}).outputs[0]
+        return b
+    def nested(n, geo):                                                   # the inner level has its own values, the outer one a second name
+        small = store(n, n('GeometryNodeInstanceOnPoints', {0: n('GeometryNodeMeshLine', {'Count': 3}).outputs[0], 'Instance': cone(n, vec, .07)}).outputs[0], 'tint', 'FLOAT_VECTOR', (0, 0, 0), (1, 1, 1), 5); mix = n('GeometryNodeJoinGeometry', {0: cone(n, mat('outer', 'INSTANCER', 'level', 'Fac'), .2)})
+        mix.id_data.links.new(small, mix.inputs[0]); return store(n, n('GeometryNodeInstanceOnPoints', {0: n('GeometryNodeMeshToPoints', {0: geo}).outputs[0], 'Instance': mix.outputs[0]}).outputs[0], 'level', 'FLOAT', .1, .9, 7)
+    def gn(name, loc, build, size=1.2):
+        o = obj(s, name, prim('grid', size=size, x_subdivisions=4, y_subdivisions=4), loc); o.modifiers.new('gn', 'NODES').node_group = tree(name, build); return o
+    gn('ids', (-2.4, 1.6, .2), flat(True, vec)); gn('order', (-.8, 1.6, .2), flat(False, fac)); gn('nested', (1.6, 1.4, .1), nested, 2.)
+    lib = bpy.data.collections.new('Library'); s.collection.children.link(lib); x = gn('inside', (0, 40, 0), flat(True, vec)); s.collection.objects.unlink(x); lib.objects.link(x); s.view_layers[0].layer_collection.children['Library'].exclude = True
+    for i in range(2): e = bpy.data.objects.new(f'copy{i}', None); s.collection.objects.link(e); e.instance_type = 'COLLECTION'; e.instance_collection = lib; e.location = (i*1.5-2.4, -40-.2, .2)
+    for i in range(3): o = obj(s, f'custom{i}', prim('cube', size=.6), (i*.9, -.4, .3), mat=bpy.data.materials.get('paint') or mat('paint', 'OBJECT', 'paint')); o['paint'] = [.9-.4*i, .2+.3*i, .1]
+    o = obj(s, 'mesh_prop', prim('cube', size=.5), (2.7, -.4, .25), mat=mat('meshprop', 'OBJECT', 'wear', 'Fac')); o.data['wear'] = .7; obj(s, 'rna', prim('cube', size=.5), (3.4, -.4, .25), mat=mat('rna', 'OBJECT', 'color')).color = (.1, .4, .8, 1)
+    obj(s, 'none', prim('cube', size=.5), (3.4, .4, .25), mat=mat('none', 'OBJECT', 'nothing')); s.view_layers[0]['layer_tint'] = [.7, .3, .6]; obj(s, 'layer', prim('cube', size=.5), (2.7, .4, .25), mat=mat('layer', 'VIEW_LAYER', 'layer_tint')); s['scene_grey'] = .35; obj(s, 'scene', prim('cube', size=.5), (3.4, -1.2, .25), mat=mat('scene', 'VIEW_LAYER', 'scene_grey', 'Fac'))
+    co = bpy.data.collections.new('Hidden'); s.collection.children.link(co); a = obj(s, 'nut', prim('ico_sphere', radius=.1, subdivisions=2), (2, 30, 0), mat=mat('nut', 'INSTANCER', 'nut'), col=co); e = obj(s, 'emitter', prim('uv_sphere', radius=.4, segments=16, ring_count=8), (-2, -1.6, .5)); p = e.modifiers.new('p', 'PARTICLE_SYSTEM').particle_system.settings
+    p.type = 'HAIR'; p.use_advanced_hair = True; p.count = 40; p.render_type = 'OBJECT'; p.instance_object = a; p.particle_size = 1.; p['nut'] = [.8, .5, .1]; e['nut'] = [0., 0., 1.]; return [1]
+def world_rays():
+    """A world that looks different for every kind of ray (Light Path), with a sky that only lights and a sun disc."""
+    s = reset(320, 240); cyc(s, transmission_bounces=7, glossy_bounces=5, max_bounces=6); stage(s, wall=False); [bpy.data.objects.remove(s.objects[i]) for i in ('red', 'plastic', 'metal')]; W = s.world; nt = W.node_tree; bg = nt.nodes['Background']; bg.inputs['Strength'].default_value = 1.; sky = next(n for n in nt.nodes if n.type == 'TEX_SKY'); sky.sun_size = math.radians(4)
+    def n(t, ins={}, **k):
+        x = nt.nodes.new('ShaderNode'+t); [setattr(x, a, v) for a, v in k.items()]
+        for i, v in ins.items(): nt.links.new(v, x.inputs[i]) if isinstance(v, bpy.types.NodeSocket) else setattr(x.inputs[i], 'default_value', v)
+        return x
+    lp = n('LightPath'); c = n('TexCoord'); ch = n('TexChecker', {'Vector': c.outputs['Generated'], 'Color1': (.9, .5, .3, 1), 'Color2': (.2, .3, .7, 1), 'Scale': 6.}).outputs[0]; dim = n('VectorMath', {0: sky.outputs[0], 3: .08}, operation='SCALE').outputs[0]
+    for out, col in (('Is Diffuse Ray', dim), ('Is Glossy Ray', (.15, .7, .3, 1)), ('Is Transmission Ray', (.8, .2, .7, 1)), ('Is Camera Ray', ch)): dim = n('MixRGB', {0: lp.outputs[out], 1: dim, 2: col}).outputs[0]
+    nt.links.new(dim, bg.inputs[0])
+    for i, (nm, sh) in enumerate((('white', lambda q: q.n('BsdfDiffuse', {'Color': (.7, .7, .7, 1)})), ('mirror', lambda q: q.n('BsdfAnisotropic', {'Color': (.9, .9, .9, 1), 'Roughness': 0.})), ('brushed', lambda q: q.n('BsdfAnisotropic', {'Color': (.9, .9, .9, 1), 'Roughness': .3})), ('glass', lambda q: q.n('BsdfGlass', {'Color': (1, 1, 1, 1), 'Roughness': 0.})), ('paper', lambda q: q.n('BsdfTranslucent', {'Color': (.7, .7, .7, 1)})))): q = M(nm); ball(s, nm, (i*1.15-2.3, -.3, .5), q.end(sh(q).outputs[0]), .5)
+    q = M('veil'); obj(s, 'veil', prim('plane', size=1.2), (0, 1.8, 1.6), (math.pi/2, 0, 0), mat=q.end(q.n('MixShader', {0: .4, 1: q.n('BsdfTransparent').outputs[0], 2: q.n('BsdfDiffuse', {'Color': (.8, .4, .2, 1)}).outputs[0]}).outputs[0])); return [1]
+S = dict(world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

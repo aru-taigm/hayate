@@ -233,6 +233,7 @@ uint attr_comps(uint slot) { StructuredBuffer<uint2> t = ResourceDescriptorHeap[
 float hy_attr_f(ShadeCtx c, uint slot, float2 bary) { float4 v = stream_interp(slot, bary); if (attr_comps(slot) >= 3u) { precise float m = (v.x + v.y + v.z) * (1.0f / 3.0f); v.x = m; } return avg3(v.x); }
 float3 hy_attr3(ShadeCtx c, uint slot, float2 bary) { float4 v = stream_interp(slot, bary); return attr_comps(slot) == 1u ? v.xxx : v.xyz; }
 float4 hy_attr4(ShadeCtx c, uint slot, float2 bary) { return stream_interp(slot, bary); }
+float4 hy_inst_attr(ShadeCtx c, uint slot) { StructuredBuffer<float4> b = ResourceDescriptorHeap[H_INSTATTR]; return b[c.inst * F.ninstattr + slot]; }
 float2 hy_uv(ShadeCtx c, uint slot, float2 bary) { return stream_interp(g_nattr + slot, bary).xy; }
 float4 hy_tangent(ShadeCtx c, uint slot) {
   StructuredBuffer<uint2> t = ResourceDescriptorHeap[H_STREAM]; uint2 s = t[g_streams + g_nattr + g_nuv + slot];

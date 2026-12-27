@@ -19,6 +19,7 @@ struct Mesh {
 struct Camera { std::vector<float> steps; float vp[4], clip[2], focus, aperture, rotation, ratio; int blades; float center[12]; };
 struct FrameData {
   int frame = 0; Json j; std::unique_ptr<MappedFile> bin; std::string base; Camera cam; u32 ninst = 0; struct Dyn { u32 mesh; const u8 *pos, *nrm, *dnrm = nullptr; std::vector<std::pair<std::string, const u8 *>> tan; std::unique_ptr<Moved> moved; std::vector<std::pair<const u8 *, const u8 *>> steps; };   // steps: positions and normals over the shutter, empty if the mesh keeps its shape
+  const u8 *instattr = nullptr;   // float4 [instances][Scene::ninstattr]
   struct Mover { u32 inst, steps; const float *tfm; }; std::vector<Mover> movers;   // instances whose transform changes while the shutter is open
   std::vector<Dyn> dyn; std::vector<float> values; std::vector<LampRec> lamps; double t_load = 0;
 };
@@ -26,7 +27,8 @@ void motion_inputs(D3D12_RAYTRACING_GEOMETRY_DESC &g, D3D12_BUILD_RAYTRACING_ACC
 double inst_record(const u8 *q, InstRec &r); void frame_camera(FrameCB &c, const Camera &cam);
 struct Scene {
   Options &o; Json j; std::vector<Material> mats; struct Group { std::string file; std::vector<int> mats; bool shared = false, cached = false, emissive = false, bevel = false, rt = false; int table = 0; }; std::vector<Group> groups; std::vector<Mesh> meshes; std::map<std::string, std::vector<float>> fixed_rgb; struct Value { std::string key; float def; }; std::vector<Value> values;
-  std::vector<Buffer> geo, blas_heaps; std::vector<Com<ID3D12Resource>> textures; Buffer img_info, env_cdf, bind, stream, matflag, mesh_buf, sobol, filter; Com<ID3D12Resource> env_tex, env_hor; std::vector<MeshRec> mesh_rec;
+  std::vector<Buffer> geo, blas_heaps; std::vector<Com<ID3D12Resource>> textures; Buffer img_info, env_cdf, bind, stream, matflag, mesh_buf, sobol, filter; Com<ID3D12Resource> env_tex, env_hor; std::vector<Com<ID3D12Resource>> sky_tex; Buffer skies; std::vector<MeshRec> mesh_rec;
+  u32 ninstattr = 0;   // Attribute nodes of the types object, instancer and view layer: values per instance
   FrameCB cb{}; bool has_lamps = false, has_semi = false, has_cut = false, need_noomm = false, rayvis = false; std::string mat_dir; u64 mem_geo = 0, mem_tex = 0, mem_blas = 0, mem_omm = 0; u64 tris = 0;
   Buffer dyn_scratch, tlas_scratch, tlas, tlas_noomm, local_tlas, local_desc; u64 tlas_size = 0; u32 max_inst = 0; std::vector<u32> local_list; u64 local_rs = 0, local_ss = 0;
   std::vector<std::string> common_defs(bool frame = true); bool motion = false; Buffer box_blas; std::vector<D3D12_RAYTRACING_INSTANCE_DESC> local_de; void build_motion(); const u32 *index_of(u32 mesh);

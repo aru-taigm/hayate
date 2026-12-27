@@ -8,6 +8,16 @@
 #if HY_LAMPS
 #include "lamps.hlsli"
 #endif
+// Kinds of rays in the order of KINDS in hayate_world.py
+uint sky_kind(uint vis, uint fl) {
+  if (vis & HY_VIS_CAMERA) return 1u;
+  if (vis & HY_VIS_DIFFUSE) return fl & PF_REFLECT ? 2u : 3u;
+  return (fl & PF_REFLECT ? 4u : 6u) + (fl & PF_SINGULAR ? 1u : 0u);
+}
+float3 sky_map(SkyRec s, float3 d) {
+  if (s.hor) { float el = asin_p(clamp(d.z, -1.0f, 1.0f)); if (el > F.hor_min && el < F.hor_max) { Texture2D<float4> h = ResourceDescriptorHeap[s.hor]; return h.SampleLevel(S_env, float2(dir_to_equirect(d).x, (el - F.hor_min) / (F.hor_max - F.hor_min)), 0).rgb; } }
+  if (!s.tex) return 0; Texture2D<float4> t = ResourceDescriptorHeap[s.tex]; return t.SampleLevel(S_env, dir_to_equirect(d), 0).rgb;
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= P.b) return;
@@ -19,8 +29,13 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_LAMPS
   if (F.light_flags & 16u) pick = float(p.goal >> 24) / 255.0f;
 #endif
-  if (F.light_flags & 1u) L += env_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D) * F.env_mis * pick));
-  if (in_sun(D)) L += sun_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
+  if (F.light_flags & 32u) {
+    StructuredBuffer<SkyRec> sk = ResourceDescriptorHeap[H_WORLDS]; SkyRec r = sk[sky_kind((p.b1 >> 8) & 255u, fl)];
+    L += sky_map(r, D) * (skip || !(F.light_flags & 1u) ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D) * F.env_mis * pick));
+    if (in_sun(D) && any(sun_radiance(D) + r.sun_bottom + r.sun_top > 0.0f)) L += sun_disc(D, r.sun_bottom, r.sun_top) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
+  }
+  else if (F.light_flags & 1u) L += env_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D) * F.env_mis * pick));
+  if (!(F.light_flags & 32u) && in_sun(D)) L += sun_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
 #if HY_LAMPS
   if (F.nlamp) L += lamps_in_sky(ray[slot * 2].xyz, D, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, skip);
 #endif

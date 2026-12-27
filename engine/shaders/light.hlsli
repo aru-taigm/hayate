@@ -41,15 +41,16 @@ float3 env_radiance_uv(float2 uv) {      // env_radiance(equirect_to_dir(uv)) wi
   Texture2D<float4> t = ResourceDescriptorHeap[H_ENV]; return t.SampleLevel(S_env, uv, 0).rgb;
 }
 // Sun disc as svm/sky.h: vertical gradient and limb darkening. d must be inside the cone.
-float3 sun_radiance(float3 d) {
+float3 sun_disc(float3 d, float3 bottom, float3 top) {
   float ang = 2.0f * asin_p(min(0.5f * length(d - F.sun_dir), 1.0f));
   if (ang >= F.sun_radius) return 0;
   float elev = asin_p(clamp(d.z, -1.0f, 1.0f));
   if (elev <= F.sun_horizon) return 0;
   float sun_elev = asin_p(clamp(F.sun_dir.z, -1.0f, 1.0f));
   float y = saturate((elev - sun_elev) / (2.0f * F.sun_radius) + 0.5f), q = ang / F.sun_radius;
-  return lerp(F.sun_bottom, F.sun_top, y) * (1.0f - F.sun_limb * (1.0f - sqrt(max(1.0f - q * q, 0.0f))));
+  return lerp(bottom, top, y) * (1.0f - F.sun_limb * (1.0f - sqrt(max(1.0f - q * q, 0.0f))));
 }
+float3 sun_radiance(float3 d) { return sun_disc(d, F.sun_bottom, F.sun_top); }
 bool in_sun(float3 d) { return (F.light_flags & 2u) && 2.0f * asin_p(min(0.5f * length(d - F.sun_dir), 1.0f)) < F.sun_radius; }
 float3 sun_sample(float2 u) {   // uniform in the cone
   float c = 1.0f - u.x * F.sun_one_minus_cos, s = sqrt(max(u.x * F.sun_one_minus_cos * (2.0f - u.x * F.sun_one_minus_cos), 0.0f)), p = HY_2PI * u.y;

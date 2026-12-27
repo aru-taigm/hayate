@@ -58,19 +58,49 @@ def measure_sun(st, node):
     if D[out].max() > D.max()*1e-4: raise RuntimeError('sun: light outside the expected disc, direction or size is wrong')
     k = (a < R*.985) & (el > hor+R*.02)
     if k.sum() < 50: return None, off
+    if not D.max() > 0: return dict(dir=d.tolist(), angular_radius=R, radiance_bottom=[0, 0, 0], radiance_top=[0, 0, 0], radiance_rgb_center=[0, 0, 0], limb=.6, horizon=hor, fit_error=0, irradiance_normal=[0, 0, 0]), off      # this kind of ray does not see it
     y = (el-es)/(2*R)+.5; l = 1-.6*(1-np.sqrt(1-(a[k]/R)**2)); A = np.c_[l*(1-y[k]), l*y[k]]; X, *_ = np.linalg.lstsq(A, D[k], rcond=None); res = float(np.abs(A@X-D[k]).max()/D.max())
     if res > 5e-3: raise RuntimeError(f'sun: the measured disc does not follow the formula (largest error {res:.3g} of the peak)')
     sun = dict(dir=d.tolist(), angular_radius=R, radiance_bottom=X[0].tolist(), radiance_top=X[1].tolist(), radiance_rgb_center=X.mean(0).tolist(), limb=.6, horizon=hor, fit_error=res)
     r = (np.arange(400)+.5)/400*R; w = 2*math.pi*np.sin(r)*np.cos(r)*R/400*(1-.6*(1-np.sqrt(1-(r/R)**2))); sun['irradiance_normal'] = (X.mean(0)*w.sum()).tolist(); return sun, off
 
+# What Light Path says to the world, per kind of ray. The first is light sampling (Cycles asks without any flag), the others are rays that leave the scene; miss.hlsl computes the same numbers.
+KINDS = [set(), {'Camera'}, {'Diffuse', 'Reflection'}, {'Diffuse', 'Transmission'}, {'Glossy', 'Reflection'}, {'Glossy', 'Reflection', 'Singular'}, {'Glossy', 'Transmission'}, {'Glossy', 'Transmission', 'Singular'}]
+def ray_kinds(tree, live):
+    """Outputs of Light Path nodes that the world uses."""
+    S = {l[1] for l in tree['links'] if live.get(l[0]) == 'LIGHT_PATH'}; bad = sorted(x for x in S if not (x.startswith('Is ') and x.endswith(' Ray')))
+    if bad: raise H.Unsupported(f'world: Light Path output {bad}')
+    return sorted({x[3:-4] for x in S})
+def settle(tree, kind, groups):
+    """Replaces the Light Path nodes of a copied tree by constants."""
+    for n in list(tree.nodes):
+        if n.type == 'GROUP' and n.node_tree:
+            k = n.node_tree
+            if k.name not in groups: c = groups[k.name] = k.copy(); groups[c.name] = c; settle(c, kind, groups)
+            n.node_tree = groups[k.name]
+        if n.type != 'LIGHT_PATH': continue
+        for s in n.outputs:
+            for l in list(s.links): v = tree.nodes.new('ShaderNodeValue'); v.outputs[0].default_value = float(s.name[3:-4] in kind); tree.links.new(v.outputs[0], l.to_socket)
+
 def export(ex, w):
-    """ex: hayate_export.Exporter. Returns scene.json's world."""
+    """ex: hayate_export.Exporter. Returns scene.json's world. rays: number of the map (0: this one, else maps[i-1]) for every kind of ray, when they differ."""
+    if w is None or not w.node_tree: return bake(ex, w, None, '')
+    t = H.Tree(w.node_tree, H.out_world, 'world', None); used = ray_kinds(t.tree, {n['name']: n['type'] for n in t.tree['nodes']}); hide = not w.cycles_visibility.camera
+    if not used and not hide: return bake(ex, w, None, '')
+    keys = [tuple(x in k for x in used) for k in KINDS]; keys[1] = None if hide else keys[1]; first = list(dict.fromkeys(keys)); r = bake(ex, w, KINDS[0], ''); r['maps'] = []
+    for i, k in enumerate(first[1:], 1): r['maps'].append(dict(env=None, sun=None) if k is None else {a: b for a, b in bake(ex, w, KINDS[keys.index(k)], f'_{i}').items() if a in ('env', 'env_horizon', 'sun', 'check')})
+    r['rays'] = [first.index(k) for k in keys]; return r
+
+def bake(ex, w, kind, tag):
+    """One map: the world as the given kind of ray sees it."""
     ex.world_tree = None
     if w is None: return dict(tree=dict(nodes=[], links=[]), env=None, sun=None, color=[0, 0, 0])
-    t = H.Tree(w.node_tree, H.out_world, 'world', None); ex.world_tree = t; bad = [n['type'] for n in t.tree['nodes'] if n['type'] in ('LIGHT_PATH', 'CAMERA', 'SCRIPT', 'AMBIENT_OCCLUSION')]
+    t = H.Tree(w.node_tree, H.out_world, 'world', None); ex.world_tree = t; bad = [n['type'] for n in t.tree['nodes'] if n['type'] in ('CAMERA', 'SCRIPT', 'AMBIENT_OCCLUSION')]
     if bad: raise H.Unsupported(f'world: {bad} (the environment must only depend on the direction)')
     if t.active and t.active.inputs['Volume'].is_linked: raise H.Unsupported('world volume')
-    W = w.copy(); st = Stage(W, os.path.join(ex.out, '_world.exr')); live = {n['name'] for n in t.tree['nodes']}; sky = [n for n in W.node_tree.nodes if n.type == 'TEX_SKY' and n.name in live and n.sky_type in ('SINGLE_SCATTERING', 'MULTIPLE_SCATTERING') and n.sun_disc]
+    W = w.copy(); W.cycles_visibility.camera = True; groups = {}
+    if kind is not None: settle(W.node_tree, kind, groups)
+    st = Stage(W, os.path.join(ex.out, '_world.exr')); live = {n['name'] for n in t.tree['nodes']}; sky = [n for n in W.node_tree.nodes if n.type == 'TEX_SKY' and n.name in live and n.sky_type in ('SINGLE_SCATTERING', 'MULTIPLE_SCATTERING') and n.sun_disc]
     if any(n['type'] == 'TEX_SKY' and '/' in n['name'] and n['props'].get('sun_disc') for n in t.tree['nodes']): raise H.Unsupported('world: sky with a sun disc inside a node group')
     if len(sky) > 1: raise H.Unsupported('world: more than one sun disc')
     sun = None
@@ -78,12 +108,13 @@ def export(ex, w):
         if sky:
             if any(l.is_valid for l in sky[0].inputs[0].links): raise H.Unsupported('world: the Sky vector is linked')
             sun, _ = measure_sun(st, sky[0]); sky[0].sun_disc = False
-        N = ex.a.env_width; env = st.pano(N, N//2); env.astype('<f4').tofile(os.path.join(ex.out, 'env.bin')); r = dict(tree=t.tree, env=dict(file='env.bin', w=N, h=N//2), sun=sun)
+        N = ex.a.env_width; env = st.pano(N, N//2); env.astype('<f4').tofile(os.path.join(ex.out, f'env{tag}.bin')); r = dict(tree=t.tree, env=dict(file=f'env{tag}.bin', w=N, h=N//2), sun=sun)
         if any(n['type'] == 'TEX_SKY' for n in t.tree['nodes']):                 # the sky changes fast next to the horizon
-            la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, 'env_horizon.bin')); r['env_horizon'] = dict(file='env_horizon.bin', w=4096, h=512, elev_min=-la, elev_max=la)
+            la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, f'env_horizon{tag}.bin')); r['env_horizon'] = dict(file=f'env_horizon{tag}.bin', w=4096, h=512, elev_min=-la, elev_max=la)
         r['sampled'] = getattr(w.cycles, 'sampling_method', 'AUTOMATIC') != 'NONE'
         if not ex.a.no_world_check: r['check'] = check(st, env, sun, sky[0] if sky else None)
-    finally: st.close(); bpy.data.worlds.remove(W)
+    finally:
+        st.close(); bpy.data.worlds.remove(W); [bpy.data.node_groups.remove(g) for g in {x.as_pointer(): x for x in groups.values()}.values()]
     return r
 
 def check(st, env, sun, node):

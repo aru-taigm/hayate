@@ -722,7 +722,11 @@ class Mat:
         return self.mk('v', 'hy_attr3(c, %du, {0})' % i, b, cost=20, reads=('attr',)), 'c' if s == 'Color' else 'v'
 
     def n_ATTRIBUTE(self, n, p, s, var):
-        if p.get('attribute_type', 'GEOMETRY') != 'GEOMETRY': self.bad(n, f'attribute type {p["attribute_type"]}')
+        if p.get('attribute_type', 'GEOMETRY') != 'GEOMETRY' and p['attribute_name']:            # one value per instance
+            if 'instance_slot' not in p: self.bad(n, f'attribute type {p["attribute_type"]}')
+            q = self.mk('q', 'hy_inst_attr(c, %du)' % p['instance_slot'], cost=8)
+            if s in ('Fac', 'Alpha'): return self.mk('f', '{0}.w' if s == 'Alpha' else 'hy_average({0}.xyz)', q, cost=1), 'f'
+            return self.mk('v', '{0}.xyz', q, cost=0), 'c' if s == 'Color' else 'v'
         if not p['attribute_name']: return (self.c(0), 'f') if s in ('Fac', 'Alpha') else (self.c([0, 0, 0]), 'c' if s == 'Color' else 'v')
         return self.any_attr(n, p['attribute_name'], s, var)
 

@@ -11,7 +11,8 @@ HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE);
 spp = int(A[A.index('--spp')+1]) if '--spp' in A else 256; warp = '--warp' in A
 REF = {}
 for p in sorted(glob.glob(os.path.join(HERE, 'scenes', 'ref_*_*.exr'))): m = re.match(r'ref_(\w+)_(\d+)\.exr', os.path.basename(p)); REF.setdefault(m[1], []).append(int(m[2]))
-names = [a for a in A if a in REF] or list(REF)
+ask = [a for i, a in enumerate(A) if a[0] != '-' and A[i-1:i] != ['--spp']]; names = ask or list(REF)
+if set(ask)-set(REF): sys.exit(f'no reference for {sorted(set(ask)-set(REF))}: run tests/scenes/make_scenes.py first')
 if not names: sys.exit('no references: run tests/scenes/make_scenes.py first')
 
 

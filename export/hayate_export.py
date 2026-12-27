@@ -188,6 +188,31 @@ def out_world(nt): return nt.get_output_node('CYCLES')
 
 PROC = {'TEX_NOISE', 'TEX_VORONOI', 'TEX_WAVE', 'TEX_MAGIC', 'TEX_CHECKER', 'TEX_BRICK', 'TEX_GRADIENT', 'TEX_GABOR'}      # unlinked Vector -> Generated
 
+def id_value(x, name):
+    """A property as Cycles reads it for an Attribute node: RGBA, or None."""
+    try: v = x[name] if name in x.keys() else x.path_resolve(name)
+    except (ValueError, TypeError, KeyError, AttributeError): return None
+    if isinstance(v, (bool, int, float)): return (v, v, v, 1)
+    try: v = [float(q) for q in v] if not isinstance(v, (str, bytes, dict)) else []
+    except (ValueError, TypeError): return None
+    return {1: v*4, 2: v+[0, 1], 3: v+[1], 4: v}.get(len(v))
+
+def attr_rgba(a, n):
+    """A named attribute as Blender converts it to a colour."""
+    q = {'FLOAT': ('value', 1), 'INT': ('value', 1), 'INT8': ('value', 1), 'BOOLEAN': ('value', 1), 'FLOAT2': ('vector', 2), 'INT16_2D': ('value', 2), 'INT32_2D': ('value', 2), 'FLOAT_VECTOR': ('vector', 3), 'FLOAT_COLOR': ('color', 4), 'BYTE_COLOR': ('color', 4)}.get(a.data_type)
+    if q is None: raise Unsupported(f'attribute {a.name} of type {a.data_type} on instances')
+    v = np.empty(n*q[1], {'INT': 'i4', 'INT8': 'i4', 'BOOLEAN': bool, 'INT16_2D': 'i4', 'INT32_2D': 'i4'}.get(a.data_type, 'f4')); a.data.foreach_get(q[0], v); v = v.reshape(n, q[1]).astype('f4'); R = np.zeros((n, 4), 'f4'); R[:, 3] = 1; R[:, :3 if q[1] == 1 else q[1]] = v; return R
+
+def has_name(x, name):
+    if x.type not in ('MESH', 'CURVES', 'CURVE', 'POINTCLOUD', 'FONT'): return False
+    g = [x.evaluated_geometry()]
+    while g:
+        y = g.pop(); pc = y.instances_pointcloud()
+        if pc is not None and len(pc.points): 
+            if name in pc.attributes: return True
+            g += [r for r in y.instance_references() if type(r).__name__ == 'GeometrySet']
+    return False
+
 def needs(tree, name):
     """Streams a material reads."""
     S = set(); used = {}; linked = {(l[2], l[3]) for l in tree['links']}
@@ -195,8 +220,7 @@ def needs(tree, name):
     for n in tree['nodes']:
         t, p, u, k = n['type'], n['props'], used.get(n['name'], set()), n['name']
         if t == 'ATTRIBUTE':
-            if p.get('attribute_type', 'GEOMETRY') != 'GEOMETRY': raise Unsupported(f'{name}/{k}: attribute type {p.get("attribute_type")}')
-            if p['attribute_name']: S.add('attr:'+p['attribute_name'])
+            if p['attribute_name'] and p.get('attribute_type', 'GEOMETRY') == 'GEOMETRY': S.add('attr:'+p['attribute_name'])
         elif t == 'VERTEX_COLOR': S.add('attr:'+p['layer_name'])
         elif t == 'UVMAP':
             if p.get('from_instancer'): raise Unsupported(f'{name}/{k}: UV from instancer')
@@ -425,7 +449,7 @@ class Exporter:
         w = s.world
         if w:
             v = w.cycles_visibility
-            if not all((v.camera, v.diffuse, v.glossy, v.transmission, v.scatter)): bad.append('world ray visibility')
+            if not all((v.diffuse, v.glossy, v.transmission, v.scatter)): bad.append('world ray visibility')
         if bad: raise Unsupported('scene settings: '+', '.join(bad))
         o.has_lamps = any(x.type == 'LIGHT' and (not x.hide_render or x.animation_data) for x in bpy.data.objects)
 
@@ -503,6 +527,11 @@ class Exporter:
             if out.inputs['Volume'].is_linked: raise Unsupported(f'material {m.name}: Volume output')
         c = props(m.cycles); d = dict(name=m.name, tree=t.tree, transparent_shadow=m.use_transparent_shadow, cycles=c)
         if out and out.inputs['Displacement'].is_linked: d['displacement'] = m.displacement_method
+        for x in t.tree['nodes']:                                            # one value per instance: number of its column in the frame's table
+            q = x['props']; y = (q.get('attribute_type', 'GEOMETRY'), q.get('attribute_name'))
+            if x['type'] == 'ATTRIBUTE' and y[0] != 'GEOMETRY' and y[1]:
+                if d.get('displacement', 'BUMP') != 'BUMP': raise Unsupported(f'{m.name}/{x["name"]}: attribute type {y[0]} with displacement')
+                y in o.inst_attrs or o.inst_attrs.append(y); q['instance_slot'] = o.inst_attrs.index(y)
         o.mat_i[k] = o.mat_i[m.as_pointer()] = len(o.mats); o.mats.append(d); o.trees.append(t); d['_needs'] = needs(t.tree, m.name); d['_moves'] = moves(t, animated(m.node_tree)) if d.get('displacement', 'BUMP') != 'BUMP' else None; return o.mat_i[k]
 
     # ------------------------------------------------ instances
@@ -533,7 +562,7 @@ class Exporter:
             live[g] = o.live(g, ob)
         o.lamp_list = [(x, np.array(x.evaluated_get(o.dg).matrix_world)[:3], False) for x in q['lamps']]
         return R, mi, q['keys'], live
-    who = {}; motion = False
+    who = {}; motion = False; inst_attrs = []
     def scan(o, hidden=False):
         """Instances of the current frame -> record array, mesh datablock per package mesh. hidden: also what is hidden now but animated (may appear later)."""
         st = o.object_state(); F = None if hidden else o.scan_fast(st)
@@ -553,7 +582,7 @@ class Exporter:
             elif k in o.flex and not hidden and ob.hide_render: continue
             c = cache.get(k)
             if c is None or c[2]:                                            # c[2]: data can be re-created every frame
-                nm = o.names[k] = ob.name; o.who[k] = (ob.original, i.parent.original if inst else None)
+                nm = o.names[k] = ob.name; o.who[k] = (ob.original, i.parent.original if inst else None, i.particle_system.settings.original if inst and i.particle_system else None)
                 if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); continue
                 if ty not in ('MESH', 'META'):
                     raise Unsupported(f'object {nm}: type {ty}')
@@ -779,7 +808,7 @@ class Exporter:
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
         ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
-        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
+        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world
@@ -827,10 +856,68 @@ class Exporter:
         if bad and r.use_motion_blur: raise Unsupported(f'{len(bad)} objects move inside the shutter (with a hook only the camera may): {bad[:8]}. --allow-object-motion exports them without their own blur')
         o.checked.clear(); log(f'object motion check {time.time()-t:.1f}s')
 
+    # ------------------------------------------------ attributes of objects and instances
+    def instance_attributes(o, keys):
+        """Attribute nodes of the types Object, Instancer and View Layer: float4 [instances][names], looked up in Cycles' order (0 when nothing has the name)."""
+        A = np.zeros((len(keys), len(o.inst_attrs), 4), 'f4'); memo = {}
+        def of(x, name):                                                     # custom property, else a property of Blender's own
+            k = (x.as_pointer(), name)
+            if k not in memo: memo[k] = id_value(x, name)
+            return memo[k]
+        def first(L, name): return next((v for v in (of(x, name) for x in L if x) if v is not None), None)
+        rows = {}; [rows.setdefault((k[0], k[1]) if isinstance(k, tuple) else (k, None), []).append(j) for j, k in enumerate(keys)]; ev = lambda x: x and x.evaluated_get(o.dg)
+        for c, (kind, name) in enumerate(o.inst_attrs):
+            if kind == 'VIEW_LAYER': v = first((bpy.context.view_layer, o.s, o.s.world), name); A[:, c] = 0 if v is None else v; continue
+            for (_, p), J in rows.items():
+                a, b, ps = o.who[keys[J[0]]]; a = ev(a); own = (a, a.data); J = np.array(J)
+                if kind == 'OBJECT' or p is None: v = first(own, name); A[J, c] = 0 if v is None else v; continue
+                v = first((ps,), name)
+                if v is None:
+                    G = o.instancer_values(ev(b), a, name, [keys[j][2] for j in J])
+                    v = first((ev(b),)+own, name); v = (0, 0, 0, 0) if v is None else v
+                    if G is not None: A[J, c] = np.where(np.isnan(G[:, :1]), np.array(v, 'f4'), G); continue
+                A[J, c] = v
+        return A
+    def instancer_values(o, p, a, name, pid):
+        """The attribute on the instances of geometry nodes, innermost level first. pid: persistent ids, one number per level, innermost first."""
+        END = 2147483647; pid = [[x for x in q if x != END] for q in pid]
+        def level(g, L):
+            """Values [n, 4] or None. L: ids of the levels from here inwards, reversed (outermost last)."""
+            pc = g.instances_pointcloud() if g else None
+            if pc is None or not len(pc.points): return None
+            n = len(pc.points); t = pc.attributes.get('id'); i = np.array([q[-1] for q in L], 'i8')
+            if t is not None:
+                ids = np.empty(n, 'i4'); t.data.foreach_get('value', ids); s = np.argsort(ids, kind='stable'); at = np.searchsorted(ids[s], i); at = s[np.minimum(at, n-1)]; w = ids[at] != i
+                if w.any() or len(np.unique(ids)) != n:                      # Blender gave copies with the same id new numbers: only the order tells
+                    if len(L) != n or len(set(map(tuple, L))) != n: raise Unsupported(f'{p.name}: attribute {name} of instances that share an id')
+                    at = np.arange(n)
+            else: at = i
+            if at.min(initial=0) < 0 or at.max(initial=0) >= n: raise Unsupported(f'{p.name}: attribute {name}: order of the instances')
+            q = pc.attributes.get(name); R = None if q is None else attr_rgba(q, n)[at]; refs = g.instance_references(); ri = np.zeros(n, 'i4'); t = pc.attributes.get('.reference_index'); t is not None and t.data.foreach_get('value', ri)
+            for k in np.unique(ri[at]):                                      # instances inside the instances
+                r = refs[k]; w = np.flatnonzero(ri[at] == k); M = [L[x][:-1] for x in w]
+                if type(r).__name__ == 'GeometrySet':
+                    z = r.instances_pointcloud()
+                    if z is None or not len(z.points): continue
+                    comps = any(x is not None for x in (r.mesh, r.curves, r.pointcloud, r.volume, r.grease_pencil)); d = [x for x, m in enumerate(M) if len(m) > (1 if comps else 0)]
+                    I = level(r, [M[x][:-1] if comps else M[x] for x in d]) if d else None
+                    if I is not None: R = np.full((len(L), 4), np.nan, 'f4') if R is None else R; has = ~np.isnan(I[:, 0]); R[w[d][has]] = I[has]
+                elif r is not None and any(len(m) > (0 if type(r).__name__ == 'Object' else 1) for m in M) and any(has_name(x.evaluated_get(o.dg), name) for x in ([r] if type(r).__name__ == 'Object' else r.all_objects)): raise Unsupported(f'{p.name}: attribute {name} of instances inside instanced objects')
+            return R
+        g = lambda x: x.evaluated_geometry() if x.type in ('MESH', 'CURVES', 'CURVE', 'POINTCLOUD', 'FONT', 'VOLUME', 'GREASEPENCIL') else None
+        if p.instance_type == 'NONE' or p == a: return level(g(p), pid)
+        if a.original != p.original and has_name(a, name):                   # an object with such instances inside a collection
+            d = [j for j, q in enumerate(pid) if len(q) > 1]; R = np.full((len(pid), 4), np.nan, 'f4')
+            if d: R[d] = level(g(a), [pid[j][:-1] for j in d])
+            return R
+        c = p.instance_collection if p.instance_type == 'COLLECTION' else None
+        if c and any(has_name(x.evaluated_get(o.dg), name) for x in c.all_objects): raise Unsupported(f'{p.name}: attribute {name} of instances inside an instanced collection')
+        return None
+
     def blurs(o): return o.s.render.use_motion_blur and not o.hook and not o.a.allow_object_motion
     def motion_steps(o, k):
         """Steps over the shutter of an object as Cycles takes them (0: no blur), and whether its shape is blurred too. An instancer can switch both off."""
-        a, b = o.who[k]; q = [x.cycles for x in (a, b) if x]
+        a, b = o.who[k][:2]; q = [x.cycles for x in (a, b) if x]
         return (2**max(1, *[c.motion_steps for c in q])+1 if all(c.use_motion_blur for c in q) else 0), all(c.use_deform_motion for c in q)
     def step_to(o, f, sub):
         """Goes to a time between two frames. False if nothing that is drawn was touched on the way there (Blender lists what it evaluated again)."""
@@ -953,6 +1040,7 @@ class Exporter:
         J = dict(frame=f, bin=f'{f:04d}.bin', cam=cam, instances=dict(offset=0, count=len(R), stride=INST.itemsize), dynamic=out, values=V)
         if o.has_lamps: J['lamps'] = lamps
         if moving: J['motion'] = moving
+        if o.inst_attrs: J['instance_attrs'] = off; bufs.append(o.instance_attributes(keys)[ok])
         o.writer = threading.Thread(target=o.write_frame, args=(f, bufs, J, jobs)); o.writer.start(); o.written.append(f); o.flip ^= 1
         o.T['total'] = time.perf_counter()-T1-wait; o.T['MB'] = sum(a.nbytes for a in bufs)/1e6; o.frame_log.append((f, dict(o.T))); log(f'frame {f}: '+'  '.join(f'{k} {v:.3f}' for k, v in o.T.items()))
     def write_frame(o, f, bufs, J, jobs):

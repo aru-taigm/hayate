@@ -13,10 +13,10 @@ const u32 *Scene::index_of(u32 mesh) { auto &d = j["meshes"][mesh]["streams"]["i
 std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps) d.push_back("HY_LAMPS=1"); if (motion && frame) d.push_back("HY_MOTION=1"); return d; }
 
 void Scene::load() {
-  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
+  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); if (j.has("instance_attrs")) ninstattr = (u32)j["instance_attrs"].size(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
   load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
   // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
-  { bool differ = rayvis; if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
+  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
   displace_static(); double t1 = now();
   build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
@@ -27,7 +27,7 @@ void Scene::scan_cutout(Material &m, size_t i) {
   static std::string t; if (t.empty()) t = read_text(mat_dir + "/cutout.hlsli"); size_t a = t.find(fmt("bool hy_cutout_%zu(ShadeCtx c)", i)); if (a == t.npos) fail("cutout.hlsli has no function for material %s", m.name.c_str()); size_t e = t.find("\n}", a); std::string b = t.substr(a, e - a);
   m.cut_static = true; for (size_t p = b.find('{'); p < b.size(); p++) { auto id = [](char c) { return isalnum((u8)c) || c == '_'; };
     if (b.compare(p, 2, "c.") == 0 && !id(b[p - 1])) { size_t q = p + 2; while (q < b.size() && id(b[q])) q++; std::string n = b.substr(p + 2, q - p - 2); if (n == "island") m.cut_streams.push_back("island"); else if (n != "bary") m.cut_static = false; }
-    if (b.compare(p, 3, "hy_") == 0 && !id(b[p - 1])) { size_t q = p; while (q < b.size() && id(b[q])) q++; std::string n = b.substr(p, q - p); if (b[q] != '(') continue; size_t k; if (n == "hy_value" || n == "hy_normal_os" || n == "hy_world_to_camera") m.cut_static = false; if (n == "hy_tex") m.cut_images.push_back(atoi(&b[q + 1])); if (n == "hy_uv" || n.rfind("hy_attr", 0) == 0) { k = atoi(b.c_str() + b.find(',', q) + 1); auto &v = n == "hy_uv" ? m.uvs : m.attrs; if (k >= v.size()) fail("cutout of %s reads stream %zu", m.name.c_str(), k); if (std::find(m.cut_streams.begin(), m.cut_streams.end(), v[k]) == m.cut_streams.end()) m.cut_streams.push_back(v[k]); } } }
+    if (b.compare(p, 3, "hy_") == 0 && !id(b[p - 1])) { size_t q = p; while (q < b.size() && id(b[q])) q++; std::string n = b.substr(p, q - p); if (b[q] != '(') continue; size_t k; if (n == "hy_inst_attr" || n == "hy_value" || n == "hy_normal_os" || n == "hy_world_to_camera") m.cut_static = false; if (n == "hy_tex") m.cut_images.push_back(atoi(&b[q + 1])); if (n == "hy_uv" || n.rfind("hy_attr", 0) == 0) { k = atoi(b.c_str() + b.find(',', q) + 1); auto &v = n == "hy_uv" ? m.uvs : m.attrs; if (k >= v.size()) fail("cutout of %s reads stream %zu", m.name.c_str(), k); if (std::find(m.cut_streams.begin(), m.cut_streams.end(), v[k]) == m.cut_streams.end()) m.cut_streams.push_back(v[k]); } } }
 }
 void Scene::load_materials() {
   auto &jm = j["materials"]; mats.resize(jm.size()); for (size_t i = 0; i < jm.size(); i++) mats[i].name = jm[i]["name"].str();
@@ -136,8 +136,19 @@ void Scene::load_world() {
     up(p, W, H, env_tex, H_ENV);
     if (w.has("env_horizon")) { auto &z = w["env_horizon"]; u32 a = z["w"].u(), b = z["h"].u(); up((const float *)file(z["file"].str(), 0, u64(a) * b * 12), a, b, env_hor, H_ENVHOR); cb.hor_min = z["elev_min"].f(); cb.hor_max = z["elev_max"].f(); cb.light_flags |= 4; }
     // Cycles does not sample a world of one colour; next to a sun disc in the sky the map gets one sample in five
-    bool plain = true; for (u64 i = 3, n = u64(W) * H * 3; plain && i < n; i++) plain = fabsf(p[i] - p[i % 3]) <= 1e-5f * fabsf(p[i % 3]);
+    bool plain = true; auto even = [&](const float *p, u64 n) { for (u64 i = 3; plain && i < n; i++) plain = fabsf(p[i] - p[i % 3]) <= 1e-5f * fabsf(p[i % 3]); }; even(p, u64(W) * H * 3);
+    if (w.has("rays")) for (auto &m : w["maps"].a) if (m.has("env")) even((const float *)file(m["env"]["file"].str(), 0, u64(W) * H * 12), u64(W) * H * 3);
     cb.env_share = plain || !w.get("sampled", true) ? 0.f : w.has("sun") ? .2f : 1.f;
+    if (w.has("rays")) {   // the world looks different for some kinds of rays: more maps, and which one each kind sees
+      cb.light_flags |= 32; std::vector<SkyRec> sk(1 + w["maps"].size()), of(w["rays"].size()); auto v3 = [](const Json &a) { return hy::float3{a[0].f(), a[1].f(), a[2].f()}; }; u32 slot = H_WORLDTEX;
+      for (size_t i = 0; i < sk.size(); i++) {
+        const Json &m = i ? w["maps"][i - 1] : w; SkyRec &k = sk[i]; k = SkyRec{}; if (m.has("sun")) { k.sun_bottom = v3(m["sun"]["radiance_bottom"]); k.sun_top = v3(m["sun"]["radiance_top"]); }
+        if (!i) { k.tex = H_ENV; k.hor = w.has("env_horizon") ? H_ENVHOR : 0; continue; } if (!m.has("env")) continue;
+        auto add = [&](const char *n) { auto &z = m[n]; u32 a = z["w"].u(), b = z["h"].u(); sky_tex.emplace_back(); up((const float *)file(z["file"].str(), 0, u64(a) * b * 12), a, b, sky_tex.back(), slot); return slot++; };
+        k.tex = add("env"); if (m.has("env_horizon")) k.hor = add("env_horizon");
+      }
+      for (size_t i = 0; i < of.size(); i++) of[i] = sk.at(w["rays"][i].u()); skies = G.buffer(of.size() * sizeof(SkyRec), L"skies", false); G.put(skies, 0, of.data(), of.size() * sizeof(SkyRec)); G.srv_struct(H_WORLDS, skies, sizeof(SkyRec));
+    }
     // importance map: mean luminance per cell times the solid angle
     std::vector<double> c(size_t(cw) * ch, 0); double tot = 0;
     parallel(ch, 4, [&](i64 a, i64 b) { for (i64 y = a; y < b; y++) for (u32 x = 0; x < cw; x++) { u32 x0 = u32(u64(x) * W / cw), x1 = std::max(x0 + 1, u32(u64(x + 1) * W / cw)), y0 = u32(u64(y) * H / ch), y1 = std::max(y0 + 1, u32(u64(y + 1) * H / ch)); double s = 0; for (u32 v = y0; v < y1; v++) for (u32 u = x0; u < x1; u++) { const float *q = p + (u64(v) * W + u) * 3; s += (double)q[0] + q[1] + q[2]; } c[y * cw + x] = s / ((x1 - x0) * (y1 - y0)) * sin(3.14159265358979 * (y + .5) / ch); } });
