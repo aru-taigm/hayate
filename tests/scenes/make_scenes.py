@@ -146,13 +146,83 @@ def lamps_many():
             if i % 16 == 15: bb = nt.nodes.new('ShaderNodeBlackbody'); bb.inputs[0].default_value = 8000; nt.links.new(bb.outputs[0], em.inputs['Color'])
             else: em.inputs['Color'].default_value = (.2, 1, .8, 1)
     return [1]
+def behind():
+    """Flat faces whose bump from displacement tilts the normal far enough to see light from behind the face, and an emitter that is itself hidden."""
+    s = reset(192, 192); cam(s, (0, -40, 0), (0, 0, 0), 100)
+    for j in range(9):
+        a, b = ((-1.7, 0), (-.6, 0), (0, -.6), (0, 0), (.6, 0), (1.7, 0), (0, .6), (0, 1.7), (-1, 1))[j]; q = M(f'd{j}'); co = q.n('TexCoord').outputs['Object']
+        h = q.n('VectorMath', {0: co, 1: (-a, -b, 0)}, operation='DOT_PRODUCT').outputs['Value']; q.nt.links.new(q.n('Displacement', {'Height': h, 'Midlevel': 0., 'Scale': 1.}).outputs[0], q.out.inputs['Displacement']); q.m.displacement_method = 'BUMP'
+        obj(s, f't{j}', prim('plane', size=4.4), ((j % 3-1)*4.4, 0, (j//3-1)*4.4), (math.pi/2, 0, 0), mat=q.end(q.n('BsdfDiffuse', {'Color': (.8, .8, .8, 1)}).outputs[0]))
+    q = M('bit'); m = q.end(q.n('BsdfDiffuse', {'Color': (.5, .1, .05, 1)}).outputs[0]); e = obj(s, 'emitter', prim('plane', size=9), (0, -3, 0), (math.pi/2, 0, 0), mat=m); e.instance_type = 'VERTS'; e.show_instancer_for_render = False
+    o = obj(s, 'bit', prim('cube', size=.8), mat=m); o.parent = e
+    return [1]
 def bigfloor():
     """Two triangles of 800 m and, further right, of 8 km, slightly tilted and off the origin: rays that start on them must not hit them again."""
     s = reset(320, 160); g = M('floor'); f = g.end(g.pbr(Base_Color=(.18, .17, .16, 1), Roughness=.6).outputs[0]); cam(s, (0, -9, 2.2), (0, 0, .7), 24)
     obj(s, 'floor', prim('plane', size=800), mat=f); obj(s, 'slope', prim('plane', size=8000), loc=(3000, 2500, 40), rot=(.013, -.012, .3), mat=f)
     q = M('ball'); me = prim('uv_sphere', radius=1, segments=48, ring_count=24); shade(me, True); obj(s, 'ball', me, (0, 0, 1), mat=q.end(q.pbr(Base_Color=(.5, .3, .2, 1), Roughness=.4).outputs[0]))
     return [1]
-S = dict(bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def coat_sheen():
+    """Coat, sheen, anisotropy, the Metallic node and Beckmann: balls on a floor with a textured coat."""
+    s = reset(320, 240); cam(s, (0, -7.4, 4.6), (0, .1, .35), 42)
+    def noise(q, scale, lo=0., hi=1.):
+        t = q.n('TexNoise', {'Vector': q.n('NewGeometry').outputs['Position'], 'Scale': scale, 'Detail': 2.}); r = q.n('MapRange', {'Value': t.outputs['Fac'], 'From Min': .4, 'From Max': .6, 'To Min': lo, 'To Max': hi}); return r.outputs[0]
+    def bump(q, scale, d): return q.n('Bump', {'Height': noise(q, scale), 'Distance': d}).outputs[0]
+    g = M('ground'); obj(s, 'plane', prim('plane', size=30), mat=g.end(g.pbr(Base_Color=(.3, .28, .26, 1), Roughness=.7, Coat_Weight=noise(g, 1.3), Coat_Roughness=noise(g, 2.1, .02, .4)).outputs[0]))
+    node = lambda t, ins, **k: lambda q: q.n(t, {a: (v(q) if callable(v) else v) for a, v in ins.items()}, **k)
+    pbr = lambda **k: node('BsdfPrincipled', {a.replace('_', ' '): v for a, v in k.items()})
+    E = dict(Emission_Color=(.2, .5, .9, 1), Emission_Strength=.5)
+    around_z = lambda q: q.n('VectorMath', {0: q.n('NewGeometry').outputs['Normal'], 1: (.3, 0, 1)}, operation='CROSS_PRODUCT').outputs[0]
+    balls = (
+        pbr(Base_Color=(.5, .03, .02, 1), Roughness=.5, Metallic=.5, Coat_Weight=1., Coat_Roughness=.05),
+        pbr(Base_Color=(.8, .6, .3, 1), Roughness=.4, Metallic=1., Coat_Weight=1., Coat_Roughness=.2, Coat_IOR=2., Coat_Tint=(.4, .8, .6, 1)),
+        pbr(Base_Color=(.05, .2, .5, 1), Roughness=.4, Coat_Weight=lambda q: noise(q, 3.), Coat_Roughness=.15, Coat_Normal=lambda q: bump(q, 7., .08)),
+        pbr(Base_Color=(.25, .04, .3, 1), Roughness=.8, Sheen_Weight=lambda q: noise(q, 3.), Sheen_Roughness=.3, Sheen_Tint=(.9, .7, 1, 1)),
+        node('BsdfSheen', {'Color': (.7, .5, .3, 1), 'Roughness': lambda q: noise(q, 4., .2, .8)}, distribution='MICROFIBER'),
+        pbr(Base_Color=(.3, .3, .3, 1), Roughness=.5, Sheen_Weight=1., Sheen_Roughness=.4, Coat_Weight=.7, Coat_Tint=(.9, .5, .4, 1), Coat_Normal=lambda q: bump(q, 5., .08), **E),
+        pbr(Base_Color=(.9, .7, .4, 1), Roughness=.35, Metallic=1., Anisotropic=.9, Anisotropic_Rotation=lambda q: noise(q, 2., 0., .5)),
+        node('BsdfAnisotropic', {'Color': (.7, .75, .8, 1), 'Roughness': .35, 'Anisotropy': -.7, 'Tangent': around_z}, distribution='MULTI_GGX'),
+        node('BsdfMetallic', {'Base Color': (.9, .5, .3, 1), 'Edge Tint': (.9, .8, .6, 1), 'Roughness': .35, 'Anisotropy': .8, 'Rotation': .25}, fresnel_type='F82', distribution='MULTI_GGX'),
+        node('BsdfMetallic', {'IOR': (.3, .9, 1.4), 'Extinction': (3., 2.4, 1.9), 'Roughness': .4}, fresnel_type='PHYSICAL_CONDUCTOR', distribution='BECKMANN'),
+        node('BsdfAnisotropic', {'Color': (.3, .7, .4, 1), 'Roughness': .3}, distribution='BECKMANN'))
+    me = prim('uv_sphere', radius=.55, segments=48, ring_count=24); shade(me, True)
+    for i, f in enumerate(balls):
+        row = i//4; q = M(f'ball{i:02d}'); b = me.copy(); obj(s, f'ball{i:02d}', b, ((i % 4-1.5)*1.3+(.0 if row < 2 else .65), (1-row)*1.35, .55), mat=q.end(f(q).outputs[0]))
+    return [1]
+def nodes_bump():
+    """Brick wall and floor with bump from the displacement output; curves, wireframe, radial tangent, tiling, 4D Voronoi and particle instances."""
+    s = reset(320, 240); cam(s, (0, -7, 2.6), (0, 0, 1.1), 36)
+    def curve(x, i, pts):
+        cv = x.mapping.curves[i]
+        while len(cv.points) < len(pts): cv.points.new(0, 0)
+        for q, v in zip(cv.points, pts): q.location = v
+        x.mapping.update()
+    q = M('bricks'); co = q.n('TexCoord').outputs['Object']; mp = q.n('Mapping', {'Vector': co, 'Scale': (9, 9, 9)}).outputs[0]
+    br = q.n('TexBrick', {'Vector': mp, 'Color1': (.45, .12, .06, 1), 'Color2': (.3, .08, .05, 1), 'Mortar': (.5, .48, .42, 1), 'Scale': 1.3, 'Mortar Size': .03, 'Mortar Smooth': .2})
+    cu = q.n('RGBCurve', {'Color': br.outputs['Color']}); curve(cu, 3, [(0, 0), (.4, .52), (1, 1)]); cu.mapping.update()
+    q.end(q.n('BsdfDiffuse', {'Color': cu.outputs[0]}).outputs[0])
+    fc = q.n('FloatCurve', {'Value': br.outputs['Fac']}); curve(fc, 0, [(0, 1), (.5, .8), (1, 0)])
+    q.nt.links.new(q.n('Displacement', {'Height': fc.outputs[0], 'Midlevel': 0., 'Scale': .06}).outputs[0], q.out.inputs['Displacement']); q.m.displacement_method = 'BUMP'
+    obj(s, 'wall', prim('plane', size=10), (0, 2, 0), (math.pi/2, 0, 0), mat=q.m)
+    q = M('floor'); co = q.n('TexCoord').outputs['Object']; t = q.n('RadialTiling', {'Vector': q.n('VectorMath', {0: co, 'Scale': 1.5}, operation='SCALE').outputs[0], 'Sides': 6., 'Roundness': .3})
+    wl = q.n('Wavelength', {'Wavelength': q.n('MapRange', {'Value': t.outputs['Segment ID'], 'From Max': 6., 'To Min': 450., 'To Max': 650.}).outputs[0]})
+    mx = q.n('VectorMath', {0: wl.outputs[0], 'Scale': .25}, operation='SCALE')
+    q.end(q.n('BsdfDiffuse', {'Color': mx.outputs[0]}).outputs[0]); obj(s, 'floor', prim('plane', size=10), mat=q.m)
+    def ball(name, x, build, smooth=True, seg=48):
+        q = M(name); me = prim('uv_sphere', radius=.65, segments=seg, ring_count=seg//2); shade(me, smooth); c = build(q); q.end(q.pbr(Base_Color=c, Roughness=.55).outputs[0]); return obj(s, name, me, (x, 0, .75), mat=q.m)
+    def wire(q):
+        w = q.n('Wireframe', {'Size': .02}); return q.n('Mix', {0: w.outputs[0], 6: (.1, .25, .5, 1), 7: (.9, .85, .3, 1)}, data_type='RGBA').outputs[2]
+    def radial(q): return q.n('VectorMath', {0: q.n('Tangent', direction_type='RADIAL', axis='Z').outputs[0], 1: (.45, .45, .45), 2: (.5, .5, .5)}, operation='MULTIPLY_ADD').outputs[0]
+    def cells(q):
+        v = q.n('TexVoronoi', {'Vector': q.n('TexCoord').outputs['Object'], 'W': .7, 'Scale': 3.}, voronoi_dimensions='4D'); return v.outputs['Color']
+    ball('wire', -1.7, wire, False, 20); ball('radial', 0, radial); ball('cells', 1.7, cells)
+    q = M('particle'); info = q.n('ParticleInfo'); h = q.n('CombineColor', {'Red': info.outputs['Random'], 'Green': .7, 'Blue': .8}, mode='HSV')
+    q.end(q.n('BsdfDiffuse', {'Color': h.outputs[0]}).outputs[0]); bit = obj(s, 'bit', prim('cube', size=1), (0, 0, -30), mat=q.m)
+    em = obj(s, 'emitter', prim('grid', x_subdivisions=8, y_subdivisions=2, size=1), (0, -1.6, .12), sc=(4.6, .5, 1))
+    em.modifiers.new('p', 'PARTICLE_SYSTEM'); ps = em.particle_systems[0].settings; ps.count = 16; ps.frame_start = ps.frame_end = 1; ps.lifetime = 100; ps.emit_from = 'VERT'; ps.use_emit_random = False
+    ps.physics_type = 'NO'; ps.render_type = 'OBJECT'; ps.instance_object = bit; ps.particle_size = .16; em.show_instancer_for_render = em.show_instancer_for_viewport = False
+    return [2]
+S = dict(behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

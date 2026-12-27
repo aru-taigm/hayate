@@ -56,6 +56,43 @@ for q in ('front', 'back'):
     case('sheet %s transparent mix' % q, lambda b: mixt(b, b.xyz(2, .3), PR(b, Base_Color=base, Roughness=.4)), q)
     case('sheet %s principled alpha' % q, lambda b: PR(b, Base_Color=base, Roughness=.4, Alpha=.35), q)
     case('sheet %s add translucent principled emission' % q, lambda b: b.o(b.n('ShaderNodeAddShader', {0: b.o(b.n('ShaderNodeMixShader', {0: .35, 1: PR(b, Base_Color=base), 2: b.o(b.n('ShaderNodeBsdfTranslucent', {'Color': base}))})), 1: b.o(b.n('ShaderNodeEmission', {'Color': b.rgb(1), 'Strength': .3}))})), q)
+E = dict(Emission_Color=(.2, .5, .9, 1), Emission_Strength=.7)
+case('coat', lambda b: PR(b, Base_Color=base, Roughness=.5, Coat_Weight=1.))
+case('coat rough .4 metal', lambda b: PR(b, Base_Color=base, Roughness=.3, Metallic=1., Coat_Weight=1., Coat_Roughness=.4))
+case('coat .5 tint', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=.5, Coat_Tint=(.3, .8, .5, 1), Coat_Roughness=.1))
+case('coat ior 2.2 tint emission', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=1., Coat_IOR=2.2, Coat_Tint=(.9, .4, .4, 1), Coat_Roughness=.2, **E))
+case('coat ior 1 tint', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=1., Coat_IOR=1., Coat_Tint=(.5, .9, .5, 1)))
+case('coat bump', lambda b: PR(b, Base_Color=base, Roughness=.4, Coat_Weight=1., Coat_Roughness=.15, Coat_Normal=nz(b, .3)))
+case('coat over bumped base', lambda b: PR(b, Base_Color=base, Roughness=.3, Metallic=.5, Coat_Weight=1., Coat_Roughness=.15, Normal=nz(b, .3), **E))
+case('coat textured', lambda b: PR(b, Base_Color=base, Roughness=.45, Coat_Weight=b.xyz(0), Coat_Roughness=b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(2)}), 'Fac'), Coat_IOR=b.o(b.n('ShaderNodeMath', {0: b.xyz(0, .3), 1: 1.6}, operation='ADD')), Coat_Tint=b.rgb(1), **E))
+case('coat GGX alpha', lambda b: PR(b, Base_Color=base, Roughness=.5, Coat_Weight=.8, distribution='GGX'))
+SH = lambda b, **k: b.o(b.n('ShaderNodeBsdfSheen', dict({'Color': base}, **k), distribution='MICROFIBER'))
+for r in (.1, .5, 1.):
+    case(f'sheen bsdf {r}', lambda b, r=r: SH(b, Roughness=r))
+case('sheen bsdf bump', lambda b: SH(b, Roughness=.4, Normal=nz(b, .3)))
+case('sheen principled', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1.))
+case('sheen metal tint', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=1., Sheen_Weight=.7, Sheen_Tint=(.3, .9, .5, 1), Sheen_Roughness=.2))
+case('sheen under coat emission', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1., Sheen_Roughness=.3, Coat_Weight=.6, Coat_Normal=nz(b, .3), **E))
+case('sheen emission bump', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1., Normal=nz(b, .3), **E))
+case('sheen textured', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=b.xyz(0), Sheen_Roughness=b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(2)}), 'Fac'), Sheen_Tint=b.rgb(1), **E))
+GL = lambda b, d='MULTI_GGX', **k: b.o(b.n('ShaderNodeBsdfAnisotropic', dict({'Color': base}, **k), distribution=d))
+for r, a in ((.3, .8), (.6, -.6), (.9, .9)):
+    case(f'aniso glossy {r} {a}', lambda b, r=r, a=a: GL(b, Roughness=r, Anisotropy=a, Rotation=.1))
+case('aniso glossy ggx bump', lambda b: GL(b, 'GGX', Roughness=.4, Anisotropy=.7, Normal=nz(b, .3)))
+case('aniso metal', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=1., Anisotropic=.8))
+case('aniso metal rotated', lambda b: PR(b, Base_Color=base, Roughness=.35, Metallic=1., Anisotropic=1., Anisotropic_Rotation=.2, Specular_Tint=(.9, .3, .6, 1)))
+case('aniso dielectric coat', lambda b: PR(b, Base_Color=base, Roughness=.3, Anisotropic=.9, Anisotropic_Rotation=.35, Coat_Weight=.5, Coat_Roughness=.3))
+case('aniso linked tangent', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=.6, Anisotropic=b.xyz(0), Anisotropic_Rotation=b.xyz(1), Tangent=b.o(b.n('ShaderNodeVectorMath', {0: b.P(1), 1: (0, 0, 1)}, operation='CROSS_PRODUCT'))))
+MT = lambda b, f, d='MULTI_GGX', **k: b.o(b.n('ShaderNodeBsdfMetallic', k, fresnel_type=f, distribution=d))
+for f in ('F82', 'PHYSICAL_CONDUCTOR'):
+    q = dict({'Base Color': base, 'Edge Tint': (.9, .6, .4, 1)}) if f == 'F82' else dict(IOR=(.3, .9, 1.4), Extinction=(3.0, 2.4, 1.9))
+    for r in (.2, .6):
+        case(f'metallic {f} {r}', lambda b, f=f, q=q, r=r: MT(b, f, Roughness=r, **q))
+    case(f'metallic {f} aniso', lambda b, f=f, q=q: MT(b, f, Roughness=.4, Anisotropy=.7, Rotation=.15, **q))
+    case(f'metallic {f} beckmann bump', lambda b, f=f, q=q: MT(b, f, 'BECKMANN', Roughness=.45, Normal=nz(b, .3), **q))
+for r in (.15, .5, .9):
+    case(f'metallic glossy beckmann {r}', lambda b, r=r: GL(b, 'BECKMANN', Roughness=r))
+case('metallic glossy beckmann aniso', lambda b: GL(b, 'BECKMANN', Roughness=.5, Anisotropy=.6))
 if os.environ.get('BSDF_TEST'): C = [c for c in C if os.environ['BSDF_TEST'] in c[0]]
 
 s, ob, cam = scene(); ob.scale = (1, 1, 1); vl = s.view_layers[0]; vl.cycles.denoising_store_passes = True; s.cycles.light_sampling_threshold = 0; s.cycles.caustics_reflective = True; s.cycles.blur_glossy = 0.; s.cycles.sample_clamp_indirect = 0
@@ -97,5 +134,5 @@ for k, (name, f, flip) in enumerate(C):
     V = [rgb(D, 'a%03d' % i) for i in range(len(BASE))]; V += [rgb(D, 'Combined'), rgb(D, 'Denoising Albedo'), rgb(D, 'Denoising Normal', 'XYZ') @ np.array(cam.matrix_world.to_3x3() @ __import__('mathutils').Matrix.Diagonal((1, 1, -1))).T, rgb(D, 'Denoising Specular Albedo'), np.repeat(D['ViewLayer.Denoising Roughness.X'][..., None], 3, -1)]; mask = np.abs(V[2]).sum(-1) > .5
     sun.hide_render = True; bg.inputs[1].default_value = 1; s.cycles.max_bounces = 1; D = render(name, SPP); V += [rgb(D, 'Combined'), np.repeat(D['ViewLayer.Combined.A'][..., None], 3, -1)]
     ob = o_
-    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, sun=(L if flip != 'back' else Lb).tolist())); print('case', k, name, flush=True)
+    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, w2o=np.linalg.inv(np.array(ob.matrix_world))[:3].tolist(), sun=(L if flip != 'back' else Lb).tolist())); print('case', k, name, flush=True)
 json.dump(dict(cases=info, sun=L.tolist(), sun_strength=2.0, dP=cam.data.ortho_scale / RES, spp=SPP), open(os.path.join(OUT, 'cases.json'), 'w')); os.remove(os.path.join(OUT, 'tmp.exr')); print('DONE', flush=True)

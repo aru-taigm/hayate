@@ -18,8 +18,8 @@ a = pixels(OUT+'/still.exr') if os.path.exists(OUT+'/still.exr') else np.zeros((
 s = prepare('anim'); s.frame_start, s.frame_end = 1, 4; bpy.ops.wm.save_mainfile(); s.render.filepath = OUT+'/a_'; t = time.time(); bpy.ops.render.render(animation=True)
 L = [pixels(f'{OUT}/a_{f:04d}.exr') for f in range(1, 5) if os.path.exists(f'{OUT}/a_{f:04d}.exr')]; ok('animation', len(L) == 4 and all(np.abs(L[i]-L[i+1]).mean() > 1e-4 for i in range(3)), len(L), f'{time.time()-t:.0f}s')
 ok('session closed', not A.S.get('ses'))
-s = prepare('lamp'); l = bpy.data.objects.new('l', bpy.data.lights.new('l', 'POINT')); s.collection.objects.link(l); bpy.ops.wm.save_mainfile(); s.render.filepath = OUT+'/lamp.exr'
+s = prepare('refused'); s.render.film_transparent = True; bpy.ops.wm.save_mainfile(); s.render.filepath = OUT+'/refused.exr'
 try: bpy.ops.render.render(write_still=True)
 except RuntimeError as e: print('[addon] op error', str(e)[:200])
-ok('lamp refused in Japanese', 'ランプ' in A.S.get('error', ''), A.S.get('error', '')[:200])
+ok('refused in Japanese', 'フィルム' in A.S.get('error', ''), A.S.get('error', '')[:200])
 A.unregister(); ok('unregister', True)

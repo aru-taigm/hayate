@@ -871,7 +871,7 @@ void hy_noise_run()
 }
 #endif
 
-/* ---- svm/voronoi.h (2D and 3D) ------------------------------------------------------------------ */
+/* ---- svm/voronoi.h ------------------------------------------------------------------------------ */
 
 #define HY_VORONOI_F1 0u
 #define HY_VORONOI_F2 1u
@@ -885,8 +885,13 @@ struct HyVoronoi {
   float distance;
   float3 color;
   float3 position;
+  float w;        /* 4th coordinate of the position (1D and 4D) */
 };
 
+float hy_reduce_add(float v) { return v; }
+float hy_reduce_max(float v) { return v; }
+float hy_reduce_add(float4 v) { return v.x + v.y + v.z + v.w; }
+float hy_reduce_max(float4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
 float hy_reduce_add(float2 v) { return v.x + v.y; }
 float hy_reduce_add(float3 v) { return v.x + v.y + v.z; }
 float hy_reduce_max(float2 v) { return max(v.x, v.y); }
@@ -897,6 +902,31 @@ float3 hy_cell_color(int2 c) { return hy_hash_i2_to_f3(c); }
 float3 hy_cell_color(int3 c) { return hy_hash_i3_to_f3(c); }
 float3 hy_pad3(float2 v) { return float3(v, 0.0f); }
 float3 hy_pad3(float3 v) { return v; }
+float3 hy_pad3(float v) { return 0.0f; }
+float3 hy_pad3(float4 v) { return v.xyz; }
+float hy_posw(float v) { return v; }
+float hy_posw(float2 v) { return 0.0f; }
+float hy_posw(float3 v) { return 0.0f; }
+float hy_posw(float4 v) { return v.w; }
+/* util/hash.h: 1D hashes the float cell position, 4D is PCG. */
+float4 hy_hash_i4_to_f4(int4 v)
+{
+  v = v * 1664525 + 1013904223;
+  v.x += v.y * v.w;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v.w += v.y * v.z;
+  v = v ^ (v >> 16);
+  v.x += v.y * v.w;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v.w += v.y * v.z;
+  return (float4)(v & 0x7FFFFFFF) * (1.0f / 2147483647.0f);
+}
+float hy_cell_hash(int c) { return hy_hash_f1((float)c); }
+float4 hy_cell_hash(int4 c) { return hy_hash_i4_to_f4(c); }
+float3 hy_cell_color(int c) { return float3(hy_hash_f1((float)c), hy_hash_f2(float2((float)c, 1.0f)), hy_hash_f2(float2((float)c, 2.0f))); }
+float3 hy_cell_color(int4 c) { return hy_hash_i4_to_f4(c).xyz; }
 
 template<uint METRIC, typename T> float hy_voronoi_distance(T a, T b, float exponent)
 {
@@ -933,7 +963,13 @@ int3 hy_cell(int i, int r, int3 tag)
   const int n = 2 * r + 1;
   return int3(i % n, (i / n) % n, i / (n * n)) - r;
 }
-#define HY_CELLS(IT, n) ((sizeof(IT) == 8) ? (n) * (n) : (n) * (n) * (n))
+int hy_cell(int i, int r, int tag) { return i - r; }
+int4 hy_cell(int i, int r, int4 tag)
+{
+  const int n = 2 * r + 1;
+  return int4(i % n, (i / n) % n, (i / (n * n)) % n, i / (n * n * n)) - r;
+}
+#define HY_CELLS(IT, n) ((sizeof(IT) == 4) ? (n) : (sizeof(IT) == 8) ? (n) * (n) : (sizeof(IT) == 12) ? (n) * (n) * (n) : (n) * (n) * (n) * (n))
 
 template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f1(T coord, float randomness, float exponent)
 {
@@ -958,6 +994,7 @@ template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f1(T coord, 
   o.distance = hy_voronoi_distance<METRIC, T>(target, local, exponent);
   o.color = hy_cell_color(cell + target_offset);
   o.position = hy_pad3(target + cell_f);
+  o.w = hy_posw(target + cell_f);
   return o;
 }
 template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f2(T coord, float randomness, float exponent)
@@ -988,6 +1025,7 @@ template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f2(T coord, 
   o.distance = d2;
   o.color = hy_cell_color(cell + o2);
   o.position = hy_pad3(p2 + cell_f);
+  o.w = hy_posw(p2 + cell_f);
   return o;
 }
 template<uint METRIC, typename T, typename IT>
@@ -1024,10 +1062,23 @@ HyVoronoi hy_voronoi_smooth_f1(T coord, float randomness, float exponent, float 
   o.distance = smooth_distance;
   o.color = smooth_color;
   o.position = hy_pad3(cell_f + smooth_position);
+  o.w = hy_posw(cell_f + smooth_position);
   return o;
+}
+float hy_voronoi_edge_1d(float coord, float randomness)
+{
+  const float cell = floor(coord);
+  const float local = coord - cell;
+  const float mid = hy_hash_f1(cell) * randomness;
+  const float left = -1.0f + hy_hash_f1(cell - 1.0f) * randomness;
+  const float right = 1.0f + hy_hash_f1(cell + 1.0f) * randomness;
+  return min(abs((mid + left) / 2.0f - local), abs((mid + right) / 2.0f - local));
 }
 template<typename T, typename IT> float hy_voronoi_edge(T coord, float randomness)
 {
+  if (sizeof(T) == 4) {
+    return hy_voronoi_edge_1d(hy_posw(coord), randomness);
+  }
   const T cell_f = floor(coord);
   const T local = coord - cell_f;
   const IT cell = (IT)cell_f;
@@ -1127,6 +1178,7 @@ HyVoronoi hy_tex_voronoi(T coord, float scale_in, float detail, float roughness,
     o.distance = 0.0f;
     o.color = 0.0f;
     o.position = 0.0f;
+    o.w = 0.0f;
     const int n = (int)ceil(detail);
     [loop] for (int i = 0; i <= n; i++) {
       const float remainder = ((float)i <= detail) ? 1.0f : detail - floor(detail);
@@ -1138,6 +1190,7 @@ HyVoronoi hy_tex_voronoi(T coord, float scale_in, float detail, float roughness,
       o.distance = hy_mix(o.distance, o.distance + v.distance * amplitude, remainder);
       o.color = hy_mix(o.color, o.color + v.color * amplitude, remainder);
       o.position = hy_mix(o.position, hy_mix(o.position, v.position / scale, amplitude), remainder);
+      o.w = hy_mix(o.w, hy_mix(o.w, v.w / scale, amplitude), remainder);
       scale *= lacunarity;
       amplitude *= roughness;
     }
@@ -1147,6 +1200,7 @@ HyVoronoi hy_tex_voronoi(T coord, float scale_in, float detail, float roughness,
     o.color /= max_amplitude;
   }
   o.position = (scale_in != 0.0f) ? o.position / scale_in : (float3)0.0f;
+  o.w = (scale_in != 0.0f) ? o.w / scale_in : 0.0f;
   return o;
 }
 template<bool NORMALIZE, typename T, typename IT>
@@ -1361,6 +1415,59 @@ float3 hy_bump(ShadeCtx c, float h_c, float h_x, float h_y, float3 N, float dist
   return normalize(strength * (n / l) + (1.0f - strength) * N);
 }
 
+/* ---- svm/displace.h ----------------------------------------------------------------------------------------------- */
+
+float3 hy_displacement_object(ShadeCtx c, float3 N, float height) { return hy_transform_dir(c.o2w, hy_normal_w2o(c, N) * height); }
+float3 hy_vector_displacement_tangent(ShadeCtx c, uint tangent_slot, float3 v)
+{
+  const float3 N = hy_normal_w2o(c, c.N);
+  const float4 t = hy_tangent(c, tangent_slot);
+  const float3 B = hy_safe_normalize(cross(N, t.xyz)) * t.w;
+  return hy_transform_dir(c.o2w, t.xyz * v.x + N * v.y + B * v.z);
+}
+/* ---- svm/tex_coord.h: tangent, svm/vector_transform.h, svm/wireframe.h ------------------------------------------- */
+
+float3 hy_radial_tangent(float3 g, uint axis)
+{
+  return axis == 0u ? float3(0.0f, -(g.z - 0.5f), g.y - 0.5f) : (axis == 1u ? float3(-(g.z - 0.5f), 0.0f, g.x - 0.5f) : float3(-(g.y - 0.5f), g.x - 0.5f, 0.0f));
+}
+float3 hy_tangent_at(ShadeCtx c, uint slot, float2 bary)
+{
+  c.bary = bary;
+  return hy_tangent(c, slot).xyz;
+}
+float3 hy_tangent_finish(ShadeCtx c, float3 T) { return cross(c.N, hy_safe_normalize(cross(hy_normal_o2w(c, T), c.N))); }
+
+/* hy_world_to_camera() is a rigid transform, so its transpose is the inverse rotation. */
+float3 hy_camera_to_world_vector(float3 v) { return mul(v, (float3x3)hy_world_to_camera()); }
+float3 hy_camera_to_world_normal(float3 v) { return hy_safe_normalize(hy_camera_to_world_vector(v)); }
+float3 hy_camera_to_world_point(float3 p)
+{
+  const float3x4 m = hy_world_to_camera();
+  return hy_camera_to_world_vector(p - float3(m[0].w, m[1].w, m[2].w));
+}
+
+float hy_wireframe(ShadeCtx c, float3 P, float size, bool pixel_size)
+{
+  float3 co[3];
+  hy_tri_vertices(c, co[0], co[1], co[2]);
+  [unroll] for (int j = 0; j < 3; j++) co[j] = hy_transform_point(c.o2w, co[j]);
+  float width = 1.0f;
+  if (pixel_size) {
+    width = (length(c.dPdx - dot(c.dPdx, c.I) * c.I) + length(c.dPdy - dot(c.dPdy, c.I) * c.I)) * 0.5f;
+  }
+  width *= 0.5f * size;
+  width *= width;
+  for (int i = 0; i < 3; i++) {
+    const float3 edge = co[i] - co[i != 0 ? i - 1 : 2];
+    const float3 crs = cross(edge, P - co[i]);
+    if (dot(crs, crs) < dot(edge, edge) * width) {
+      return 1.0f;
+    }
+  }
+  return 0.0f;
+}
+
 /* ---- closure/bsdf_util.h: Fresnel ----------------------------------------------------------------------------------- */
 
 float hy_fresnel_dielectric_cos(float cosi, float eta)
@@ -1411,8 +1518,197 @@ float3 hy_bevel_with_normal(ShadeCtx c, float3 bevel_N, float3 N)
   return hy_safe_normalize(N + (bevel_N - c.N));
 }
 
+/* ---- svm/magic.h ---------------------------------------------------------------------------------------------------- */
+
+float3 hy_tex_magic(float3 p, float scale, int depth, float distortion)
+{
+  const float tau = 6.2831853071795864f;
+  const float px = hy_fmod(p.x * scale, tau), py = hy_fmod(p.y * scale, tau), pz = hy_fmod(p.z * scale, tau);
+  float x = sin((px + py + pz) * 5.0f);
+  float y = cos((-px + py - pz) * 5.0f);
+  float z = -cos((-px - py + pz) * 5.0f);
+  if (depth > 0) {
+    x *= distortion;
+    y *= distortion;
+    z *= distortion;
+    y = -cos(x - y + z);
+    y *= distortion;
+    if (depth > 1) { x = cos(x - y - z); x *= distortion;
+    if (depth > 2) { z = sin(-x - y - z); z *= distortion;
+    if (depth > 3) { x = -cos(-x + y - z); x *= distortion;
+    if (depth > 4) { y = -sin(-x + y + z); y *= distortion;
+    if (depth > 5) { y = -cos(-x + y + z); y *= distortion;
+    if (depth > 6) { x = cos(x + y + z); x *= distortion;
+    if (depth > 7) { z = sin(x + y - z); z *= distortion;
+    if (depth > 8) { x = -cos(-x - y + z); x *= distortion;
+    if (depth > 9) { y = -sin(x - y + z); y *= distortion; } } } } } } } } }
+  }
+  if (distortion != 0.0f) {
+    distortion *= 2.0f;
+    x /= distortion;
+    y /= distortion;
+    z /= distortion;
+  }
+  return float3(0.5f - x, 0.5f - y, 0.5f - z);
+}
+
+/* ---- svm/vector_rotate.h -------------------------------------------------------------------------------------------- */
+
+float3 hy_vector_rotate(float3 v, float3 center, float3 axis, float angle)
+{
+  const float l = length(axis);
+  return l != 0.0f ? hy_rotate_around_axis(v - center, axis / l, angle) + center : v;
+}
+
+/* ---- svm/ramp.h: curve extrapolation -------------------------------------------------------------------------------- */
+
+float hy_curve_extend(float f, float v, float c0, float d0, float c1, float d1) { return f < 0.0f ? c0 + d0 * -f * 256.0f : (f > 1.0f ? c1 + d1 * (f - 1.0f) * 256.0f : v); }
+float3 hy_curve_extend(float3 f, float3 v, float3 c0, float3 d0, float3 c1, float3 d1)
+{
+  return select(f < 0.0f, c0 + d0 * -f * 256.0f, select(f > 1.0f, c1 + d1 * (f - 1.0f) * 256.0f, v));
+}
+
+/* ---- svm/blackbody.h, svm/math_util.h, tables.h --------------------------------------------------------------------- */
+
+static const float hy_blackbody_r[7][3] = {
+ {1.61919106e+03f, -2.05010916e-03f, 5.02995757e+00f},
+ {2.48845471e+03f, -1.11330907e-03f, 3.22621544e+00f},
+ {3.34143193e+03f, -4.86551192e-04f, 1.76486769e+00f},
+ {4.09461742e+03f, -1.27446582e-04f, 7.25731635e-01f},
+ {4.67028036e+03f, 2.91258199e-05f, 1.26703442e-01f},
+ {4.59509185e+03f, 2.87495649e-05f, 1.50345020e-01f},
+ {3.78717450e+03f, 9.35907826e-06f, 3.99075871e-01f}
+};
+static const float hy_blackbody_g[7][3] = {
+ {-4.88999748e+02f, 6.04330754e-04f, -7.55807526e-02f},
+ {-7.55994277e+02f, 3.16730098e-04f, 4.78306139e-01f},
+ {-1.02363977e+03f, 1.20223470e-04f, 9.36662319e-01f},
+ {-1.26571316e+03f, 4.87340896e-06f, 1.27054498e+00f},
+ {-1.42529332e+03f, -4.01150431e-05f, 1.43972784e+00f},
+ {-1.17554822e+03f, -2.16378048e-05f, 1.30408023e+00f},
+ {-5.00799571e+02f, -4.59832026e-06f, 1.09098763e+00f}
+};
+static const float hy_blackbody_b[7][4] = {
+ {5.96945309e-11f, -4.85742887e-08f, -9.70622247e-05f, -4.07936148e-03f},
+ {2.40430366e-11f, 5.55021075e-08f, -1.98503712e-04f, 2.89312858e-02f},
+ {-1.40949732e-11f, 1.89878968e-07f, -3.56632824e-04f, 9.10767778e-02f},
+ {-3.61460868e-11f, 2.84822009e-07f, -4.93211319e-04f, 1.56723440e-01f},
+ {-1.97075738e-11f, 1.75359352e-07f, -2.50542825e-04f, -2.22783266e-02f},
+ {-1.61997957e-13f, -1.64216008e-08f, 3.86216271e-04f, -7.38077418e-01f},
+ {6.72650283e-13f, -2.73078809e-08f, 4.24098264e-04f, -7.52335691e-01f}
+};
+
+float3 hy_blackbody(float t)
+{
+  if (t >= 12000.0f) {
+    return float3(0.8262954810464208f, 0.9945080501520986f, 1.566307710274283f);
+  }
+  if (t < 800.0f) {
+    return float3(5.413294490189271f, 0.0f, 0.0f);
+  }
+  const int i = (t >= 6365.0f) ? 6 : (t >= 3315.0f) ? 5 : (t >= 1902.0f) ? 4 : (t >= 1449.0f) ? 3 : (t >= 1167.0f) ? 2 : (t >= 965.0f) ? 1 : 0;
+  const float t_inv = 1.0f / t;
+  return max(float3(hy_blackbody_r[i][0] * t_inv + hy_blackbody_r[i][1] * t + hy_blackbody_r[i][2],
+                    hy_blackbody_g[i][0] * t_inv + hy_blackbody_g[i][1] * t + hy_blackbody_g[i][2],
+                    ((hy_blackbody_b[i][0] * t + hy_blackbody_b[i][1]) * t + hy_blackbody_b[i][2]) * t + hy_blackbody_b[i][3]),
+             0.0f);
+}
+
+/* ---- svm/wavelength.h, tables.h ------------------------------------------------------------------------------------- */
+
+static const float hy_cie[81][3] = {
+  {0.0014f, 0.0000f, 0.0065f}, {0.0022f, 0.0001f, 0.0105f}, {0.0042f, 0.0001f, 0.0201f},
+  {0.0076f, 0.0002f, 0.0362f}, {0.0143f, 0.0004f, 0.0679f}, {0.0232f, 0.0006f, 0.1102f},
+  {0.0435f, 0.0012f, 0.2074f}, {0.0776f, 0.0022f, 0.3713f}, {0.1344f, 0.0040f, 0.6456f},
+  {0.2148f, 0.0073f, 1.0391f}, {0.2839f, 0.0116f, 1.3856f}, {0.3285f, 0.0168f, 1.6230f},
+  {0.3483f, 0.0230f, 1.7471f}, {0.3481f, 0.0298f, 1.7826f}, {0.3362f, 0.0380f, 1.7721f},
+  {0.3187f, 0.0480f, 1.7441f}, {0.2908f, 0.0600f, 1.6692f}, {0.2511f, 0.0739f, 1.5281f},
+  {0.1954f, 0.0910f, 1.2876f}, {0.1421f, 0.1126f, 1.0419f}, {0.0956f, 0.1390f, 0.8130f},
+  {0.0580f, 0.1693f, 0.6162f}, {0.0320f, 0.2080f, 0.4652f}, {0.0147f, 0.2586f, 0.3533f},
+  {0.0049f, 0.3230f, 0.2720f}, {0.0024f, 0.4073f, 0.2123f}, {0.0093f, 0.5030f, 0.1582f},
+  {0.0291f, 0.6082f, 0.1117f}, {0.0633f, 0.7100f, 0.0782f}, {0.1096f, 0.7932f, 0.0573f},
+  {0.1655f, 0.8620f, 0.0422f}, {0.2257f, 0.9149f, 0.0298f}, {0.2904f, 0.9540f, 0.0203f},
+  {0.3597f, 0.9803f, 0.0134f}, {0.4334f, 0.9950f, 0.0087f}, {0.5121f, 1.0000f, 0.0057f},
+  {0.5945f, 0.9950f, 0.0039f}, {0.6784f, 0.9786f, 0.0027f}, {0.7621f, 0.9520f, 0.0021f},
+  {0.8425f, 0.9154f, 0.0018f}, {0.9163f, 0.8700f, 0.0017f}, {0.9786f, 0.8163f, 0.0014f},
+  {1.0263f, 0.7570f, 0.0011f}, {1.0567f, 0.6949f, 0.0010f}, {1.0622f, 0.6310f, 0.0008f},
+  {1.0456f, 0.5668f, 0.0006f}, {1.0026f, 0.5030f, 0.0003f}, {0.9384f, 0.4412f, 0.0002f},
+  {0.8544f, 0.3810f, 0.0002f}, {0.7514f, 0.3210f, 0.0001f}, {0.6424f, 0.2650f, 0.0000f},
+  {0.5419f, 0.2170f, 0.0000f}, {0.4479f, 0.1750f, 0.0000f}, {0.3608f, 0.1382f, 0.0000f},
+  {0.2835f, 0.1070f, 0.0000f}, {0.2187f, 0.0816f, 0.0000f}, {0.1649f, 0.0610f, 0.0000f},
+  {0.1212f, 0.0446f, 0.0000f}, {0.0874f, 0.0320f, 0.0000f}, {0.0636f, 0.0232f, 0.0000f},
+  {0.0468f, 0.0170f, 0.0000f}, {0.0329f, 0.0119f, 0.0000f}, {0.0227f, 0.0082f, 0.0000f},
+  {0.0158f, 0.0057f, 0.0000f}, {0.0114f, 0.0041f, 0.0000f}, {0.0081f, 0.0029f, 0.0000f},
+  {0.0058f, 0.0021f, 0.0000f}, {0.0041f, 0.0015f, 0.0000f}, {0.0029f, 0.0010f, 0.0000f},
+  {0.0020f, 0.0007f, 0.0000f}, {0.0014f, 0.0005f, 0.0000f}, {0.0010f, 0.0004f, 0.0000f},
+  {0.0007f, 0.0002f, 0.0000f}, {0.0005f, 0.0002f, 0.0000f}, {0.0003f, 0.0001f, 0.0000f},
+  {0.0002f, 0.0001f, 0.0000f}, {0.0002f, 0.0001f, 0.0000f}, {0.0001f, 0.0000f, 0.0000f},
+  {0.0001f, 0.0000f, 0.0000f}, {0.0001f, 0.0000f, 0.0000f}, {0.0000f, 0.0000f, 0.0000f}
+};
+
+float3 hy_wavelength(float nm)
+{
+  float ii = (nm - 380.0f) * (1.0f / 5.0f);
+  const int i = (int)ii;
+  if (i < 0 || i >= 80) {
+    return 0.0f;
+  }
+  ii -= i;
+  const float3 xyz = lerp(float3(hy_cie[i][0], hy_cie[i][1], hy_cie[i][2]), float3(hy_cie[i + 1][0], hy_cie[i + 1][1], hy_cie[i + 1][2]), ii);
+  /* XYZ -> linear Rec.709 */
+  const float3 rgb = float3(dot(xyz, float3(3.2404542f, -1.5371385f, -0.4985314f)), dot(xyz, float3(-0.9692660f, 1.8760108f, 0.0415560f)),
+                            dot(xyz, float3(0.0556434f, -0.2040259f, 1.0572252f)));
+  return max(rgb * (1.0f / 2.52f), 0.0f);
+}
+
+/* ---- svm/brick.h ---------------------------------------------------------------------------------------------------- */
+
+float hy_brick_noise(uint n)
+{
+  n = (n + 1013u) & 0x7fffffffu;
+  n = (n >> 13) ^ n;
+  const uint nn = (n * (n * n * 60493u + 19990303u) + 1376312589u) & 0x7fffffffu;
+  return 0.5f * ((float)nn / 1073741824.0f);
+}
+
+/* (tint, mortar factor) */
+float2 hy_tex_brick(float3 p, float mortar_size, float mortar_smooth, float bias, float brick_width, float row_height, float offset_amount, int offset_frequency,
+                    float squash_amount, int squash_frequency)
+{
+  float offset = 0.0f;
+  const int rownum = (int)floor(p.y / row_height);
+  if (offset_frequency != 0 && squash_frequency != 0) {
+    brick_width *= (rownum % squash_frequency) != 0 ? 1.0f : squash_amount;
+    offset = (rownum % offset_frequency) != 0 ? 0.0f : brick_width * offset_amount;
+  }
+  const int bricknum = (int)floor((p.x + offset) / brick_width);
+  const float x = (p.x + offset) - brick_width * bricknum;
+  const float y = p.y - row_height * rownum;
+  const float tint = saturate(hy_brick_noise(((uint)rownum << 16) + ((uint)bricknum & 0xffffu)) + bias);
+  float min_dist = min(min(x, y), min(brick_width - x, row_height - y));
+  float mortar = 0.0f;
+  if (min_dist < mortar_size) {
+    mortar = 1.0f;
+    if (mortar_smooth != 0.0f) {
+      min_dist = 1.0f - min_dist / mortar_size;
+      mortar = hy_smoothstep(0.0f, 1.0f, min_dist / mortar_smooth);
+    }
+  }
+  return float2(tint, mortar);
+}
+
+float3 hy_brick_color(float2 b, float3 color1, float3 color2, float3 mortar)
+{
+  if (b.y != 1.0f) {
+    color1 = (1.0f - b.x) * color1 + b.x * color2;
+  }
+  return color1 * (1.0f - b.y) + mortar * b.y;
+}
+
 /* ---- svm/ramp.h: table lookup ---------------------------------------------------------------------------------------- */
 
 #define HY_RAMP_LOOKUP(NAME, T, TABLE, SIZE, INTERPOLATE)   T NAME(float f)   {     f = saturate(f) * (float)((SIZE) - 1);     const int i = clamp((int)f, 0, (SIZE) - 1);     const float t = f - (float)i;     T a = TABLE[i];     if ((INTERPOLATE) && t > 0.0f) {       a = (1.0f - t) * a + t * TABLE[min(i + 1, (SIZE) - 1)];     }     return a;   }
+
+#include "radial_tiling.hlsli"
 
 #endif /* HAYATE_NODES_HLSLI */

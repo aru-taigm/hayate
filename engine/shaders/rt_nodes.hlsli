@@ -78,7 +78,7 @@ float3 hy_bevel(inout ShadeCtx c, float radius, uint samples) {
       uint3 vi = GEO.Load3(g_mesh.idx + hp[k] * 12u); float2 b = hb[k]; float w0 = 1.0f - b.x - b.y;
       float3 p0 = asfloat(GEO.Load3(g_mesh.pos + vi.x * 12u)), p1 = asfloat(GEO.Load3(g_mesh.pos + vi.y * 12u)), p2 = asfloat(GEO.Load3(g_mesh.pos + vi.z * 12u));
       float3 hP = hy_transform_point(c.o2w, p0 * w0 + p1 * b.x + p2 * b.y), g = normalize(cross(p1 - p0, p2 - p0));
-      float3 n_ = load_nrm(hp[k] * 3u) * w0 + load_nrm(hp[k] * 3u + 1u) * b.x + load_nrm(hp[k] * 3u + 2u) * b.y; if (dot(n_, n_) == 0.0f) n_ = g;
+      float3 n_ = tri_normal_os(hp[k], b); if (dot(n_, n_) == 0.0f) n_ = g;
       float3 N = normalize(hy_transform_dir_transposed(c.w2o, normalize(n_))); g = normalize(hy_transform_dir_transposed(c.w2o, g));
       float3 pdf = pick * abs(float3(dot(dN, g), dot(dT, g), dot(dB, g)));
       float w = pdf.x / dot(pdf, pdf); if (n > 4) w *= n * 0.25f;

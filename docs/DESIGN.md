@@ -30,7 +30,7 @@ scene.json = {version:1, render:{w,h,fps, filter:"BLACKMAN_HARRIS",filter_width,
                                                  # node["curves"] if ever used, and node["img"]["index"] -> images[]
  meshes:[{name, nverts, ntris, dynamic:bool, bounds, materials:[material index per slot], streams:{name:{file,offset,format,domain}}}],
  world:{tree, env:{file,w,h (equirect f32x3 lat-long in the Cycles direction mapping, WITHOUT sun disc, strength applied)}, sun:{dir,angular_radius,radiance_rgb_center,limb params or small f32 LUT}}}
-Streams: pos f32x3 POINT; idx u32x3 TRI; mat u16 TRI (slot); nrm: snorm16x2 octahedral CORNER (shading normals incl. custom/sharp); uv:<name> f32x2 CORNER; tan:<uvname> snorm16x4 CORNER (oct xy, sign, 0)
+Streams: pos f32x3 POINT; idx u32x3 TRI; mat u16 TRI (slot); nrm: snorm16x2 octahedral CORNER (shading normals incl. custom/sharp; a triangle that is not shaded smooth has 0x8000 0x8000 in its second corner as a mark); uv:<name> f32x2 CORNER; tan:<uvname> snorm16x4 CORNER (oct xy, sign, 0)
  only when a NormalMap needs it; attr:<name> f32xN POINT or CORNER as-is; island f32 TRI (= Cycles Random Per Island value); smooth: flat faces simply carry the face normal per corner.
  Only export streams that some material on that mesh really reads. Generated coords: attr:generated f32x3 POINT when used.
  Cycles details to reproduce and VERIFY against real Cycles renders: Random Per Island = hash_uint_to_float(root) of a union-find by rank joined over mesh edges in edge order; Object Info Random = hash of object name (random_id).
@@ -111,10 +111,20 @@ Compiled only with `HY_LAMPS=1` (package has lamps), so other scenes keep their 
 - Ray differentials are widened after a bounce: dD = max(dD, min(blur_glossy, 1) * sqrt(mean squared roughness)).
 - Attribute nodes return average(float3(v, v, v)) of a scalar, which is 1 ulp off v now and then. White Noise hashes the bits, so this changes colours. The rounding order of the interpolation matters for the same reason.
 - The bump shadowing term is applied to translucent lobes when they are evaluated, not when they are sampled. Only the MIS mix gives the value Cycles converges to.
-- Colour ramps are tables of 257 entries. Color Attribute nodes have no bump derivative, Attribute nodes do.
+- Colour ramps and curves are tables of 257 entries. Color Attribute nodes, the Tangent node and Geometry > Tangent have no bump derivative, Attribute nodes do.
+- Bump from the Displacement output (method Bump Only) is applied before the material, in world space, with filter width 0.1; the height is dot(displacement, unperturbed normal). `material_bump()` sets c.N; the material cache stores that normal relative to the unbumped one.
+- A shader with more than about 32 KB of static table data reads wrong values on the test GPU (NVIDIA; WARP is right). Ramps and curves beyond `TABLE_LIMIT` are refused.
+- Vector Displacement in tangent space on a mesh without UVs does not reproduce Cycles' fallback tangent.
+
+## Closures
+- The layers of the Principled BSDF (sheen, then coat) also attenuate emission, so emission of a coated or sheened material depends on the view direction.
+- Features are compiled in only where a material uses them (`HY_SHEEN`, `HY_ANISOTROPIC`); Beckmann is a bit of the closure type.
+- The unlinked Coat Normal is the shading normal, not the bumped Normal of the base.
 
 ## Known differences
 - Lamps: chosen differently from Cycles' light tree, so the noise differs (same mean). A lamp hit does not count as a transparent bounce. From inside a sphere lamp all directions are sampled, not the hemisphere around the normal. Lamps do not appear in the denoiser features. Motion of lamps inside the shutter is not drawn.
 - A bias of +.1 to +.4 % in mean colour remains in dark foliage. Its cause is unknown. It is below the noise of a normal render.
+- A flat face whose bump comes from displacement has light directions in front of the bumped normal but behind the face. No BSDF sample finds them, so Cycles counts them only with the MIS weight of its own light sampling, and the picture depends on those probabilities. `env_share` repeats them for the world (sky with sun: one sample in five goes to the map; one colour: never). With lamps in the scene the share of Cycles' light tree is not repeated, so such faces can differ slightly there.
+- The viewport list of instances also holds the original of vertex and face instances, a render does not; the exporter leaves it out.
 - Deforming meshes keep the triangulation of the first exported frame (see export/README.md).
 - Rays that start on a very large triangle (edges above about 64 m) hit it again, because the error of the hardware test grows with the triangle; an 800 m floor came out 5 % too dark. Cycles skips the starting triangle, a ray query cannot. `ray_offset()` therefore grows with the triangle (`g_ray_eps`); smaller triangles are not affected. Test scene: `bigfloor`.

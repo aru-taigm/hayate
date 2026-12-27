@@ -45,7 +45,7 @@ float3 smooth_offset(ShadeCtx c, float3 Ng) {   // shadow_ray_smooth_surface_off
 float3 shadow_origin(ShadeCtx c, float3 L) {   // shadow_ray_offset()
   float3 P = c.P; float cut = HY_TERMINATOR_OFFSET; bool self = false;
   float NL = dot(c.N, L); bool tr = NL < 0.0f; NL = abs(NL); float3 Ng = tr ? -c.Ng : c.Ng; float NgL = dot(Ng, L);
-  if (cut > 0.0f) {
+  if (cut > 0.0f && !tri_flat(g_prim)) {   // only for smooth faces: a flat one never blocks its own rays
     float am = NL < cut ? clamp(2.0f - (NgL + NL) / cut, 0.0f, 1.0f) : clamp(1.0f - NgL / cut, 0.0f, 1.0f);
     if (am > 0.0f) { P += smooth_offset(c, Ng) * am; self = !(NgL > 0.0f); }
   }
@@ -136,7 +136,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 ul = rng3(DIM_LIGHT), Le = 0, Ls = 0, De = 0, Ds = 0, g; float q, rs;
     if (F.light_flags & 1u) {
       float pe; float2 euv; De = env_sample(ul.xy, pe, euv);
-      if (pe > 0.0f) { bsdf_eval(s, c, De, g, q, rs); if (any(g > 0.0f)) Le = g * env_radiance_uv(euv) * (power_heuristic(pe, q) / pe); }
+      if (pe > 0.0f) { bsdf_eval(s, c, De, g, q, rs); if (any(g > 0.0f)) {
+        // A flat face with a bumped c.N gets light from behind that no BSDF sample can find: Cycles only counts it with the weight of its own light sampling
+        bool lone = dot(c.N, De) * dot(c.Ng, De) < 0.0f && tri_flat(g_prim);
+        Le = g * env_radiance_uv(euv) * (power_heuristic(lone ? pe * F.env_share : pe, q) / pe); } }
     }
     if (F.light_flags & 2u) {
       Ds = sun_sample(ul.xy); bsdf_eval(s, c, Ds, g, q, rs); if (any(g > 0.0f)) Ls = g * sun_radiance(Ds) * (power_heuristic(F.sun_pdf, q) / F.sun_pdf);

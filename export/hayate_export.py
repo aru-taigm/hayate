@@ -164,13 +164,22 @@ class Tree:
         if r: d['ramp'] = dict(interpolation=r.interpolation, color_mode=r.color_mode, hue_interpolation=r.hue_interpolation, elements=[[e.position, list(e.color)] for e in r.elements])
         c = getattr(n, 'mapping', None)
         if c is not None and hasattr(c, 'curves'):
-            c.initialize(); d['curves'] = dict(extend=c.extend, use_clip=c.use_clip, clip=[c.clip_min_x, c.clip_min_y, c.clip_max_x, c.clip_max_y], black=list(c.black_level), white=list(c.white_level), curves=[dict(points=[[*q.location, q.handle_type] for q in w.points], table=[c.evaluate(w, x/255.0) for x in range(256)]) for w in c.curves])
+            c.initialize(); d['curves'] = dict(extend=c.extend, use_clip=c.use_clip, clip=[c.clip_min_x, c.clip_min_y, c.clip_max_x, c.clip_max_y], black=list(c.black_level), white=list(c.white_level), curves=[dict(points=[[*q.location, q.handle_type] for q in w.points]) for w in c.curves], **curve_table(c, n.type))
         ob = getattr(n, 'object', None)
         if ob is not None and n.type == 'TEX_COORD': raise Unsupported(f'{o.name}/{k}: Texture Coordinate with another object')
         if n.type == 'TEX_IMAGE' and im is None: d['img'] = None
         if n.type == 'GROUP': raise Unsupported(f'{o.name}/{k}: group as output')
         if n.type == 'SCRIPT': raise Unsupported(f'{o.name}/{k}: OSL script')
         o.nodes[k] = d; return d
+
+def curve_table(c, kind):
+    """The table Cycles makes of a curve mapping: 257 entries over the x range of all points; RGB Curves apply the combined curve first."""
+    w = list(c.curves)[:dict(CURVE_RGB=4, CURVE_VEC=3).get(kind, 1)]; lo = min(x.points[0].location[0] for x in w); hi = max(x.points[-1].location[0] for x in w); T = []
+    for i in range(257):
+        t = lo+i/256*(hi-lo)
+        if kind == 'CURVE_FLOAT': T.append(c.evaluate(w[0], t))
+        else: T.append([c.evaluate(w[k], c.evaluate(w[3], t) if kind == 'CURVE_RGB' else t) for k in range(3)])
+    return dict(min_x=lo, max_x=hi, table=T)
 
 def out_material(nt):
     n = nt.get_output_node('CYCLES'); return n
@@ -199,12 +208,14 @@ def needs(tree, name):
         elif t in PROC and (k, 'Vector') not in linked: S.add('attr:generated')
         elif t == 'NORMAL_MAP':
             if p['space'] == 'TANGENT': S.add('tan:'+p['uv_map'])
+        elif t == 'VECTOR_DISPLACEMENT':
+            if p['space'] == 'TANGENT': S.add('tan:')
         elif t == 'TANGENT': S.add('tan:'+p['uv_map'] if p['direction_type'] == 'UV_MAP' else 'attr:generated')
         elif t == 'NEW_GEOMETRY':
             if 'Random Per Island' in u: S.add('island')
             if 'Pointiness' in u: raise Unsupported(f'{name}/{k}: Pointiness')
             if 'Tangent' in u: S.add('attr:generated')
-        elif t in ('HAIR_INFO', 'PARTICLE_INFO', 'POINT_INFO', 'VOLUME_INFO'): raise Unsupported(f'{name}/{k}: {t}')
+        elif t in ('HAIR_INFO', 'POINT_INFO', 'VOLUME_INFO'): raise Unsupported(f'{name}/{k}: {t}')
         elif 'BSDF' in t and 'Tangent' in n['in_types'] and (k, 'Tangent') not in linked and (n['ins'].get('Anisotropic', n['ins'].get('Anisotropy', 0)) or (k, 'Anisotropic') in linked or (k, 'Anisotropy') in linked): S.add('attr:generated')
     return S
 
@@ -351,6 +362,7 @@ class Exporter:
                 if ob.hide_viewport: ob.hide_viewport = False; n += 1
             elif ob.hide_viewport != ob.hide_render: ob.hide_viewport = ob.hide_render; n += 1
             if ob.hide_get(): ob.hide_set(False); n += 1
+            if ob.show_instancer_for_viewport != ob.show_instancer_for_render: ob.show_instancer_for_viewport = ob.show_instancer_for_render; n += 1
             for m in ob.modifiers:
                 if m.show_viewport != m.show_render: m.show_viewport = m.show_render; n += 1
                 for v, r in (('levels', 'render_levels'),):
@@ -446,9 +458,11 @@ class Exporter:
         if m.node_tree is None: raise Unsupported(f'material {m.name}: no node tree')
         t = Tree(m.node_tree, out_material, m.name, o.images.add); out = t.active
         if out:
-            for i in ('Displacement', 'Volume'):
-                if out.inputs[i].is_linked: raise Unsupported(f'material {m.name}: {i} output')
+            if out.inputs['Volume'].is_linked: raise Unsupported(f'material {m.name}: Volume output')
+            if out.inputs['Displacement'].is_linked and m.displacement_method != 'BUMP':
+                raise Unsupported(f'material {m.name}: Displacement output with method {m.displacement_method} moves the vertices; only "Bump Only" is supported')
         c = props(m.cycles); d = dict(name=m.name, tree=t.tree, transparent_shadow=m.use_transparent_shadow, cycles=c)
+        if out and out.inputs['Displacement'].is_linked: d['displacement'] = m.displacement_method
         o.mat_i[k] = o.mat_i[m.as_pointer()] = len(o.mats); o.mats.append(d); o.trees.append(t); d['_needs'] = needs(t.tree, m.name); return o.mat_i[k]
 
     # ------------------------------------------------ instances
@@ -484,12 +498,13 @@ class Exporter:
         if F: return F
         if o.cache_state != (st[1], st[4], st[6]): o.obcache.clear(); o.cache_state = (st[1], st[4], st[6])           # an object got other data or other materials
         o.quick = None; no = len(o.objmat); cache = o.obcache; dupli = False; first = {}
-        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; rnd = []; col = []; frame_seen = {}; lamps = []
+        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; par = []; rnd = []; col = []; frame_seen = {}; lamps = []
         for i in o.dg.object_instances:
             if not i.show_self: continue
             ob = i.object; ty = ob.type
             if ty in NOT_DRAWN: continue
             inst = i.is_instance; dupli |= inst; k = ob.original.session_uid
+            if not inst and ob.parent and ob.parent.instance_type in ('VERTS', 'FACES'): dupli = True; continue      # the original of such copies is not in a render
             if inst:
                 if (ob.hide_render or i.parent.hide_render) and not hidden: continue
                 k = (k, i.parent.original.session_uid, tuple(i.persistent_id))
@@ -502,13 +517,13 @@ class Exporter:
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob); o.checked.add(k)
                 g, own = o.geometry_key(ob, inst, i, frame_seen)
-                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index); cache[k] = c
+                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system else 0); cache[k] = c
             g = c[0]
             if g not in live: live[g] = o.live(g, ob); first[g] = (ob.original, c[2])
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
             if n == len(M): M = np.concatenate([M, np.empty_like(M)])
-            M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); col.append(ob.color[:]); keys.append(k); n += 1
-        o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
+            M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); col.append(ob.color[:]); keys.append(k); n += 1
+        o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['pad'][:, 0] = par; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
         if not dupli and not hidden:
             w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
         return R, mi, keys, live

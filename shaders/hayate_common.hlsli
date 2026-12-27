@@ -48,10 +48,17 @@
 #define HY_CL_NONE         0u
 #define HY_CL_DIFFUSE      1u
 #define HY_CL_OREN_NAYAR   2u
-#define HY_CL_TRANSLUCENT  3u
-#define HY_CL_GGX          4u  /* GGX reflection, generalized Schlick with exponent < 0 (Principled specular) */
-#define HY_CL_GGX_F82      5u  /* GGX reflection, F82 tint (Principled metallic, Metallic BSDF) */
-#define HY_CL_GGX_PLAIN    6u  /* GGX reflection, no Fresnel (Glossy BSDF) */
+#define HY_CL_SHEEN        3u  /* microfiber sheen (linearly transformed cosines) */
+#define HY_CL_TRANSLUCENT  4u
+#define HY_CL_GGX          5u  /* GGX reflection, generalized Schlick with exponent < 0 (Principled specular) */
+#define HY_CL_GGX_F82      6u  /* GGX reflection, F82 tint (Principled metallic, Metallic BSDF) */
+#define HY_CL_GGX_PLAIN    7u  /* GGX reflection, no Fresnel (Glossy BSDF) */
+#define HY_CL_GGX_CONDUCTOR 8u /* GGX reflection, complex IOR (Metallic BSDF, physical conductor) */
+/* The microfacet types above with the Beckmann distribution instead of GGX. */
+#define HY_CL_BECKMANN     16u
+#define HY_CL_GGX_F82_BECKMANN       (HY_CL_GGX_F82 | HY_CL_BECKMANN)
+#define HY_CL_GGX_PLAIN_BECKMANN     (HY_CL_GGX_PLAIN | HY_CL_BECKMANN)
+#define HY_CL_GGX_CONDUCTOR_BECKMANN (HY_CL_GGX_CONDUCTOR | HY_CL_BECKMANN)
 
 /* ---- Per material settings -------------------------------------------- */
 /* The generated material file defines these before including closures.hlsli:
@@ -86,6 +93,7 @@ struct ShadeCtx {
   float2 bary;     /* weights of vertex 1 and 2 (same as DXR and Cycles) */
   float3x4 o2w, w2o;
   float obj_random;
+  uint particle;
   float4 obj_color;
   float island;    /* Geometry > Random Per Island */
   uint rng;        /* random state for hy_ao / hy_bevel, owned by the engine */
@@ -101,6 +109,10 @@ struct Closure {
   float energy_scale;   /* multi-scatter GGX compensation */
   float3 f0;            /* GGX: F0; Oren-Nayar: multiscatter term */
   float3 fb;            /* F82: B term; Oren-Nayar: (a, b, -) */
+#ifdef HY_ANISOTROPIC
+  float3 T;             /* GGX: tangent, any length */
+  float alpha_y;        /* GGX: across the tangent; 0 = isotropic */
+#endif
 };
 
 struct Surface {
@@ -132,6 +144,8 @@ float2 hy_uv(ShadeCtx c, uint slot, float2 bary);
 float4 hy_tangent(ShadeCtx c, uint slot);
 /* Object space shading normal, interpolated, NOT normalized and NOT flipped on back faces. */
 float3 hy_normal_os(ShadeCtx c);
+/* Object space vertices of the triangle (c.prim). */
+void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d);
 /* Image lookup at the shading point: bilinear, given extension (0 repeat, 1 extend, 2 clip,
  * 3 mirror) and interpolation (0 closest, 1 linear), result scene linear (Cycles order: filter,
  * then sRGB decode), straight alpha. The index is scene.json images[]. V grows upwards. */

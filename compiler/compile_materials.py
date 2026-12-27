@@ -93,7 +93,7 @@ MAPR = {'LINEAR': 0, 'STEPPED': 1, 'SMOOTHSTEP': 2, 'SMOOTHERSTEP': 3}
 LP = {'Is Camera Ray': ('vis', 'CAMERA'), 'Is Shadow Ray': ('vis', 'SHADOW'), 'Is Diffuse Ray': ('vis', 'DIFFUSE'), 'Is Glossy Ray': ('vis', 'GLOSSY'), 'Is Transmission Ray': ('vis', 'TRANSMIT'),
       'Is Volume Scatter Ray': ('vis', 'VOLUME_SCATTER'), 'Is Singular Ray': ('path_flags', 'SINGULAR'), 'Is Reflection Ray': ('path_flags', 'REFLECT')}
 # What hy_cutout() may not read: view dependent or expensive things (P, bary, streams, images and object data are fine).
-NOT_IN_CUTOUT = {'N', 'Ng', 'I', 'vis', 'ao', 'bevel', 'tan', 'cam', 'bf', 'ray'}
+NOT_IN_CUTOUT = {'N', 'Ng', 'I', 'vis', 'ao', 'bevel', 'tan', 'cam', 'bf', 'ray', 'tri', 'particle'}
 
 
 class Mat:
@@ -413,6 +413,107 @@ class Mat:
         q = self.mk('q', 'hy_ramp%d({0})' % i, self.inp(n, 'Fac', 'f', var), cost=12)
         return (self.mk('v', '{0}.xyz', q, cost=0), 'c') if s == 'Color' else (self.comp(q, 3), 'f')
 
+    # ---- curves and other converters
+    def curve(self, n, v, t):
+        """v (float or float3) through the 257 entry table of the node, sampled and extended like svm/ramp.h."""
+        cu = n.get('curves')
+        if not cu or 'table' not in cu: self.bad(n, 'no curve table in the package')
+        w = 1 if t == 'f' else 3
+        T = np.asarray(cu['table'], F).reshape(257, w)
+        i = self.slot(self.decls, (T.tobytes(), True, w))
+        x = self.mk(t, 'hy_safe_divide({0} - %s, %s)' % ((fnum(cu['min_x']), fnum(cu['max_x'] - cu['min_x'])) if t == 'f' else
+                    ('float3(%s)' % ', '.join([fnum(cu['min_x'])] * 3), 'float3(%s)' % ', '.join([fnum(cu['max_x'] - cu['min_x'])] * 3))), v, cost=3)
+        if t == 'f': r = self.mk('f', 'hy_ramp%d({0})' % i, x, cost=8)
+        else: r = self.vec(*[self.mk('f', 'hy_ramp%d({0}).%s' % (i, 'xyz'[k]), self.comp(x, k), cost=8) for k in range(3)])
+        if cu['extend'] != 'EXTRAPOLATED': return r
+        lit = lambda a: fnum(a[0]) if t == 'f' else 'float3(%s)' % ', '.join(fnum(y) for y in a[:3])
+        ends = (T[0], T[0] - T[1], T[256], T[256] - T[255])
+        return self.mk(t, 'hy_curve_extend({0}, {1}, %s)' % ', '.join(lit(e) for e in ends), x, r, cost=6)
+
+    def n_CURVE_RGB(self, n, p, s, var):
+        v = self.inp(n, 'Color', 'v', var)
+        return self.mk('v', 'hy_mix_vector({0}, {1}, {2})', self.inp(n, 'Fac', 'f', var), v, self.curve(n, v, 'v'), cost=4), 'c'
+
+    def n_CURVE_VEC(self, n, p, s, var):
+        v = self.inp(n, 'Vector', 'v', var)
+        return self.mk('v', 'hy_mix_vector({0}, {1}, {2})', self.inp(n, 'Fac', 'f', var), v, self.curve(n, v, 'v'), cost=4), 'v'
+
+    def n_CURVE_FLOAT(self, n, p, s, var):
+        v = self.inp(n, 'Value', 'f', var)
+        return self.mk('f', 'hy_mix_float({0}, {1}, {2})', self.inp(n, 'Factor', 'f', var), v, self.curve(n, v, 'f'), cost=2), 'f'
+
+    def n_WAVELENGTH(self, n, p, s, var): return self.mk('v', 'hy_wavelength({0})', self.inp(n, 'Wavelength', 'f', var), cost=20), 'c'
+
+    # ---- vector nodes
+    def n_VECTOR_ROTATE(self, n, p, s, var):
+        v, c = self.inp(n, 'Vector', 'v', var), self.inp(n, 'Center', 'v', var)
+        t, inv = p['rotation_type'], p['invert']
+        if t == 'EULER_XYZ':
+            return self.mk('v', '(mul({0} - {2}, hy_euler_to_matrix({1})) + {2})' if inv else '(mul(hy_euler_to_matrix({1}), {0} - {2}) + {2})',
+                           v, self.inp(n, 'Rotation', 'v', var), c, cost=30), 'v'
+        a = self.inp(n, 'Axis', 'v', var) if t == 'AXIS_ANGLE' else self.c([float(t[0] == k) for k in 'XYZ'])
+        angle = self.inp(n, 'Angle', 'f', var)
+        return self.mk('v', 'hy_vector_rotate({0}, {1}, {2}, {3})', v, c, a, self.neg(angle) if inv else angle, cost=25), 'v'
+
+    def n_VECT_TRANSFORM(self, n, p, s, var):
+        e = self.inp(n, 'Vector', 'v', var)
+        a, b, kind = p['convert_from'], p['convert_to'], p['vector_type']
+        if a == b: return e, 'v'
+        def step(e, fmt, reads=()): return self.mk('v', fmt, e, cost=12, reads=reads)
+        cam = {'POINT': 'hy_transform_point', 'VECTOR': 'hy_transform_dir', 'NORMAL': 'hy_transform_normal'}[kind]
+        if a == 'CAMERA': e = step(e, 'hy_camera_to_world_%s({0})' % kind.lower(), ('cam',))
+        elif a == 'OBJECT': e = step(e, {'POINT': 'hy_transform_point(c.o2w, {0})', 'VECTOR': 'hy_transform_dir(c.o2w, {0})', 'NORMAL': 'hy_normal_o2w(c, {0})'}[kind])
+        if b == 'CAMERA': e = step(e, ('hy_safe_normalize(hy_transform_dir(hy_world_to_camera(), {0}))' if kind == 'NORMAL' else cam + '(hy_world_to_camera(), {0})'), ('cam',))
+        elif b == 'OBJECT': e = step(e, {'POINT': 'hy_transform_point(c.w2o, {0})', 'VECTOR': 'hy_transform_dir(c.w2o, {0})', 'NORMAL': 'hy_normal_w2o(c, {0})'}[kind])
+        return e, 'v'
+
+    def n_NORMAL(self, n, p, s, var):
+        if 'outs' not in n: self.bad(n, 'no output value in the package')
+        self.slot(self.rgb, n['name'])
+        d = np.asarray(n['outs']['Normal'], F)
+        l = np.sqrt(np.dot(d, d))
+        d = self.c(d / l if l > 0 else d * 0)
+        if s == 'Normal': return d, 'v'
+        return self.mk('f', 'dot({0}, hy_safe_normalize({1}))', d, self.inp(n, 'Normal', 'v', var), cost=6), 'f'
+
+    def tangent(self, n, slot=None, axis=2):
+        """svm_node_tangent(): from a UV tangent, or radial around an axis of the generated coordinates.
+        Cycles 5.2 gives neither tangent output a bump offset (measured), so there is no derivative inside a height."""
+        if slot is not None: t = self.mk('v', 'hy_tangent_at(c, %du, {0})' % slot, self.bary(None), cost=25, reads=('tan',))
+        else: t = self.mk('v', 'hy_radial_tangent({0}, %du)' % axis, self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(None), cost=20, reads=('attr',)), cost=3)
+        return self.mk('v', 'hy_tangent_finish(c, {0})', t, cost=15, reads=('N',))
+
+    def n_TANGENT(self, n, p, s, var):
+        if p['direction_type'] == 'UV_MAP': return self.tangent(n, self.slot(self.tangents, 'tan:' + p['uv_map'])), 'v'
+        return self.tangent(n, axis='XYZ'.index(p['axis'])), 'v'
+
+    def n_WIREFRAME(self, n, p, s, var):
+        size = self.inp(n, 'Size', 'f', var)
+        r = self.mk('f', 'hy_wireframe(c, {0}, {1}, %s)' % str(bool(p['use_pixel_size'])).lower(), self.P(var), size, cost=40, zero=True, one=True,
+                    reads=('P', 'tri', 'I', 'ray') if p['use_pixel_size'] else ('P', 'tri'), tags=('unit',))
+        return r, 'f'
+
+    def n_RADIAL_TILING(self, n, p, s, var):
+        v = self.inp(n, 'Vector', 'v', var)
+        co = self.mk('d', '{0}.xy', v, cost=0)
+        sides = self.maxv(self.inp(n, 'Sides', 'f', var), 2)
+        if s == 'Segment ID': return self.mk('f', 'calculate_out_segment_id({0}, {1})', sides, co, cost=10), 'f'
+        k = {'Segment Coordinates': 0, 'Segment Width': 1, 'Segment Rotation': 2}.get(s)
+        if k is None: self.bad(n, f'output {s}')
+        flags = ['true' if k == 0 else 'false', 'true' if k == 1 else 'false', 'true' if p['normalize'] else 'false']
+        q = self.mk('q', 'calculate_out_variables(%s, {0}, {1}, {2})' % ', '.join(flags), sides, self.sat(self.inp(n, 'Roundness', 'f', var)), co, cost=60)
+        if k == 0: return self.mk('v', 'float3({0}.y, {0}.x, 0.0f)', q, cost=0), 'v'
+        return self.comp(q, 2 if k == 1 else 3), 'f'
+
+    n_ShaderNodeRadialTiling = n_RADIAL_TILING       # the type name Blender 5.2 gives the node
+
+    def n_PARTICLE_INFO(self, n, p, s, var):
+        if s == 'Index': return self.mk('f', '(float)c.particle', cost=1), 'f'
+        if s == 'Random': return self.mk('f', 'hy_uint_to_01(hy_hash2(c.particle, 0u))', cost=10), 'f'
+        self.bad(n, f'Particle Info output {s}: the exporter gives no particle data but Index and Random')
+
+    def n_BLACKBODY(self, n, p, s, var): return self.mk('v', 'hy_blackbody({0})', self.inp(n, 'Temperature', 'f', var), cost=20), 'c'
+
     # ---- textures
     def coord(self, n, var):
         """Vector input of a procedural texture, Generated when unlinked."""
@@ -442,12 +543,15 @@ class Mat:
     def n_TEX_VORONOI(self, n, p, s, var):
         f = lambda k: self.inp(n, k, 'f', var) if k in n['ins'] or self.linked(n, k) else self.c(0)
         dim, feat = p['voronoi_dimensions'], p['feature']
-        if dim not in ('2D', '3D'): self.bad(n, f'{dim} voronoi')
+        d = int(dim[0])
         scale = f('Scale')
-        v = self.mul(self.coord(n, var), scale)
-        if dim == '2D': v = self.mk('d', '{0}.xy', v, cost=0)
-        ty = 'float2, int2' if dim == '2D' else 'float3, int3'
-        cells = 9 if dim == '2D' else 27
+        if d == 1: v = self.mul(f('W'), scale)
+        else:
+            v = self.mul(self.coord(n, var), scale)
+            if d == 2: v = self.mk('d', '{0}.xy', v, cost=0)
+            if d == 4: v = self.mk('q', 'float4({0}, {1})', v, self.mul(f('W'), scale), cost=0)
+        ty = {1: 'float, int', 2: 'float2, int2', 3: 'float3, int3', 4: 'float4, int4'}[d]
+        cells = 3 ** d
         det = f('Detail')
         k = 1 + (math.ceil(det.v) if det.v is not None else 4)
         norm = 'true' if p.get('normalize') else 'false'
@@ -456,12 +560,13 @@ class Mat:
         if feat == 'N_SPHERE_RADIUS':
             return self.mk('f', 'hy_voronoi_n_sphere_radius<%s>({0}, saturate({1}))' % ty, v, f('Randomness'), cost=cells * 24), 'f'
         ft = {'F1': 0, 'F2': 1, 'SMOOTH_F1': 2}[feat]
-        me = {'EUCLIDEAN': 0, 'MANHATTAN': 1, 'CHEBYCHEV': 2, 'MINKOWSKI': 3}[p['distance']]
+        me = {'EUCLIDEAN': 0, 'MANHATTAN': 1, 'CHEBYCHEV': 2, 'MINKOWSKI': 3}[p['distance']] if d > 1 else 0       # 1D has no metric
         r = self.mk('V', 'hy_tex_voronoi<%du, %du, %s, %s>({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7})' % (ft, me, norm, ty), v, scale, det, f('Roughness'), f('Lacunarity'),
                     f('Smoothness') if ft == 2 else self.c(0), f('Exponent') if me == 3 else self.c(1), f('Randomness'), cost=cells * k * (60 if ft == 2 else 12) * (5 if ft == 2 else 1))
         if s == 'Distance': return self.mk('f', '{0}.distance', r, cost=0), 'f'
         if s == 'Color': return self.mk('v', '{0}.color', r, cost=0), 'c'
         if s == 'Position': return self.mk('v', '{0}.position', r, cost=0), 'v'
+        if s == 'W': return self.mk('f', '{0}.w', r, cost=0), 'f'
         self.bad(n, f'output {s}')
 
     def n_TEX_WHITE_NOISE(self, n, p, s, var):
@@ -479,6 +584,17 @@ class Mat:
         r = self.mk('f', 'hy_tex_checker({0})', self.mul(self.coord(n, var), self.inp(n, 'Scale', 'f', var)), cost=8, zero=True, one=True, tags=('cmp', 'unit'))
         if s == 'Fac': return r, 'f'
         return self.blend('MIX', r, self.inp(n, 'Color2', 'v', var), self.inp(n, 'Color1', 'v', var)), 'c'
+
+    def n_TEX_BRICK(self, n, p, s, var):
+        f = lambda k: self.inp(n, k, 'f', var)
+        r = self.mk('d', 'hy_tex_brick({0}, {1}, {2}, {3}, {4}, {5}, %s, %d, %s, %d)' % (fnum(p['offset']), p['offset_frequency'], fnum(p['squash']), p['squash_frequency']),
+                    self.mul(self.coord(n, var), f('Scale')), f('Mortar Size'), f('Mortar Smooth'), f('Bias'), f('Brick Width'), f('Row Height'), cost=40)
+        if s == 'Fac': return self.mk('f', '{0}.y', r, cost=0, zero=True, one=True, tags=('unit',)), 'f'
+        return self.mk('v', 'hy_brick_color({0}, {1}, {2}, {3})', r, *[self.inp(n, k, 'v', var) for k in ('Color1', 'Color2', 'Mortar')], cost=6), 'c'
+
+    def n_TEX_MAGIC(self, n, p, s, var):
+        r = self.mk('v', 'hy_tex_magic({0}, {1}, %d, {2})' % p['turbulence_depth'], self.coord(n, var), self.inp(n, 'Scale', 'f', var), self.inp(n, 'Distortion', 'f', var), cost=60)
+        return (r, 'c') if s == 'Color' else (self.mk('f', 'hy_average({0})', r), 'f')
 
     def n_TEX_WAVE(self, n, p, s, var):
         t = 0 if p['wave_type'] == 'BANDS' else 1
@@ -567,6 +683,7 @@ class Mat:
     def n_NEW_GEOMETRY(self, n, p, s, var):
         if s == 'Position': return self.P(var), 'v'
         if s == 'Normal': return self.N(), 'v'
+        if s == 'Tangent': return self.tangent(n), 'v'
         if s == 'True Normal': return self.mk('v', 'c.Ng', cost=0, reads=('Ng',)), 'v'
         if s == 'Incoming':
             if var: self.bad(n, 'Incoming inside a bump height is not supported')
@@ -645,6 +762,20 @@ class Mat:
             ao = self.mk('f', 'hy_ao(c, {0}, {1}, %du, %s, %s)' % (p['samples'], str(p['only_local']).lower(), str(p['inside']).lower()), N, d, cost=3000, reads=('ao',), zero=True, one=True, tags=('unit',))
         return (ao, 'f') if s == 'AO' else (self.mul(self.inp(n, 'Color', 'v', var), ao), 'c')
 
+    # ---- displacement (only as bump)
+    def n_DISPLACEMENT(self, n, p, s, var):
+        f = lambda k: self.inp(n, k, 'f', var)
+        h = self.mul(self.sub(f('Height'), f('Midlevel')), f('Scale'))
+        N = self.normal(n, 'Normal', var)
+        if p['space'] == 'WORLD': return self.mul(N, self.splat(h)), 'v'
+        return self.mk('v', 'hy_displacement_object(c, {0}, {1})', N, h, cost=15), 'v'
+
+    def n_VECTOR_DISPLACEMENT(self, n, p, s, var):
+        v = self.mul(self.sub(self.inp(n, 'Vector', 'v', var), self.splat(self.inp(n, 'Midlevel', 'f', var))), self.splat(self.inp(n, 'Scale', 'f', var)))
+        if p['space'] == 'WORLD': return v, 'v'
+        if p['space'] == 'OBJECT': return self.mk('v', 'hy_transform_dir(c.o2w, {0})', v, cost=5), 'v'
+        return self.mk('v', 'hy_vector_displacement_tangent(c, %du, {0})' % self.slot(self.tangents, 'tan:'), v, cost=40, reads=('tan', 'N')), 'v'
+
     def n_BEVEL(self, n, p, s, var):
         N = self.normal(n, 'Normal', None)
         if self.mode in ('shadow', 'emission'): return N, 'v'
@@ -653,15 +784,33 @@ class Mat:
         return (self.mk('v', 'hy_bevel_with_normal(c, {0}, {1})', b, N, cost=8, reads=('N',)) if self.linked(n, 'Normal') else b), 'v'
 
     # ---- closures ------------------------------------------------------------------------------
-    def leaves(self):
-        """Closure nodes reached from the output with their total weight, in evaluation order."""
+    def output(self):
         outs = [n for n in self.nodes.values() if n['type'] == 'OUTPUT_MATERIAL']
         act = [n for n in outs if n['props'].get('is_active_output')] or outs
         if len(act) > 1: act = [n for n in act if n['props'].get('target') == 'CYCLES'] or [n for n in act if n['props'].get('target') == 'ALL']
         if len(act) != 1: raise Unsupported(f'material "{self.name}": no unique active output')
-        o = act[0]
-        for k in ('Displacement', 'Volume'):
-            if self.linked(o, k): self.bad(o, f'{k} is linked')
+        return act[0]
+
+    def bump_code(self):
+        """Displacement as bump (the material method "Bump Only"): HLSL body that replaces c.N before the surface is evaluated (with
+        its cost), or None. Like Cycles' ShaderGraph::bump_from_displacement: the height is the displacement along the unperturbed normal."""
+        outs = [n for n in self.nodes.values() if n['type'] == 'OUTPUT_MATERIAL']
+        if not outs or not any(self.linked(n, 'Displacement') for n in outs): return None
+        o = self.output()
+        if not self.linked(o, 'Displacement'): return None
+        saved = self.ir, self.memo, self.mode
+        self.ir, self.memo, self.mode = IR(), {}, 'surface'
+        w = .1
+        h = [self.mk('f', 'dot({0}, {1})', self.inp(o, 'Displacement', 'v', v), self.N(), cost=3) for v in (None, (0, w), (1, w))]
+        r = self.mk('v', 'hy_bump(c, {0}, {1}, {2}, c.N, 1.0f, 1.0f, %s, false)' % fnum(w), *h, cost=45, reads=('N', 'Ng'))
+        body, cost = emit(self.ir, [Stmt('c.N = {0};', (r,))]), sum(x.cost for x in reach([r]) if x.v is None)
+        self.ir, self.memo, self.mode = saved
+        return body, cost
+
+    def leaves(self):
+        """Closure nodes reached from the output with their total weight, in evaluation order."""
+        o = self.output()
+        if self.linked(o, 'Volume'): self.bad(o, 'Volume is linked')
         R = {}
 
         def walk(link, w):
@@ -705,15 +854,29 @@ class Mat:
                     N, r, col = self.norm(n), i('Roughness', 'f'), i('Color', 'v')
                     if self.isv(r, 0): body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('DIFFUSE'), (self.mul(col, w), N))]
                     else: body = [Stmt('hy_setup_oren_nayar(s.cl[%d], c, {0}, {1}, {2}, {3});' % self.new_slot('OREN_NAYAR'), (self.mul(col, w), N, r, col), 40)]
+            elif t == 'BSDF_METALLIC':
+                if not self.zero_in(n, 'Thin Film Thickness'): self.bad(n, 'Thin Film Thickness is not 0')
+                if p['distribution'] not in ('GGX', 'MULTI_GGX', 'BECKMANN'): self.bad(n, f'distribution {p["distribution"]}')
+                if what == 'surface': body = self.metallic(n, p, w)
+            elif t == 'BSDF_SHEEN':
+                if p['distribution'] != 'MICROFIBER': self.bad(n, f'distribution {p["distribution"]}')
+                if what == 'surface':
+                    self.flags.add('sheen')
+                    body = [Stmt('hy_setup_sheen(s.cl[%d], c, {0}, {1}, {2});' % self.new_slot('SHEEN'), (self.mul(i('Color', 'v'), w), self.norm(n), self.sat(i('Roughness', 'f'))), 60)]
             elif t == 'BSDF_TRANSLUCENT':
                 if what == 'surface': body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('TRANSLUCENT'), (self.mul(i('Color', 'v'), w), self.validN(self.norm(n))))]
             elif t in ('BSDF_GLOSSY', 'BSDF_ANISOTROPIC'):
-                if not self.zero_in(n, 'Anisotropy'): self.bad(n, 'Anisotropy')
-                if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
+                if p['distribution'] not in ('GGX', 'MULTI_GGX', 'BECKMANN'): self.bad(n, f'distribution {p["distribution"]}')
                 if what == 'surface':
                     col = i('Color', 'v')
-                    body = [Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_glossy(s.cl[%d], c, {0}, {1}, {2}, {3}, %s);\n}}' % (self.new_slot('GGX_PLAIN'), str(p['distribution'] == 'MULTI_GGX').lower()),
-                                 (self.mul(col, w), self.validN(self.norm(n)), self.sat(i('Roughness', 'f')), col), 60)]
+                    wcol = self.mul(col, w)
+                    N, rough, more, aniso = self.validN(self.norm(n)), self.sat(i('Roughness', 'f')), '', []
+                    k = self.new_slot('GGX_PLAIN' + ('_BECKMANN' if p['distribution'] == 'BECKMANN' else ''))
+                    if not self.zero_in(n, 'Anisotropy'):
+                        rough, aniso = self.anisotropy(n, 'glossy', rough, 'Anisotropy', 'Rotation', N)
+                        more = '\n  hy_set_aniso(s.cl[%d], {4}, {5}, {6}, {7});' % k
+                    body = [Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_glossy(s.cl[%d], c, {0}, {1}, {2}, {3}, %s);%s\n}}' % (k, str(p['distribution'] == 'MULTI_GGX').lower(), more),
+                                 (wcol, N, rough, col, *aniso), 60)]
             elif t == 'BSDF_PRINCIPLED':
                 tr, em, body = self.principled(n, p, w, what, tr, em)
             else: self.bad(n, 'shader node is not supported')
@@ -729,14 +892,71 @@ class Mat:
         self.types.append(t)
         return len(self.types) - 1
 
-    def norm(self, n):
-        if not self.linked(n, 'Normal'): return self.N()
-        return self.mk('v', 'hy_safe_normalize_fallback({0}, c.N)', self.inp(n, 'Normal', 'v', None), cost=6, reads=('N',))
+    def norm(self, n, s='Normal'):
+        if not self.linked(n, s): return self.N()
+        return self.mk('v', 'hy_safe_normalize_fallback({0}, c.N)', self.inp(n, s, 'v', None), cost=6, reads=('N',))
+
+    def closure_tangent(self, n):
+        """The Tangent input of a closure, the default tangent of Cycles when unlinked."""
+        if self.linked(n, 'Tangent'): return self.inp(n, 'Tangent', 'v', None)
+        g = self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(None), cost=20, reads=('attr',))
+        return self.mk('v', 'hy_default_tangent(c, {0})', g, cost=40, reads=('N',))
+
+    def anisotropy(self, n, kind, rough, aniso, rotation, axis):
+        """Returns the roughness for the setup function and the statement text and arguments that make the closure anisotropic."""
+        self.flags.add('aniso')
+        al = self.mk('d', 'hy_%s_alpha({0}, {1})' % kind, rough, self.inp(n, aniso, 'f', None), cost=15)
+        return self.mk('f', 'hy_mean_rough({0})', al, cost=6), [al, self.closure_tangent(n), axis, self.inp(n, rotation, 'f', None)]
+
+    def schlick_s(self, eta, rough, N):
+        """ggx_gen_schlick_ior_s at the angle of the incoming ray."""
+        if eta.v is None:
+            self.etas.append(None)
+            return self.mk('f', 'hy_schlick_ior_s({0}, dot(c.I, {1}), {2})', rough, N, eta, cost=20, reads=('I',))
+        if float(eta.v) not in self.etas: self.etas.append(float(eta.v))
+        q = [x for x in self.etas if x is not None].index(float(eta.v))
+        return self.mk('f', 'hy_schlick_c%d({0}, dot(c.I, {1}))' % q, rough, N, cost=10, reads=('I',))
+
+    def layers(self, n, what, w, body):
+        """Sheen and coat of the Principled BSDF: their closures go to body, returns the weight left for what is below."""
+        i = lambda k, ty: self.inp(n, k, ty, None)
+        coated = not self.zero_in(n, 'Coat Weight')
+        coat = self.maxv(i('Coat Weight', 'f'), 0) if coated else self.c(0)
+        lw = w
+        if not self.zero_in(n, 'Sheen Weight'):
+            self.flags.add('sheen')
+            lw = self.splat(w)
+            sheen, tint, rough = self.maxv(i('Sheen Weight', 'f'), 0), self.maxv(i('Sheen Tint', 'v'), 0), self.sat(i('Sheen Roughness', 'f'))
+            N = self.norm(n)
+            if coated:      # the sheen lies on the coat
+                N = self.mk('v', 'hy_safe_normalize_fallback(lerp({0}, {1}, saturate({2})), c.N)', N, self.norm(n, 'Coat Normal'), coat, cost=10, reads=('N',))
+            if what == 'surface':
+                body.append(Stmt('if ({1} > 1e-5f) {{\n  hy_setup_sheen(s.cl[%d], c, {1} * {2} * {0}, {3}, {4});\n}}' % self.new_slot('SHEEN'), (lw, sheen, tint, N, rough), 60))
+            lw = self.mk('v', 'hy_under_sheen(c, {0}, {1}, {2}, {3}, {4})', lw, sheen, tint, rough, N, cost=60, reads=('I',))
+        if not coated: return lw
+        lw, N = self.splat(lw), self.validN(self.norm(n, 'Coat Normal'))
+        rough, eta, tint = self.sat(i('Coat Roughness', 'f')), self.maxv(i('Coat IOR', 'f'), 1), self.maxv(i('Coat Tint', 'v'), 0)
+        al = self.c(0) if self.isv(eta, 1) else self.schlick_s(eta, rough, N)
+        if what == 'surface' and not self.isv(eta, 1):
+            body.append(Stmt('if ({1} > 1e-5f && hy_reflective_caustics(c)) {{\n  hy_setup_coat(s.cl[%d], c, {1}, {0}, {2}, {3}, {4}, {5});\n}}' % self.new_slot('GGX'), (lw, coat, N, rough, eta, al), 90))
+        return self.mk('v', 'hy_under_coat(c, {0}, {1}, {2}, {3}, {4}, {5}, {6})', lw, coat, rough, eta, al, tint, N, cost=90, reads=('Ng', 'I'))
 
     def validN(self, N): return self.mk('v', 'hy_maybe_valid_N(c, {0})', N, cost=30, reads=('Ng', 'I'))
 
+    def metallic(self, n, p, w):
+        i = lambda k, ty: self.inp(n, k, ty, None)
+        conductor = p['fresnel_type'] == 'PHYSICAL_CONDUCTOR'
+        k = self.new_slot(('GGX_CONDUCTOR' if conductor else 'GGX_F82') + ('_BECKMANN' if p['distribution'] == 'BECKMANN' else ''))
+        a, b = (self.maxv(i('IOR', 'v'), 0), self.maxv(i('Extinction', 'v'), 0)) if conductor else (self.sat(i('Base Color', 'v')), self.sat(i('Edge Tint', 'v')))
+        N, rough, more, aniso = self.norm(n), self.sat(i('Roughness', 'f')), '', []
+        if not self.zero_in(n, 'Anisotropy'):
+            rough, aniso = self.anisotropy(n, 'aniso', rough, 'Anisotropy', 'Rotation', N)
+            more = '\n  hy_set_aniso(s.cl[%d], {5}, {6}, {7}, {8});' % k
+        text = 'if (hy_reflective_caustics(c)) {{\n  hy_setup_%s(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);%s\n}}'
+        return [Stmt(text % ('conductor' if conductor else 'f82', k, str(p['distribution'] == 'MULTI_GGX').lower(), more), (self.splat(w), self.validN(N), rough, a, b, *aniso), 90)]
+
     def principled(self, n, p, w, what, tr, em):
-        for k in ('Subsurface Weight', 'Transmission Weight', 'Coat Weight', 'Sheen Weight', 'Anisotropic', 'Thin Film Thickness'):
+        for k in ('Subsurface Weight', 'Transmission Weight', 'Thin Film Thickness'):
             if not self.zero_in(n, k): self.bad(n, f'{k} is not 0')
         if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
         i = lambda k, ty: self.inp(n, k, ty, None)
@@ -747,32 +967,42 @@ class Mat:
             body += b
         if what == 'transparency': return tr, em, []
         w = self.mul(w, al)
-        em, b = self.gather(what, em, self.mul(i('Emission Color', 'v'), i('Emission Strength', 'f')), w, 's.emission += {0};')
+        if self.isv(w, 0): return tr, em, body
+        lw = self.layers(n, what, w, body)
+        em, b = self.gather(what, em, self.mul(i('Emission Color', 'v'), i('Emission Strength', 'f')), lw, 's.emission += {0};')
         body += b
-        if what == 'emission' or self.isv(w, 0): return tr, em, body
+        if what == 'emission': return tr, em, body
         multi = str(p['distribution'] == 'MULTI_GGX').lower()
         base, metal, rough = self.maxv(i('Base Color', 'v'), 0), self.sat(i('Metallic', 'f')), self.sat(i('Roughness', 'f'))
         self.colors.add(base)
         tint, level, ior = self.maxv(i('Specular Tint', 'v'), 0), self.maxv(i('Specular IOR Level', 'f'), 0), self.maxv(i('IOR', 'f'), 1e-5)
         N = self.norm(n)
         VN = self.validN(N)
+        aniso = []
+        if not self.zero_in(n, 'Anisotropic'):
+            rough, aniso = self.anisotropy(n, 'aniso', rough, 'Anisotropic', 'Anisotropic Rotation', N)
+        def set_aniso(k, first):
+            return '  hy_set_aniso(s.cl[%d], {%d}, {%d}, {%d}, {%d});\n' % (k, *range(first, first + 4)) if aniso else ''
         if not (metal.v is not None and metal.v <= 1e-5):
-            s = Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_f82(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);\n}}' % (self.new_slot('GGX_F82'), multi),
-                     (self.splat(self.mul(metal, w)), VN, rough, self.minv(base, 1), self.minv(tint, 1)), 90)
+            k = self.new_slot('GGX_F82')
+            s = Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_f82(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);\n%s}}' % (k, multi, set_aniso(k, 5)),
+                     (self.splat(self.mul(metal, lw)), VN, rough, self.minv(base, 1), self.minv(tint, 1), *aniso), 90)
             body.append(s if metal.v is not None else Stmt(cond=self.mk('b', '({0} > 1e-5f)', metal), body=[s]))
-            w = self.mul(w, self.om(metal))
+            lw, w = self.mul(lw, self.om(metal)) if lw is not w else None, self.mul(w, self.om(metal))
+            if lw is None: lw = w
         if self.isv(w, 0): return tr, em, body
         eta = self.mk('f', 'hy_principled_eta({0}, {1})', ior, level, py=principled_eta, cost=6)
         f0 = self.mk('f', 'hy_principled_f0({0}, {1})', ior, level, py=principled_f0, cost=4)
         dr = self.sat(i('Diffuse Roughness', 'f'))
-        txt, a = '{{\nfloat3 rem = {0};\n', [self.splat(w), N, base]
+        txt, a = '{{\nfloat3 rem = {0};\n', [self.splat(lw), N, base]
         if not self.isv(eta, 1):
             if eta.v is None: self.etas.append(None); sl = 'hy_schlick_ior_s({4}, dot(c.I, {3}), {5})'
             else:
                 if float(eta.v) not in self.etas: self.etas.append(float(eta.v))
                 sl = '$S%d({4}, dot(c.I, {3}))' % self.etas.index(float(eta.v))
-            txt += 'if (%shy_reflective_caustics(c)) {{\n  rem = hy_setup_schlick(s.cl[%d], c, rem, {3}, {4}, {5}, {6}, %s, %s);\n}}\n' % ('' if eta.v is not None else '{5} != 1.0f && ', self.new_slot('GGX'), sl, multi)
-            a += [VN, rough, eta, self.splat(self.mul(tint, f0))]
+            k = self.new_slot('GGX')
+            txt += 'if (%shy_reflective_caustics(c)) {{\n  rem = hy_setup_schlick(s.cl[%d], c, rem, {3}, {4}, {5}, {6}, %s, %s);\n%s}}\n' % ('' if eta.v is not None else '{5} != 1.0f && ', k, sl, multi, set_aniso(k, 7))
+            a += [VN, rough, eta, self.splat(self.mul(tint, f0)), *aniso]
         k = len(a)
         if dr.v is not None and dr.v < 1e-5: txt += 'hy_setup_diffuse(s.cl[%d], {2} * rem, {1});\n}}' % self.new_slot('DIFFUSE')
         else:
@@ -939,9 +1169,20 @@ def schlick_slice(eta):
 
 
 def ramp_decl(i, d):
-    t = np.frombuffer(d[0], F).reshape(-1, 4)
-    return 'static const float4 hy_ramp%d_table[%d] = {\n%s};\nHY_RAMP_LOOKUP(hy_ramp%d, float4, hy_ramp%d_table, %d, %s)\n' % (
-        i, len(t), ',\n'.join('  ' + ', '.join('float4(%s)' % ', '.join(fnum(x) for x in r) for r in t[j:j + 2]) for j in range(0, len(t), 2)), i, i, len(t), str(d[1]).lower())
+    w = d[2] if len(d) > 2 else 4                            # colour ramps: float4; curves: float3 or float
+    t = np.frombuffer(d[0], F).reshape(-1, w)
+    ty = 'float%d' % w if w > 1 else 'float'
+    lit = lambda r: '%s(%s)' % (ty, ', '.join(fnum(x) for x in r)) if w > 1 else fnum(r[0])
+    return 'static const %s hy_ramp%d_table[%d] = {\n%s};\nHY_RAMP_LOOKUP(hy_ramp%d, %s, hy_ramp%d_table, %d, %s)\n' % (
+        ty, i, len(t), ',\n'.join('  ' + ', '.join(lit(r) for r in t[j:j + 2]) for j in range(0, len(t), 2)), i, ty, i, len(t), str(d[1]).lower())
+
+
+TABLE_LIMIT = 8 * 257 * 16      # bytes of static tables in one shader; past about 32 KB the tested GPU driver reads wrong values
+
+
+def check_tables(decls, what):
+    if sum(len(d[0]) for d in decls) > TABLE_LIMIT:
+        raise Unsupported(f'{what}: too many colour ramps and curves (their tables exceed {TABLE_LIMIT} bytes)')
 
 
 def compile_one(index, name, tree, opt):
@@ -953,9 +1194,12 @@ def compile_one(index, name, tree, opt):
         T = m.closures('transparency')
         cut = emit(m.ir, [Stmt('return !({0} != 0.0f);', (m.comp(T, 0),))])
         nd = len(m.decls)
+        cut_bytes = sum(len(d[0]) for d in m.decls)
         cut_decl = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls))
     m.mode = 'shadow'
     transp = emit(m.ir, [Stmt('return {0};', (m.closures('transparency') if kind == 'non_binary' else m.c([0, 0, 0]),))])
+    bump = m.bump_code()
+    if bump and 'c.N' in transp: transp = '  material_bump(c);\n' + transp
     m.mode, em = 'emission', None
     em = m.closures('emission')
     emissive = not m.isv(em, 0)
@@ -967,19 +1211,31 @@ def compile_one(index, name, tree, opt):
     if kind != 'non_binary': st = drop_transparent(st)
     body = emit(m.ir, st)
     cut3 = split_static(m, st, m.colors) if opt.get('cache', True) else None
-    if cut3 and cut3[3] < CACHE_MIN: cut3 = None
+    if cut3 and cut3[3] + (bump[1] if bump else 0) < CACHE_MIN: cut3 = None
     if cut3:
         fix, live, fields, scost = cut3
         bn = batch_noise(m.ir, fix) if opt.get('batch', True) else None
         fix, live = emit(m.ir, bn[0] if bn else fix), emit(m.ir, live)
     m.ir.subst = {}
+    check_tables(m.decls, f'material "{name}"')
     types = m.types
     d = ['#define HY_MAX_CLOSURES %d' % len(types)]
     if types: d.append('#define HY_CL_TYPES %s' % ', '.join('HY_CL_' + t for t in types))
+    pre = 'void material_bump(inout ShadeCtx c)\n{\n' + bump[0] + '}\n\n' if bump else ''
+    if bump:
+        body = '  material_bump(c);\n' + body
+        if cut3:
+            nb = 'n%d' % len(fields)                          # the bumped normal is one more cached value
+            fields = fields + [(nb, 'n')]
+            fix = '  const float3 hy_n0 = c.N;       /* the cache packs normals relative to the unbumped one */\n  material_bump(c);\n  y.%s = c.N;\n' % nb + fix + '  c.N = hy_n0;\n'
+            live = '  c.N = y.%s;\n' % nb + live
+            scost += bump[1]
     d += ['#define HY_CAUSTICS_REFLECTIVE %d' % opt['caustics_reflective'], '#define HY_FILTER_GLOSSY %s' % fnum(1 / opt['blur_glossy'] if opt['blur_glossy'] > 0 else 0),
           '#define HY_BUMP_MAP_CORRECTION %d' % opt['bump_correction'].get(name, 1)]
     etas = [e for e in m.etas if e is not None]
     if None in m.etas: d.append('#define HY_NEED_SCHLICK_IOR_3D')
+    if 'sheen' in m.flags: d.append('#define HY_SHEEN')
+    if 'aniso' in m.flags: d.append('#define HY_ANISOTROPIC')
     if m.etas:
         if etas:
             d.append('#define HY_SCHLICK_DECL ' + ' '.join('static const float hy_schlick_t%d[256] = {%s}; HY_SCHLICK_SLICE(hy_schlick_c%d, hy_schlick_t%d)' % (
@@ -992,7 +1248,7 @@ def compile_one(index, name, tree, opt):
             body = body.replace('$S%d(' % j, 'hy_schlick_c%d(' % q)
             if cut3: live = live.replace('$S%d(' % j, 'hy_schlick_c%d(' % q)
     src = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py. Material %d: %s */\n' % (index, name.replace('*/', '* /'))
-    src += '\n'.join(d) + '\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n\n' + ''.join(ramp_decl(i, x) for i, x in enumerate(m.decls))
+    src += '\n'.join(d) + '\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n\n' + ''.join(ramp_decl(i, x) for i, x in enumerate(m.decls)) + pre
     words = 0
     if cut3:
         # HY_STATIC_WORDS defined = the material can be cached. material_eval() stays the plain version.
@@ -1003,7 +1259,7 @@ def compile_one(index, name, tree, opt):
     src += '\nvoid material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body + '  hy_surface_finish(s, c);\n}\n'
     src += '\nfloat3 material_transparency(inout ShadeCtx c)\n{\n' + transp + '}\n\nfloat3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
     # Shading part for the shared shaders (see share()): without the static code when that is cached
-    code = (ps + 'void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live if cut3 else 'void material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body) + '  hy_surface_finish(s, c);\n}\n'
+    code = ((ps if cut3 else '') + pre + ('void material_live(inout ShadeCtx c, HyStatic y, out Surface s)\n{\n  hy_surface_init(s);\n' + live if cut3 else 'void material_eval(inout ShadeCtx c, out Surface s)\n{\n  hy_surface_init(s);\n' + body)) + '  hy_surface_finish(s, c);\n}\n'
     if emissive: code += 'float3 material_emission(inout ShadeCtx c)\n{\n' + emission + '}\n'
     one = len(etas) == 1 and None not in m.etas                 # one constant IOR: its table goes to the parameters
     head = [x for x in d if not (one and x.startswith('#define HY_SCHLICK_DECL'))] + (['#define HY_SCHLICK_DECL HY_SCHLICK_SLICE_F(hy_schlick_c0, hy_par_table)', 'float hy_par_table(uint i);'] if one else [])
@@ -1014,8 +1270,9 @@ def compile_one(index, name, tree, opt):
                 values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
                 uses_ao='ao' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, max_closures=len(types), closure_types=types,
-                cache=dict(words=words, cost=cut3[3], fields=[k for _, k in fields]) if cut3 else None)
+                cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
     if cut:
+        meta['cut_table_bytes'] = cut_bytes
         ren = lambda s: s.replace('hy_ramp', 'hy_cut%d_ramp' % index)
         cut = ren(cut_decl) + 'bool hy_cutout_%d(ShadeCtx c)\n{\n%s}\n' % (index, ren(cut))
     return src, meta, cut, unit
@@ -1107,15 +1364,17 @@ def build(src, out, only=None, quiet=False, batch=True):
     opt["batch"] = batch
     os.makedirs(out, exist_ok=True)
     lib = hashlib.sha1()
-    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'closures.hlsli', 'ggx_tables.hlsli'):
+    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'radial_tiling.hlsli', 'closures.hlsli', 'ggx_tables.hlsli'):
         with open(os.path.join(SHADERS, f), 'rb') as h: lib.update(h.read())
-    metas, cuts, errs, units = [], [], [], []
+    metas, cuts, errs, units, cut_total = [], [], [], [], 0
     for i, (name, tree) in enumerate(mats):
         if only and name not in only: continue
         try: s, meta, cut, unit = compile_one(i, name, tree, opt)
         except Unsupported as e:
             errs.append(str(e))
             continue
+        cut_total += meta.pop('cut_table_bytes', 0)
+        if cut_total > TABLE_LIMIT: errs.append(f'material "{name}": too many colour ramps and curves in the cutout materials of the scene'); continue
         meta['hash'] = hashlib.sha1(lib.digest() + s.encode()).hexdigest()
         write(os.path.join(out, meta['file']), s)
         metas.append(meta); units.append(unit)

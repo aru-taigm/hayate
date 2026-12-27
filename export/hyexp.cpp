@@ -111,13 +111,15 @@ static inline void oct(f3 n, i16 *o) {
 static inline f3 tri_normal(const f3 *p, const int *cv, const i3 &t) { f3 a = p[cv[t.a[0]]], b = p[cv[t.a[1]]], c = p[cv[t.a[2]]]; return norm_or(cross(b-a, c-a), {0, 0, 1}); }
 // Shading normal per triangle corner. Flat triangles carry the triangle (not polygon) normal, like Cycles.
 struct NormalSrc { const f3 *pos; const int *cv; const i3 *tris; const int *tri_face; const u8 *sharp; const f3 *cn; const f3 *vn; int all_flat; };
+static inline bool is_flat(const NormalSrc &s, i64 t) { return s.all_flat || (s.sharp && s.sharp[s.tri_face[t]]); }
 static inline void corner_normals(const NormalSrc &s, i64 t, f3 o[3]) {
   const i3 &c = s.tris[t];
-  if (s.all_flat || (s.sharp && s.sharp[s.tri_face[t]])) { o[0] = o[1] = o[2] = tri_normal(s.pos, s.cv, c); return; }
+  if (is_flat(s, t)) { o[0] = o[1] = o[2] = tri_normal(s.pos, s.cv, c); return; }
   for (int k = 0; k < 3; k++) o[k] = s.cn ? s.cn[c.a[k]] : s.vn[s.cv[c.a[k]]];
 }
+// A flat triangle is marked in its second corner with a value that oct() never makes; the other two corners carry the normal.
 API void hy_normals(const NormalSrc *s, i64 nt, i16 *out) {
-  par(nt, 16384, [&](i64 a, i64 b) { f3 n[3]; for (i64 i = a; i < b; i++) { corner_normals(*s, i, n); for (int k = 0; k < 3; k++) oct(n[k], out+(3*i+k)*2); } });
+  par(nt, 16384, [&](i64 a, i64 b) { f3 n[3]; for (i64 i = a; i < b; i++) { corner_normals(*s, i, n); for (int k = 0; k < 3; k++) oct(n[k], out+(3*i+k)*2); if (is_flat(*s, i)) out[(3*i+1)*2] = out[(3*i+1)*2+1] = -32768; } });
 }
 
 // ---- tangents: follows MikkTSpace (Morten S. Mikkelsen) on triangles, as Cycles runs it. Groups are kept, so deforming meshes only redo the arithmetic ----

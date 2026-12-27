@@ -81,6 +81,7 @@ def export(ex, w):
         N = ex.a.env_width; env = st.pano(N, N//2); env.astype('<f4').tofile(os.path.join(ex.out, 'env.bin')); r = dict(tree=t.tree, env=dict(file='env.bin', w=N, h=N//2), sun=sun)
         if any(n['type'] == 'TEX_SKY' for n in t.tree['nodes']):                 # the sky changes fast next to the horizon
             la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, 'env_horizon.bin')); r['env_horizon'] = dict(file='env_horizon.bin', w=4096, h=512, elev_min=-la, elev_max=la)
+        r['sampled'] = getattr(w.cycles, 'sampling_method', 'AUTOMATIC') != 'NONE'
         if not ex.a.no_world_check: r['check'] = check(st, env, sun, sky[0] if sky else None)
     finally: st.close(); bpy.data.worlds.remove(W)
     return r
