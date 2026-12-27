@@ -15,6 +15,8 @@ struct Moved { std::vector<float> pos; std::vector<int16_t> nrm; std::map<std::s
 struct Stream { u64 src = 0; u32 off = ST_NONE, kind = 0, bytes = 0; };
 struct Grids { bool object_space = false; std::vector<std::vector<u8>> own; float tex[6]; struct Block { int name; u32 dims[3], bytes; bool color, alpha; float m[12]; DXGI_FORMAT format; const u8 *data; }; std::vector<Block> blocks; };   // of a mesh that stands for a volume; name -1: where it is filled
 struct Mesh {
+  u32 kind = 0, split = 0, quads = 0;      // curves and points: HY_KIND_*, log2(boxes per segment), quads per segment of a ribbon
+  u32 stride() const { return kind ? 16 : 12; } u64 nbox() const { return u64(nt) << split; }
   std::unique_ptr<Grids> grids; int grid_slot = -1;
   std::string name; u32 nv = 0, nt = 0; bool dynamic = false, cut = false, semi = false, opaque = true, local = false, volume = false, surface = false, through = false; std::vector<int> mats; std::vector<u32> first_stream; std::map<std::string, Stream> streams; u32 geo = 0; u32 pos[3] = {ST_NONE, ST_NONE, ST_NONE};
   std::unique_ptr<MeshMove> move; std::vector<std::string> derived;   // streams made by the engine: position and normal before displacement, tangents after it
@@ -34,9 +36,9 @@ struct Scene {
   std::vector<Buffer> geo, blas_heaps; std::vector<Com<ID3D12Resource>> textures; Buffer img_info, env_cdf, bind, stream, matflag, mesh_buf, sobol, filter; Com<ID3D12Resource> env_tex, env_hor; std::vector<Com<ID3D12Resource>> sky_tex; Buffer skies; std::vector<MeshRec> mesh_rec;
   std::vector<std::string> grid_names; u32 ngridmesh = 0; std::unique_ptr<Grids> read_grids(const Json &x, const std::string &who, const std::function<const u8 *(u64, u64)> &at);
   u32 ninstattr = 0;   // Attribute nodes of the types object, instancer and view layer: values per instance
-  FrameCB cb{}; bool has_lamps = false, has_semi = false, has_cut = false, need_noomm = false, rayvis = false; std::string mat_dir; u64 mem_geo = 0, mem_tex = 0, mem_blas = 0, mem_omm = 0; u64 tris = 0;
+  FrameCB cb{}; bool has_lamps = false, has_semi = false, has_cut = false, need_noomm = false, rayvis = false; std::string mat_dir; u64 mem_geo = 0, mem_tex = 0, mem_blas = 0, mem_omm = 0; u64 tris = 0, hairs = 0;
   Buffer dyn_scratch, tlas_scratch, tlas, tlas_noomm, local_tlas, local_desc; u64 tlas_size = 0; u32 max_inst = 0; std::vector<u32> local_list; u64 local_rs = 0, local_ss = 0;
-  std::vector<std::string> common_defs(bool frame = true); bool motion = false, has_sss = false, has_volume = false, has_vary = false; Buffer box_blas; std::vector<D3D12_RAYTRACING_INSTANCE_DESC> local_de; void build_motion(); const u32 *index_of(u32 mesh);
+  std::vector<std::string> common_defs(bool frame = true); bool motion = false, has_sss = false, has_volume = false, has_vary = false; Buffer box_blas; std::vector<D3D12_RAYTRACING_INSTANCE_DESC> local_de; void build_motion(); const u32 *index_of(u32 mesh); bool has_hair = false; void hair_boxes(u32 mesh, const std::vector<const float *> &keys, float *o, float *bounds); void build_hair();
   explicit Scene(Options &op) : o(op) {}
   void load(); void load_materials(); void scan_cutout(Material &m, size_t i); void load_meshes(); void upload_geometry(); void load_images(); void load_world(); void tables(); void build_blas(bool cut_pass); void bake_omm(std::vector<u32> &ms); void build_local();
   std::unique_ptr<FrameData> load_frame(int f); void displace_static(); void displace_frame(FrameData &d); std::unique_ptr<Moved> move_mesh(u32 mi, const float *pos, const int16_t *nrm, const float *dnrm, const std::function<const u8 *(const std::string &)> &stream, const FrameData &d); std::vector<Com<ID3D12PipelineState>> p_disp; bool moves = false;

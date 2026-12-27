@@ -205,3 +205,22 @@ Findings about Cycles:
 - The same happens with a volume in an object, and it can be much more: in a scene with a haze box and a rectangle lamp of 6 km that passes through it, Cycles is 10 % darker with MIS of the lamp than without, and in a real scene with many lamps a wall lost a third of its light. Hayate gives the same with and without MIS, and that agrees with Cycles without MIS.
 - Lamps with MIS switched off are visible to the camera only if some other lamp with an extent has MIS.
 - The light tree counts the sun of a sky texture as part of the world's energy.
+
+## Hair and point clouds
+
+Compiled only into scenes that have some (`HY_HAIR`); all others keep their shaders. `export/curves.py` makes keys (x, y, z, radius) and segments of particle hair, Curves objects and point clouds, and `engine/shaders/curves.hlsli` intersects them.
+
+- A mesh has a `kind`: triangles, ribbons, thick curves, thick straight segments or points. The others are boxes in the acceleration structure (procedural geometry) and are tested in the shader. A segment gets up to four boxes along its length, so that rays meet fewer empty ones.
+- Ribbons are strips of flat quads that face the ray, as in Cycles. Thick curves are found by halving the curve until a cone is close enough, without a stack.
+- A strand does not hit itself again at the start of a ray: the segment that the ray left is kept per path (`U_SELF`).
+- Shadows through transparent hair are colourless and interpolated from the keys, as Cycles bakes them; paths that go through are not. The two disagree, so such scenes use the MIS weights of Cycles.
+- With motion blur the keys of every step are kept, and a box holds a segment over the whole time between two steps.
+- Subsurface scattering, tangent space normal maps and Bevel do nothing on hair, as in Cycles.
+- `shaders/hair.hlsli` has the closures. The lobes of Huang's model are integrated with random numbers, as in Cycles.
+
+Findings about Cycles:
+- An object without a material gets a Principled BSDF with its default values, not a diffuse surface.
+- The open end of a thick curve shows its inside on the CPU, but not on the GPU. Hayate does as the GPU; the references of the two scenes with such ends are made there.
+- Clamping of indirect light darkens glossy hair a lot (up to 12 % in a tile of our scene), and how much depends on how lamps are picked: the light tree alone moved it by 8 %. Without clamping Hayate and Cycles agree to 0.5 %.
+- One poly curve in a Curves object makes the whole object straight segments. The points of Bezier and NURBS curves are taken for keys of a Catmull-Rom spline.
+- A point cloud with an uneven scale is drawn with spheres if a single object uses it and with ellipsoids if several do. The exporter refuses the first case.

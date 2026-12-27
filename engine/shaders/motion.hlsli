@@ -16,12 +16,15 @@ void motion_time(uint slot, uint k) {        // the time prepare.hlsl gave the c
 }
 uint motion_step(uint steps, out float t) { int m = int(steps) - 1, i = min(int(g_time * m), m - 1); t = g_time * m - i; return uint(i); }
 uint motion_mesh_record(uint mesh) { ByteAddressBuffer b = ResourceDescriptorHeap[H_MOTION]; return b.Load(4u + mesh * 4u); }
-// record: steps, vertices, triangles, 0; then per step positions and normals
+// record: steps, bytes of the positions, bytes of the normals, 0; then per step positions and normals
 void motion_mesh(uint mesh) {
   g_def = motion_mesh_record(mesh); if (g_def == ST_NONE) return;
-  ByteAddressBuffer b = ResourceDescriptorHeap[H_MOTION]; uint3 r = b.Load3(g_def); uint i = motion_step(r.x, g_def_t), size = (r.y + r.z) * 12u; g_def_a = g_def + 16u + i * size; g_def_b = g_def_a + size; g_def = r.y * 12u;   // from here on: bytes of the positions
+  ByteAddressBuffer b = ResourceDescriptorHeap[H_MOTION]; uint3 r = b.Load3(g_def); uint i = motion_step(r.x, g_def_t), size = r.y + r.z; g_def_a = g_def + 16u + i * size; g_def_b = g_def_a + size; g_def = r.y;   // from here on: bytes of the positions
 }
 float3 motion_vert(uint i) { ByteAddressBuffer b = ResourceDescriptorHeap[H_MOTION]; return asfloat(b.Load3(g_def_a + i * 12u)) * (1.0f - g_def_t) + asfloat(b.Load3(g_def_b + i * 12u)) * g_def_t; }
+#if HY_HAIR
+float4 motion_key(uint i) { ByteAddressBuffer b = ResourceDescriptorHeap[H_MOTION]; return asfloat(b.Load4(g_def_a + i * 16u)) * (1.0f - g_def_t) + asfloat(b.Load4(g_def_b + i * 16u)) * g_def_t; }
+#endif
 float3 motion_nrm(uint corner) {
   ByteAddressBuffer b = ResourceDescriptorHeap[H_MOTION]; return normalize(oct_decode(sn2(b.Load(g_def_a + g_def + corner * 4u))) * (1.0f - g_def_t) + oct_decode(sn2(b.Load(g_def_b + g_def + corner * 4u))) * g_def_t);
 }
@@ -49,12 +52,22 @@ bool motion_triangle(float3 P, float3 D, float tmin, float tmax, float3 a, float
 bool motion_candidate(uint mesh, uint prim, float3 P, float3 D, float tmin, float tmax, out float t, out float2 uv) {
   load_tri(mesh, prim); return motion_triangle(P, D, tmin, tmax, motion_vert(g_vi.x), motion_vert(g_vi.y), motion_vert(g_vi.z), t, uv);
 }
+#if HY_HAIR
+// The boxes inside of a moving instance: triangles that deform, or pieces of curves. prim comes in as the number of the box.
+bool hair_candidate(uint inst, uint mesh, uint box, float3 P, float3 D, float tmin, float tmax, out float t, out float2 uv, out uint prim);
+bool motion_box(uint inst, uint mesh, inout uint prim, float3 P, float3 D, float tmin, float tmax, out float t, out float2 uv) {
+  StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; if (mb[mesh].kind) { uint p; bool hit = hair_candidate(inst, mesh, prim, P, D, tmin, tmax, t, uv, p); prim = p; return hit; }
+  return motion_candidate(mesh, prim, P, D, tmin, tmax, t, uv);
+}
+#else
+bool motion_box(uint inst, uint mesh, uint prim, float3 P, float3 D, float tmin, float tmax, out float t, out float2 uv) { return motion_candidate(mesh, prim, P, D, tmin, tmax, t, uv); }
+#endif
 // Anything between tmin and tmax inside the moving instance, every triangle counts as opaque (Ambient Occlusion)
 bool motion_occluded(uint inst, float3 P, float3 D, float tmin, float tmax) {
   StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; InstRec I = ib[inst]; float3x4 o2w = m34(I.o2w), w2o = m34(I.w2o); motion_transform(inst, o2w, w2o); MeshRec keep = g_mesh; uint3 vi = g_vi; uint pr = g_prim, ka = g_def, kb = g_def_a, kc = g_def_b; float kt = g_def_t; bool hit = false;
   RayDesc r; r.Origin = hy_transform_point(w2o, P); r.Direction = hy_transform_dir(w2o, D); r.TMin = tmin; r.TMax = tmax;
   RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(motion_tlas(I.mesh), 0, 0xff, r);
-  while (q.Proceed()) { float t; float2 b; if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && motion_candidate(I.mesh, q.CandidatePrimitiveIndex(), r.Origin, r.Direction, tmin, tmax, t, b)) { hit = true; q.Abort(); } }
+  while (q.Proceed()) { float t; float2 b; uint k = q.CandidatePrimitiveIndex(); if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && motion_box(inst, I.mesh, k, r.Origin, r.Direction, tmin, tmax, t, b)) { hit = true; q.Abort(); } }
   if (q.CommittedStatus() != COMMITTED_NOTHING) hit = true;
   g_mesh = keep; g_vi = vi; g_prim = pr; g_def = ka; g_def_a = kb; g_def_b = kc; g_def_t = kt; return hit;   // the shading point's own triangle again
 }

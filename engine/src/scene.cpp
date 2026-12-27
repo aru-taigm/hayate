@@ -10,15 +10,17 @@ static u32 make_kind(const std::string &f, const std::string &d, u32 &bytes) {
   bytes = k == ST_F32 ? c * 4 : k == ST_SN16 ? 8 : 4; return c | (k << 4) | (dom << 8);
 }
 const u32 *Scene::index_of(u32 mesh) { auto &d = j["meshes"][mesh]["streams"]["idx"]; return (const u32 *)file(d["file"].str(), d["offset"].u64_(), u64(meshes[mesh].nt) * 12); }
-std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps || (has_volume && frame)) d.push_back("HY_LAMPS=1"); if (has_volume && frame) d.push_back("HY_VOLUME=1"); if (has_vary && frame) d.push_back("HY_VARY=1"); if (motion && frame) d.push_back("HY_MOTION=1"); return d; }
+std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps || (has_volume && frame)) d.push_back("HY_LAMPS=1"); if (has_volume && frame) d.push_back("HY_VOLUME=1"); if (has_vary && frame) d.push_back("HY_VARY=1"); if (motion && frame) d.push_back("HY_MOTION=1"); if (has_hair && frame) d.push_back("HY_HAIR=1"); return d; }
 
 void Scene::load() {
   double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); if (j.has("instance_attrs")) ninstattr = (u32)j["instance_attrs"].size(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
   load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
   // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; volumes that depend on the kind of ray; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
-  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; for (size_t i = 0; i < mats.size(); i++) differ |= mats[i].volume_by_ray && (mats[i].used || i == cb.world_volume); cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
+  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; for (size_t i = 0; i < mats.size(); i++) differ |= mats[i].volume_by_ray && (mats[i].used || i == cb.world_volume); for (auto &m : meshes) differ |= m.kind && m.semi;      /* shadows of curves are grey, paths through them are coloured */ cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
   displace_static(); double t1 = now();
-  build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
+  if (has_hair) build_hair(); build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
+  for (auto &m : meshes) if (m.kind && !m.dynamic) m.boxes = {};
+  if (hairs) LOG("[scene] %.2fM segments of curves and points", hairs / 1e6);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
   LOG("[vram] geometry %.0f MB, textures %.0f MB, BLAS %.0f MB, OMM %.0f MB; process uses %.0f MB of %.0f MB budget", mem_geo / 1e6, mem_tex / 1e6, mem_blas / 1e6, mem_omm / 1e6, u / 1e6, b / 1e6); files.clear();
 }
@@ -37,7 +39,7 @@ void Scene::load_materials() {
   auto names = [](const Json &x, const char *pre) { std::vector<std::string> r; for (auto &s : x.a) r.push_back(s.str().rfind(pre, 0) == 0 || std::string(pre).empty() ? s.str() : pre + s.str()); return r; };
   for (auto &x : a.a) {
     size_t i = x["index"].u(); if (i >= mats.size()) fail("materials_meta.json: index out of range"); Material &m = mats[i]; if (x["name"].str() != m.name) fail("material %zu: meta says '%s', scene says '%s'", i, x["name"].str().c_str(), m.name.c_str());
-    m.file = x["file"].str(); m.attrs = names(x["attrs"], ""); m.uvs = names(x["uvs"], "uv:"); m.tangents = names(x["tangents"], "tan:"); m.emissive = x["emissive"].boolean(); m.uses_ao = x["uses_ao"].boolean(); m.thin = x["thin"].boolean(); m.uses_bevel = x["uses_bevel"].boolean(); m.sss = x.has("subsurface") && x["subsurface"].boolean(); m.nclosures = x["max_closures"].i(); u32 f = 0; if (x.has("volume") && x["volume"].t == Json::Obj) { m.volume = true; m.volume_by_ray = x["volume"]["by_ray"].boolean(); f |= MF_VOLUME; if (x["volume"]["varies"].boolean()) { m.vary = true; m.vary_own = x["volume"]["own"].boolean(); m.vary_generated = x["volume"]["generated"].boolean(); if (x["volume"].has("grids")) for (auto &g : x["volume"]["grids"].a) m.grids.push_back(g.i()); m.vary_exact = x["volume"].has("exact") && x["volume"]["exact"].boolean(); m.vary_flags = (x["volume"]["phases"].i() ? VG_SCATTERS : 0) | (x["volume"]["emits"].boolean() ? VG_EMITS : 0) | (m.volume_by_ray ? VG_BY_RAY : 0) | (m.vary_exact ? VG_EXACT : 0); f |= MF_VARY; } if (!x["volume"]["surface"].boolean()) f |= MF_NOSURF; } for (auto &v : x["values"].a) m.values.push_back(v["index"].i());
+    m.file = x["file"].str(); m.attrs = names(x["attrs"], ""); m.uvs = names(x["uvs"], "uv:"); m.tangents = names(x["tangents"], "tan:"); m.emissive = x["emissive"].boolean(); m.uses_ao = x["uses_ao"].boolean(); if (x.has("uses_hair") && x["uses_hair"].boolean()) has_hair = true;      /* its shader wants the fields of curves, also on triangles */ m.thin = x["thin"].boolean(); m.uses_bevel = x["uses_bevel"].boolean(); m.sss = x.has("subsurface") && x["subsurface"].boolean(); m.nclosures = x["max_closures"].i(); u32 f = 0; if (x.has("volume") && x["volume"].t == Json::Obj) { m.volume = true; m.volume_by_ray = x["volume"]["by_ray"].boolean(); f |= MF_VOLUME; if (x["volume"]["varies"].boolean()) { m.vary = true; m.vary_own = x["volume"]["own"].boolean(); m.vary_generated = x["volume"]["generated"].boolean(); if (x["volume"].has("grids")) for (auto &g : x["volume"]["grids"].a) m.grids.push_back(g.i()); m.vary_exact = x["volume"].has("exact") && x["volume"]["exact"].boolean(); m.vary_flags = (x["volume"]["phases"].i() ? VG_SCATTERS : 0) | (x["volume"]["emits"].boolean() ? VG_EMITS : 0) | (m.volume_by_ray ? VG_BY_RAY : 0) | (m.vary_exact ? VG_EXACT : 0); f |= MF_VARY; } if (!x["volume"]["surface"].boolean()) f |= MF_NOSURF; } for (auto &v : x["values"].a) m.values.push_back(v["index"].i());
     if (x.has("cache") && x["cache"].t == Json::Obj) m.cost = x["cache"]["cost"].f();
     if (o.cache_mb > 0 && x.has("cache") && x["cache"].t == Json::Obj) { m.cache_words = x["cache"]["words"].i(); if (m.cache_words > 6) m.cache_words = 0; if (m.cache_words) f |= MF_CACHE; }
     auto &c = x["cutout"]; std::string k = c["kind"].str(); if (k == "binary") f |= MF_CUTOUT; else if (k == "non_binary") f |= MF_SEMI; else if (k != "none" && k != "always_opaque") fail("material %s: unknown cutout kind '%s'", m.name.c_str(), k.c_str());
@@ -63,24 +65,27 @@ std::unique_ptr<Grids> Scene::read_grids(const Json &x, const std::string &who, 
 }
 void Scene::load_meshes() {
   auto &jm = j["meshes"], &jmat = j["materials"]; meshes.resize(jm.size());
+  for (auto &x : jm.a) if (x.has("kind")) { has_hair = true; if (x["kind"].str() != "points") for (auto &k : x["materials"].a) { u32 &f = mats.at(k.i()).flags; if (f & MF_CUTOUT) f = (f & ~MF_CUTOUT) | MF_SEMI; } }   // the shadow of a curve is interpolated between its keys, never cut out
   for (size_t i = 0; i < jm.size(); i++) {
     auto &x = jm[i]; Mesh &m = meshes[i]; m.name = x["name"].str(); m.nv = x["nverts"].u(); m.nt = x["ntris"].u(); m.dynamic = x["dynamic"].boolean(); tris += m.nt; for (auto &k : x["materials"].a) { m.mats.push_back(k.i()); if (k.i() < 0 || k.i() >= (int)mats.size()) fail("mesh %s: material index %d out of range", m.name.c_str(), k.i()); }
     if (m.mats.empty()) fail("mesh %s has no material slot", m.name.c_str());
+    if (x.has("kind")) { std::string k = x["kind"].str(); m.kind = k == "ribbon" ? HY_KIND_RIBBON : k == "thick" ? HY_KIND_THICK : k == "linear" ? HY_KIND_LINEAR : k == "points" ? HY_KIND_POINT : 0; if (!m.kind) fail("mesh %s: unknown kind '%s'", m.name.c_str(), k.c_str()); tris -= m.nt; hairs += m.nt; m.quads = m.kind == HY_KIND_RIBBON ? (u32)std::clamp(x["quads"].i(), 1, 16) : 1; }
     { auto &b = x["bounds"]; for (int k = 0; k < 6; k++) m.bounds[k] = float(b[k / 3][k % 3].num()); }
     if (x.has("texspace")) { m.has_tex = true; for (int k = 0; k < 6; k++) m.tex[k] = float(x["texspace"][k / 3][k % 3].num()); }
     if (x.has("grids")) { m.grids = read_grids(x["grids"], "mesh " + m.name, [&](u64 a, u64 n) { return file("geometry.bin", a, n); }); for (auto &b : m.grids->blocks) { m.grids->own.emplace_back(b.data, b.data + u64(b.dims[0]) * b.dims[1] * b.dims[2] * b.bytes); b.data = m.grids->own.back().data(); }      /* the file is closed when the first frame starts */ m.grid_slot = (int)ngridmesh++; }
     if (x.has("move") && !o.clay) { m.move = std::make_unique<MeshMove>(); m.move->nv = m.nv; m.move->nt = m.nt; m.move->corner = x["move"].str() == "CORNER"; moves = true; }
     for (auto &s : x["streams"].o) { if (s.first == "dvtx" || s.first == "dnrm" || s.first.rfind("uvt:", 0) == 0) continue;
       Stream t; auto &d = s.second; t.src = d["offset"].u64_(); std::string f = d["format"].str(), dom = d["domain"].str(); u64 n = dom == "POINT" ? m.nv : dom == "TRI" ? m.nt : u64(m.nt) * 3;
-      if (s.first == "idx") t.bytes = 12; else if (s.first == "mat") t.bytes = 2; else if (s.first == "nrm") t.bytes = 4; else t.kind = make_kind(f, dom, t.bytes);
-      if ((s.first == "idx" && f != "u32x3") || (s.first == "mat" && f != "u16") || (s.first == "nrm" && f != "snorm16x2") || (s.first == "pos" && f != "f32x3")) fail("mesh %s: stream %s has format %s", m.name.c_str(), s.first.c_str(), f.c_str());
+      if (s.first == "idx") t.bytes = 12; else if (s.first == "mat") t.bytes = 2; else if (s.first == "nrm") t.bytes = m.kind ? 12 : 4; else t.kind = make_kind(f, dom, t.bytes);
+      if ((s.first == "idx" && f != "u32x3") || (s.first == "mat" && f != "u16") || (s.first == "nrm" && f != (m.kind ? "f32x3" : "snorm16x2")) || (s.first == "pos" && f != (m.kind ? "f32x4" : "f32x3"))) fail("mesh %s: stream %s has format %s", m.name.c_str(), s.first.c_str(), f.c_str());
       file(d["file"].str(), t.src, n * t.bytes); m.streams[s.first] = t;
     }
-    for (const char *n : {"pos", "idx", "nrm"}) if (!m.streams.count(n)) fail("mesh %s: stream %s is missing", m.name.c_str(), n);
+    for (const char *n : {"pos", "idx", "nrm"}) if (!m.streams.count(n) && !(m.kind && n[0] == 'n')) fail("mesh %s: stream %s is missing", m.name.c_str(), n);
     // which materials do the triangles really use?
     std::vector<u8> used(m.mats.size(), 0); if (m.streams.count("mat")) { auto &d = x["streams"]["mat"]; const u16 *p = (const u16 *)file(d["file"].str(), m.streams["mat"].src, u64(m.nt) * 2); for (u32 t = 0; t < m.nt; t++) { if (p[t] >= m.mats.size()) fail("mesh %s: triangle %u has slot %u of %zu", m.name.c_str(), t, p[t], m.mats.size()); used[p[t]] = 1; } } else used[0] = 1;
-    bool sss = false; for (size_t k = 0; k < used.size(); k++) sss |= used[k] && mats[m.mats[k]].sss; if (sss) has_sss = m.local = true;   // a path can come out of any face of such an object
-    for (size_t k = 0; k < used.size(); k++) if (used[k]) { Material &q = mats[m.mats[k]]; q.used = true; q.sss_exit |= sss; if (q.flags & MF_CUTOUT) m.cut = true; if (q.flags & MF_SEMI) m.semi = true; if (q.uses_bevel || q.uses_ao) m.local = true; if (q.uses_ao) need_noomm = true; if (q.volume) m.volume = has_volume = true; if (q.vary) { m.vary = has_vary = true; if (q.vary_generated && ((m.dynamic && !m.grids) || !m.has_tex)) fail("mesh %s: the volume varies in space (Generated coordinates of a mesh that changes its shape)", m.name.c_str()); } (q.flags & MF_NOSURF ? m.through : m.surface) = true; }
+    bool sss = false; for (size_t k = 0; k < used.size(); k++) sss |= used[k] && mats[m.mats[k]].sss; if (sss) { has_sss = true; m.local = !m.kind; } if (m.kind) sss = false;   // a path can come out of any face of such an object
+    for (size_t k = 0; k < used.size(); k++) if (used[k]) { Material &q = mats[m.mats[k]]; q.used = true; q.sss_exit |= sss || (m.kind && q.sss); if (q.flags & MF_CUTOUT) m.cut = true; if (q.flags & MF_SEMI) m.semi = true; if (q.uses_bevel || q.uses_ao) m.local |= !m.kind; if (q.uses_ao) need_noomm = true; if (q.volume) m.volume = has_volume = true; if (q.vary) { m.vary = has_vary = true; if (q.vary_generated && ((m.dynamic && !m.grids) || !m.has_tex)) fail("mesh %s: the volume varies in space (Generated coordinates of a mesh that changes its shape)", m.name.c_str()); } (q.flags & MF_NOSURF ? m.through : m.surface) = true; }
+    if (m.kind) { m.volume = false; m.surface = true; }
     if (m.volume && m.mats.size() > 255) fail("mesh %s: volumes on objects with more than 255 materials are not supported", m.name.c_str());
     if (m.move) {
       auto &v = *m.move; auto at = [&](const char *n) { auto &d = x["streams"][n]; return d["offset"].u64_(); }; auto src = [&](const char *n, u64 b) { return file(x["streams"][n]["file"].str(), at(n), b); };
@@ -88,10 +93,11 @@ void Scene::load_meshes() {
       std::vector<u8> plain(m.mats.size()); for (size_t k = 0; k < m.mats.size(); k++) { auto &q = jmat[m.mats[k]]; plain[k] = q.has("displacement") && q["displacement"].str() == "DISPLACEMENT"; } for (u32 t = 0; t < m.nt; t++) v.renew[t] = v.corner || plain[mt[t]];
       std::vector<std::vector<u32>> part(m.mats.size()); for (u32 k = 0; k < m.nv; k++) if (vx[k] != 0xffffffffu) part[mt[vx[k] / 3]].push_back(k); for (size_t k = 0; k < part.size(); k++) if (!part[k].empty()) { v.parts.push_back({m.mats[k], (u32)v.order.size(), (u32)part[k].size()}); v.order.insert(v.order.end(), part[k].begin(), part[k].end()); }
     }
-    for (size_t k = 0; k < used.size(); k++) if (used[k]) for (auto *l : {&mats[m.mats[k]].attrs, &mats[m.mats[k]].tangents}) for (auto &n : *l) if (n.find(":*") != n.npos && !m.streams.count(n)) {
+    if (!m.kind) for (size_t k = 0; k < used.size(); k++) if (used[k]) for (auto *l : {&mats[m.mats[k]].attrs, &mats[m.mats[k]].tangents}) for (auto &n : *l) if (n.find(":*") != n.npos && !m.streams.count(n)) {
       std::string uv = n.rfind("tan:*displaced:", 0) == 0 ? n.substr(15) : ""; bool pos = n == "attr:*position"; if (!pos && n != "tan:*normal" && !m.streams.count("tan:" + uv)) continue;   // no such UV map: reads 0 like any missing stream
       if (!pos && n != "tan:*normal" && m.move && !m.move->uv.count(uv)) { auto &d = x["streams"]; std::string u = "uvt:" + uv; if (!d.has(u.c_str())) fail("mesh %s: no UV map to compute tangents from", m.name.c_str()); const float *p = (const float *)file(d[u.c_str()]["file"].str(), d[u.c_str()]["offset"].u64_(), u64(m.nt) * 24); m.move->uv[uv].assign(p, p + u64(m.nt) * 6); }
       Stream t; t.kind = make_kind(pos ? "f32x3" : "snorm16x4", pos ? "POINT" : "CORNER", t.bytes); m.streams[n] = t; m.derived.push_back(n); moves = true; }
+    if (m.kind == HY_KIND_RIBBON || m.kind == HY_KIND_THICK) { const u32 most = m.kind == HY_KIND_THICK ? 4 : m.quads; while (m.split < 2 && (2u << m.split) <= most && (u64(m.nt) << (m.split + 1)) <= (16ull << 20)) m.split++; if (const char *e = getenv("HY_SPLIT")) m.split = std::min<u32>(atoi(e), m.split); }
     m.opaque = !m.cut && !m.semi && !m.through; has_cut |= m.cut; has_semi |= m.semi;
   }
 }
@@ -99,7 +105,7 @@ void Scene::upload_geometry() {
   // plan: every stream goes into a chunk of at most GEO_CHUNK bytes, a mesh never spans two chunks
   std::vector<u64> size(1, 0);
   for (auto &m : meshes) {
-    u64 need = 0; auto n = [&](const std::string &s, const Stream &t) { u64 e = (t.kind >> 8) == ST_POINT ? m.nv : (t.kind >> 8) == ST_TRI ? m.nt : u64(m.nt) * 3; if (s == "idx" || s == "mat") e = m.nt; if (s == "nrm") e = u64(m.nt) * 3; if (s == "pos") e = m.nv; return (e * t.bytes + 15) & ~15ull; };
+    u64 need = 0; auto n = [&](const std::string &s, const Stream &t) { u64 e = (t.kind >> 8) == ST_POINT ? m.nv : (t.kind >> 8) == ST_TRI ? m.nt : u64(m.nt) * 3; if (s == "idx" || s == "mat") e = m.nt; if (s == "nrm") e = m.kind ? m.nv : u64(m.nt) * 3; if (s == "pos") e = m.nv; return (e * t.bytes + 15) & ~15ull; };
     int copies = m.dynamic && o.aov_on ? 3 : 1; for (auto &s : m.streams) need += n(s.first, s.second) * (s.first == "pos" ? copies : 1); if (need > GEO_CHUNK) fail("mesh %s needs %.0f MB of geometry, more than one buffer can hold", m.name.c_str(), need / 1e6);
     if (size.back() + need > GEO_CHUNK) size.push_back(0); m.geo = (u32)size.size() - 1;
     for (auto &s : m.streams) { s.second.off = (u32)size.back(); u64 k = n(s.first, s.second); if (s.first == "pos") for (int c = 0; c < 3; c++) m.pos[c] = s.second.off + u32(k * (c < copies ? c : 0)); size.back() += k * (s.first == "pos" ? copies : 1); }
@@ -203,7 +209,7 @@ void Scene::tables() {
   std::vector<u32> bd, st, mf; mesh_rec.resize(meshes.size()); std::map<std::pair<u32, std::vector<u32>>, u32> seen;
   for (size_t i = 0; i < meshes.size(); i++) {
     Mesh &m = meshes[i]; MeshRec &r = mesh_rec[i]; auto off = [&](const char *n) { auto f = m.streams.find(n); return f == m.streams.end() ? ST_NONE : f->second.off; };
-    r = {}; r.geo = m.geo; r.pos = m.pos[0]; r.idx = off("idx"); r.mat = off("mat"); r.nrm = off("nrm"); r.island = off("island"); r.bind = u32(bd.size() / 2); r.flags = m.dynamic ? MESH_DYNAMIC : 0; r.pos_prev = m.pos[0]; r.pos_next = m.pos[0]; r.nslots = (u32)m.mats.size();
+    r = {}; r.geo = m.geo; r.pos = m.pos[0]; r.idx = off("idx"); r.mat = off("mat"); r.nrm = off("nrm"); r.island = off("island"); r.bind = u32(bd.size() / 2); r.flags = m.dynamic ? MESH_DYNAMIC : 0; r.pos_prev = m.pos[0]; r.pos_next = m.pos[0]; r.nslots = (u32)m.mats.size(); r.kind = m.kind | m.split << 4 | m.quads << 8; if (!m.kind) r.kind = 0;
     for (int k : m.mats) { Material &q = mats[k]; bd.push_back(k); bd.push_back(u32(st.size() / 2)); m.first_stream.push_back(u32(st.size() / 2)); auto add = [&](const std::string &n) { auto f = m.streams.find(n); st.push_back(f == m.streams.end() ? ST_NONE : f->second.off); st.push_back(f == m.streams.end() ? 0 : f->second.kind); }; for (auto &n : q.attrs) add(n); for (auto &n : q.uvs) add(n); for (auto &n : q.tangents) add(n); }
   }
   for (auto &m : mats) mf.push_back(m.flags); if (st.empty()) st.assign(2, ST_NONE); if (mf.empty()) mf.push_back(0); if (bd.empty()) bd.assign(2, 0); cb.nmat = (u32)mats.size(); cb.has_semi = has_semi;
@@ -211,6 +217,7 @@ void Scene::tables() {
   G.put(bind, 0, bd.data(), bd.size() * 4); G.put(stream, 0, st.data(), st.size() * 4); G.put(matflag, 0, mf.data(), mf.size() * 4); G.put(mesh_buf, 0, mesh_rec.data(), mesh_rec.size() * sizeof(MeshRec)); G.srv_struct(H_BIND, bind, 8); G.srv_struct(H_STREAM, stream, 8); G.srv_struct(H_MATFLAG, matflag, 4); G.srv_struct(H_MESH, mesh_buf, sizeof(MeshRec)); G.put_flush();
 }
 D3D12_RAYTRACING_GEOMETRY_DESC Scene::geometry(Mesh &m, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC &t, D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC &l) {
+  if (m.kind) { D3D12_RAYTRACING_GEOMETRY_DESC d{}; d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS; d.AABBs.AABBCount = m.nbox(); d.AABBs.AABBs = {m.boxes.va(), 24}; return d; }
   t = {}; t.IndexFormat = DXGI_FORMAT_R32_UINT; t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT; t.IndexCount = m.nt * 3; t.VertexCount = m.nv; auto g = geo[m.geo].va(); t.IndexBuffer = g + m.streams["idx"].off; t.VertexBuffer = {g + m.pos[0], 12};
   D3D12_RAYTRACING_GEOMETRY_DESC d{}; d.Flags = m.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE; if (m.volume) d.Flags |= D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
   if (m.omm_index) { l = {}; l.OpacityMicromapIndexBuffer = {m.omm_index.va(), 4}; l.OpacityMicromapIndexFormat = DXGI_FORMAT_R32_UINT; l.OpacityMicromapArray = m.omm ? m.omm.va() : 0; d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES; d.OmmTriangles = {&t, &l}; }
@@ -242,7 +249,7 @@ void Scene::bake_omm(std::vector<u32> &ms) {
   // Every distinct cutout triangle (same material, same attribute values) gets one micromap; the index buffer refers to it.
   double t0 = now(); struct Tri { u32 mesh, prim, mat, first; }; u64 n_omm = 0, n_tri = 0, unknown = 0, states = 0; Com<ID3D12PipelineState> pso; std::vector<Gpu::Job> jb(1); jb[0].file = "omm.hlsl"; jb[0].defs = common_defs(false); jb[0].defs.push_back("OMM_SAMPLES=6"); jb[0].out = &pso; jb[0].label = "omm bake"; if (has_cut) { jb[0].defs.push_back("HY_CUTOUT_FILE=\"cutout.hlsli\""); jb[0].extra_key = read_text(mat_dir + "/cutout.hlsli"); G.compile(jb); }
   FrameCB fc = cb; Buffer ucb = G.upload(sizeof(FrameCB) + 256, L"bake cb"); memcpy(ucb.map, &fc, sizeof fc); auto &jm = j["meshes"];
-  for (u32 mi : ms) {
+  for (u32 mi : ms) { if (meshes[mi].kind) continue;
     Mesh &m = meshes[mi]; if (!m.cut && !m.semi) continue; const u16 *ts = m.streams.count("mat") ? (const u16 *)file(jm[mi]["streams"]["mat"]["file"].str(), m.streams["mat"].src, u64(m.nt) * 2) : nullptr; std::vector<int> index(m.nt); std::vector<std::vector<Tri>> lv(13); std::vector<std::vector<u32>> owner(13);
     const u32 *idx = (const u32 *)file(jm[mi]["streams"]["idx"]["file"].str(), m.streams["idx"].src, u64(m.nt) * 12);
     struct Src { const u8 *p; u32 bytes, dom; bool uv; }; std::vector<std::vector<Src>> src(m.mats.size()); std::vector<int> texels(m.mats.size(), 0);

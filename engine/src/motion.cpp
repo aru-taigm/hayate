@@ -4,6 +4,7 @@
 // Objects that move or deform while the shutter is open: data and acceleration structures for shaders/motion.hlsli.
 #include "render.h"
 #include <array>
+#include <mutex>
 // As transform_motion_decompose() of Cycles: rotation (polar decomposition), translation, scale matrix. 16 floats per step.
 static void decompose(const float *m, float *o, const float *before) {
   double M[3][3], R[3][3]; for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) R[r][c] = M[r][c] = m[r * 4 + c];
@@ -34,23 +35,23 @@ void Scene::build_motion() {
   auto info = [&](D3D12_RAYTRACING_GEOMETRY_DESC &g, u32 n, D3D12_GPU_VIRTUAL_ADDRESS at, D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in) { motion_inputs(g, in, n, at); D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO pi{}; G.dev->GetRaytracingAccelerationStructurePrebuildInfo(&in, &pi); return pi; };
   D3D12_RAYTRACING_GEOMETRY_DESC g; D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in; auto pi = info(g, 1, ub.va(), in); box_blas = G.buffer(pi.ResultDataMaxSizeInBytes, L"box BLAS", true, AS); Buffer sc = G.buffer(pi.ScratchDataSizeInBytes, L"box scratch");
   auto &L = G.begin(); D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC b{}; b.Inputs = in; b.DestAccelerationStructureData = box_blas.va(); b.ScratchAccelerationStructureData = sc.va(); L.c->BuildRaytracingAccelerationStructure(&b, 0, nullptr); G.uav_barrier(L.c.Get()); G.wait(G.submit(L));
-  for (auto &m : meshes) if (m.dynamic && m.nt) { m.boxes = G.buffer(u64(m.nt) * 24, L"triangle boxes", false); auto p = info(g, m.nt, m.boxes.va(), in); m.box_blas = G.buffer(p.ResultDataMaxSizeInBytes, L"BLAS of boxes", true, AS); m.scratch = std::max<u64>(m.scratch, p.ScratchDataSizeInBytes); mem_blas += p.ResultDataMaxSizeInBytes; }
+  for (auto &m : meshes) if (m.dynamic && m.nt && !m.kind) { m.boxes = G.buffer(u64(m.nt) * 24, L"triangle boxes", false); auto p = info(g, m.nt, m.boxes.va(), in); m.box_blas = G.buffer(p.ResultDataMaxSizeInBytes, L"BLAS of boxes", true, AS); m.scratch = std::max<u64>(m.scratch, p.ScratchDataSizeInBytes); mem_blas += p.ResultDataMaxSizeInBytes; }
 }
 void motion_inputs(D3D12_RAYTRACING_GEOMETRY_DESC &g, D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in, u32 n, D3D12_GPU_VIRTUAL_ADDRESS at) {
   g = {}; g.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS; g.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION; g.AABBs.AABBCount = n; g.AABBs.AABBs = {at, 24};
   in = {}; in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL; in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE; in.NumDescs = 1; in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY; in.pGeometryDescs = &g;
 }
 u64 Renderer::motion_size(const FrameData &d) {
-  u64 z = a16(4 + S.meshes.size() * 4) + a16(u64(d.ninst) * 4); for (auto &q : d.movers) z += 16 + q.steps * 64ull; for (auto &y : d.dyn) if (!y.steps.empty()) z += 32 + y.steps.size() * (u64(S.meshes[y.mesh].nv) + S.meshes[y.mesh].nt) * 12; return z;
+  u64 z = a16(4 + S.meshes.size() * 4) + a16(u64(d.ninst) * 4); for (auto &q : d.movers) z += 16 + q.steps * 64ull; for (auto &y : d.dyn) if (!y.steps.empty()) z += 32 + y.steps.size() * (u64(S.meshes[y.mesh].nv) * S.meshes[y.mesh].stride() + (S.meshes[y.mesh].kind ? 0 : S.meshes[y.mesh].nt * 12ull)); return z;
 }
 // Fills the motion buffer of a frame. box: six floats per instance, the way of an instance that moves (min > max: does not move).
 void Renderer::motion_data(const FrameData &d, u8 *o, std::vector<float> &box) {
   u32 n = d.ninst, nm = (u32)S.meshes.size(); u64 inst = a16(4 + u64(nm) * 4), at = inst + a16(u64(n) * 4); u32 *H = (u32 *)o, *I = (u32 *)(o + inst); H[0] = (u32)inst; memset(H + 1, 255, nm * 4ull); memset(I, 255, n * 4ull); box.resize(u64(n) * 6);
   std::vector<std::array<float, 6>> B(nm); for (u32 i = 0; i < nm; i++) memcpy(&B[i], S.meshes[i].bounds, 24);
   for (auto &y : d.dyn) {
-    Mesh &m = S.meshes[y.mesh]; float *b = B[y.mesh].data(); empty_box(b); if (y.steps.empty()) { grow_points(b, (const float *)y.pos, m.nv); continue; }
-    H[1 + y.mesh] = (u32)at; u32 h[4] = {(u32)y.steps.size(), m.nv, m.nt, 0}; memcpy(o + at, h, 16); at += 16;
-    for (auto &q : y.steps) { memcpy(o + at, q.first, u64(m.nv) * 12); at += u64(m.nv) * 12; memcpy(o + at, q.second, u64(m.nt) * 12); at += u64(m.nt) * 12; grow_points(b, (const float *)q.first, m.nv); } at = a16(at);
+    Mesh &m = S.meshes[y.mesh]; float *b = B[y.mesh].data(); empty_box(b); if (m.kind) memcpy(b, m.bounds, 24); else if (y.steps.empty()) grow_points(b, (const float *)y.pos, m.nv); if (y.steps.empty()) continue;      // the bounds of hair: upload() has just made its boxes
+    H[1 + y.mesh] = (u32)at; const u32 pb = m.nv * m.stride(), nb = m.kind ? 0 : m.nt * 12; u32 h[4] = {(u32)y.steps.size(), pb, nb, 0}; memcpy(o + at, h, 16); at += 16;
+    for (auto &q : y.steps) { memcpy(o + at, q.first, pb); at += pb; if (nb) memcpy(o + at, q.second, nb); at += nb; if (!m.kind) grow_points(b, (const float *)q.first, m.nv); } at = a16(at);
   }
   for (auto &q : d.movers) { I[q.inst] = (u32)at; u32 h[4] = {q.steps, 0, 0, 0}; memcpy(o + at, h, 16); float *p = (float *)(o + at + 16), *last = nullptr; for (u32 k = 0; k < q.steps; k++, p += 16) { float t[16]; decompose(q.tfm + 12 * k, t, last); memcpy(p, t, 64); last = p; } at += 16 + q.steps * 64ull; }
   if (at > 0xfffffff0ull) fail("frame %d: more motion data than a shader can address", d.frame);
@@ -64,4 +65,35 @@ void Renderer::motion_data(const FrameData &d, u8 *o, std::vector<float> &box) {
 void Renderer::motion_boxes(const FrameData::Dyn &y, float *o) {   // box around the way of every triangle; the vertices move on straight lines between the steps
   Mesh &m = S.meshes[y.mesh]; const u32 *ix = S.index_of(y.mesh);
   parallel(m.nt, 8192, [&](i64 a, i64 e) { for (i64 t = a; t < e; t++) { float *b = o + 6 * t; empty_box(b); for (auto &q : y.steps) for (int k = 0; k < 3; k++) grow_points(b, (const float *)q.first + 3ull * ix[3 * t + k], 1); for (int k = 0; k < 3; k++) { float pad = 1e-4f * (b[3 + k] - b[k]) + 1e-6f * std::max(fabsf(b[k]), fabsf(b[3 + k])) + 1e-9f; b[k] -= pad; b[3 + k] += pad; } } });
+}
+
+// ---- curves and points: boxes around the pieces of the segments, see shaders/curves.hlsli ----
+// keys: positions and radii at one or more times, they move on straight lines in between
+void Scene::hair_boxes(u32 mi, const std::vector<const float *> &keys, float *o, float *bounds) {
+  Mesh &m = meshes[mi]; const u32 *ix = index_of(mi); const u32 parts = 1u << m.split; std::mutex mx; empty_box(bounds);
+  parallel(m.nt, 4096, [&](i64 a, i64 e) {
+    float all[6]; empty_box(all);
+    for (i64 t = a; t < e; t++) {
+      const u32 k0 = ix[3 * t], fl = ix[3 * t + 2]; float *b = o + 6 * (t << m.split); for (u32 p = 0; p < parts; p++) empty_box(b + 6 * p);
+      auto add = [](float *q, const float *P, float r) { for (int k = 0; k < 3; k++) q[k] = std::min(q[k], P[k] - r), q[3 + k] = std::max(q[3 + k], P[k] + r); };
+      for (const float *K : keys) {
+        const float *P[4]; P[1] = K + 4ull * k0; if (m.kind == HY_KIND_POINT) { add(b, P[1], P[1][3]); continue; }
+        P[2] = P[1] + 4; P[0] = fl & 1 ? P[1] : P[1] - 4; P[3] = fl & 2 ? P[2] : P[2] + 4;
+        if (m.kind == HY_KIND_LINEAR) { add(b, P[1], P[1][3]); add(b, P[2], P[2][3]); continue; }
+        auto at = [&](float u, float *v, float *d) { float s = 1 - u, n[4] = {-u * s * s, 2 + u * u * (3 * u - 5), 2 + s * s * (3 * s - 5), -s * u * u}, g[4] = {-s * s + 2 * s * u, 2 * u * (3 * u - 5) + 3 * u * u, 2 * s * (3 * u + 2) - 3 * s * s, -2 * s * u + u * u}; for (int k = 0; k < 4; k++) { v[k] = d[k] = 0; for (int i = 0; i < 4; i++) v[k] += .5f * n[i] * P[i][k], d[k] += .5f * g[i] * P[i][k]; } };
+        for (u32 p = 0; p < parts; p++) {
+          const u32 n = m.kind == HY_KIND_RIBBON ? std::max(m.quads >> m.split, 1u) : 1; const float h = 1.f / float(parts * n); float v[4], d[4], w[4], g[4];
+          for (u32 i = 0; i < n; i++) {
+            at((p * n + i) * h, v, d); at((p * n + i + 1) * h, w, g); add(b + 6 * p, v, fabsf(v[3])); add(b + 6 * p, w, fabsf(w[3])); if (m.kind == HY_KIND_RIBBON) continue;      // straight between two points
+            float r = std::max({v[3], v[3] + d[3] * h / 3, w[3] - g[3] * h / 3, w[3], 0.f}); for (int k = 0; k < 4; k++) v[k] += d[k] * h / 3, w[k] -= g[k] * h / 3; add(b + 6 * p, v, r); add(b + 6 * p, w, r);
+          }
+        }
+      }
+      for (u32 p = 0; p < parts; p++) { float *q = b + 6 * p; for (int k = 0; k < 3; k++) { float pad = 1e-4f * (q[3 + k] - q[k]) + 2e-6f * std::max(fabsf(q[k]), fabsf(q[3 + k])) + 1e-9f; q[k] -= pad; q[3 + k] += pad; all[k] = std::min(all[k], q[k]); all[3 + k] = std::max(all[3 + k], q[3 + k]); } }
+    }
+    std::lock_guard<std::mutex> l(mx); for (int k = 0; k < 3; k++) bounds[k] = std::min(bounds[k], all[k]), bounds[3 + k] = std::max(bounds[3 + k], all[3 + k]);
+  });
+}
+void Scene::build_hair() {
+  auto &jm = j["meshes"]; for (u32 i = 0; i < meshes.size(); i++) { Mesh &m = meshes[i]; if (!m.kind || !m.nt) continue; auto &d = jm[i]["streams"]["pos"]; const float *p = (const float *)file(d["file"].str(), d["offset"].u64_(), u64(m.nv) * 16); std::vector<float> b(m.nbox() * 6); hair_boxes(i, {p}, b.data(), m.bounds); m.boxes = G.buffer(b.size() * 4, L"boxes of curves", false); G.put(m.boxes, 0, b.data(), b.size() * 4); G.put_flush(); }
 }

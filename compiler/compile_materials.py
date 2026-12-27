@@ -112,7 +112,7 @@ class Mat:
             for i, (k, (a, b)) in enumerate(list(self.src.items())):
                 if self.nodes[a]['type'] == 'ATTRIBUTE': n = dict(self.nodes[a], name='%s#%d' % (a, i)); self.nodes[n['name']] = n; self.src[k] = (n['name'], b)
         self.attrs, self.uvs, self.tangents, self.images, self.values, self.rgb = [], [], [], [], [], []
-        self.decls, self.flags, self.etas, self.glass = [], set(), [], []
+        self.decls, self.flags, self.etas, self.glass, self.huang = [], set(), [], [], []
         self.colors = set()          # values that are colours >= 0 (stored with a shared exponent in the material cache)
 
     def bad(self, n, why):
@@ -245,7 +245,7 @@ class Mat:
         return self.mk('v', 'hy_transform_point(c.w2o, {0})', self.P(var), cost=9, reads=('P',))
     def generated(self, var):
         if self.mode == 'volume': return self.mk('v', 'Pg', cost=0, reads=('Pg',))            # volume_normalized_position()
-        return self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(var), cost=20, reads=('attr',))
+        return self.mk('v', 'HY_GENERATED(c, %du, {0}, %s)' % (self.attr('generated'), 'c.P' if var is None else '(c.P + c.dPd%s * %s)' % ('xy'[var[0]], fnum(var[1]))), self.bary(var), cost=20, reads=('attr',))
     def grid(self, name): return '%du, Po, %s' % (self.opt['grid_names'].index(name) + 1, str(self.opt['grid_cubic'].get(self.name, False)).lower())
     def grid_index(self, name): return self.opt['grid_names'].index(name) + 1
     def linear(self, k):
@@ -503,12 +503,12 @@ class Mat:
         if s == 'Normal': return d, 'v'
         return self.mk('f', 'dot({0}, hy_safe_normalize({1}))', d, self.inp(n, 'Normal', 'v', var), cost=6), 'f'
 
-    def tangent(self, n, slot=None, axis=2):
+    def tangent(self, n, slot=None, axis=2, out='{0}'):
         """svm_node_tangent(): from a UV tangent, or radial around an axis of the generated coordinates.
         Cycles 5.2 gives neither tangent output a bump offset (measured), so there is no derivative inside a height."""
         if slot is not None: t = self.mk('v', 'hy_tangent_at(c, %du, {0})' % slot, self.bary(None), cost=25, reads=('tan',))
-        else: t = self.mk('v', 'hy_radial_tangent({0}, %du)' % axis, self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(None), cost=20, reads=('attr',)), cost=3)
-        return self.mk('v', 'hy_tangent_finish(c, {0})', t, cost=15, reads=('N',))
+        else: t = self.mk('v', 'hy_radial_tangent({0}, %du)' % axis, self.mk('v', 'HY_TANGENT_GENERATED(c, %du, {0})' % self.attr('generated'), self.bary(None), cost=20, reads=('attr',)), cost=3)
+        return self.mk('v', out.replace('{0}', 'hy_tangent_finish(c, {0})'), t, cost=15, reads=('N',))
 
     def n_TANGENT(self, n, p, s, var):
         if p['direction_type'] == 'UV_MAP': return self.tangent(n, self.tan(p['uv_map'])), 'v'
@@ -712,16 +712,33 @@ class Mat:
     def n_NEW_GEOMETRY(self, n, p, s, var):
         if s == 'Position': return self.P(var), 'v'
         if s == 'Normal': return self.N(), 'v'
-        if s == 'Tangent': return self.tangent(n), 'v'
+        if s == 'Tangent': return self.tangent(n, out='HY_GEOM_TANGENT(c, {0})'), 'v'
         if s == 'True Normal': return self.mk('v', 'c.Ng', cost=0, reads=('Ng',)), 'v'
         if s == 'Incoming':
             if var: self.bad(n, 'Incoming inside a bump height is not supported')
             return self.mk('v', 'c.I', cost=0, reads=('I',)), 'v'
         if s == 'Backfacing': return self.mk('f', '(c.backfacing ? 1.0f : 0.0f)', reads=('bf',), zero=True, one=True, tags=('cmp', 'unit')), 'f'
-        if s == 'Parametric': return self.mk('v', 'float3(1.0f - {0}.x - {0}.y, {0}.x, 0.0f)', self.bary(var)), 'v'
+        if s == 'Parametric': return self.mk('v', 'HY_GEOM_UV(c, float3(1.0f - {0}.x - {0}.y, {0}.x, 0.0f))', self.bary(var)), 'v'
         if s == 'Random Per Island':
             self.flags.add('island')
             return self.mk('f', 'c.island', cost=0, reads=('island',), tags=('unit',)), 'f'
+        self.bad(n, f'output {s}')
+
+    def n_HAIR_INFO(self, n, p, s, var):
+        if self.mode == 'volume': return (self.c([0, 0, 0]), 'v') if s == 'Tangent Normal' else (self.c(0), 'f')
+        self.flags.add('hair')
+        if s in ('Intercept', 'Length', 'Random'): return self.any_attr(n, '*curve_' + s.lower(), 'Fac', var)
+        if s == 'Is Strand': return self.mk('f', '(hy_on_curve(c) ? 1.0f : 0.0f)', reads=('tri',), zero=True, one=True, tags=('cmp', 'unit')), 'f'
+        if s == 'Thickness': return self.mk('f', 'c.curve_thickness', cost=0, reads=('tri',)), 'f'
+        if s == 'Tangent Normal': return self.mk('v', 'hy_tangent_normal(c)', cost=10, reads=('tri', 'I')), 'v'
+        self.bad(n, f'output {s}')
+
+    def n_POINT_INFO(self, n, p, s, var):
+        if self.mode == 'volume': return (self.c([0, 0, 0]), 'v') if s == 'Position' else (self.c(0), 'f')
+        self.flags.add('hair')
+        if s == 'Random': return self.any_attr(n, '*point_random', 'Fac', var)
+        if s == 'Position': return self.mk('v', 'c.point_position', cost=0, reads=('tri',)), 'v'
+        if s == 'Radius': return self.mk('f', 'c.point_radius', cost=0, reads=('tri',)), 'f'
         self.bad(n, f'output {s}')
 
     def n_TEX_COORD(self, n, p, s, var):
@@ -819,7 +836,7 @@ class Mat:
         N = self.normal(n, 'Normal', None)
         if self.mode in ('shadow', 'emission', 'displace'): return N, 'v'
         self.flags.add('bevel')
-        b = self.mk('v', 'hy_bevel(c, {0}, %du)' % p['samples'], self.inp(n, 'Radius', 'f', None), cost=3000, reads=('bevel',))
+        b = self.mk('v', 'HY_BEVEL(c, {0}, %du)' % p['samples'], self.inp(n, 'Radius', 'f', None), cost=3000, reads=('bevel',))
         return (self.mk('v', 'hy_bevel_with_normal(c, {0}, {1})', b, N, cost=8, reads=('N',)) if self.linked(n, 'Normal') else b), 'v'
 
     # ---- closures ------------------------------------------------------------------------------
@@ -997,6 +1014,13 @@ class Mat:
                     body = [Stmt(x, a, 80)]
             elif t == 'BSDF_PRINCIPLED':
                 tr, em, body = self.principled(n, p, w, what, tr, em)
+            elif t == 'BSDF_HAIR':
+                if p['component'] not in ('Reflection', 'Transmission'): self.bad(n, f'component {p["component"]}')
+                if what == 'surface': body = [self.hair(n, p, w)]
+            elif t == 'BSDF_HAIR_PRINCIPLED':
+                if p['model'] not in ('CHIANG', 'HUANG'): self.bad(n, f'model {p["model"]}')
+                if p['parametrization'] not in ('ABSORPTION', 'MELANIN', 'COLOR'): self.bad(n, f'parametrization {p["parametrization"]}')
+                if what == 'surface': body = [self.principled_hair(n, p, w)]
             else: self.bad(n, 'shader node is not supported')
             if body: st += [Stmt(cond=self.ne0(w), body=body)] if w.v is None and w.zero else body
         return tr if what == 'transparency' else em if what == 'emission' else st
@@ -1089,6 +1113,49 @@ class Mat:
             more = '\n  hy_set_aniso(s.cl[%d], {5}, {6}, {7}, {8});' % k
         text = 'if (hy_reflective_caustics(c)) {{\n  hy_setup_%s(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);%s\n}}'
         return [Stmt(text % ('conductor' if conductor else 'f82', k, str(p['distribution'] == 'MULTI_GGX').lower(), more), (self.splat(w), self.validN(N), rough, a, b, *aniso), 90)]
+
+    def hair(self, n, p, w):
+        """Hair BSDF: one reflection or transmission closure."""
+        i = lambda k, ty: self.inp(n, k, ty, None)
+        self.flags.add('hair_bsdf')
+        k = self.new_slot('HAIR_REFLECT' if p['component'] == 'Reflection' else 'HAIR_TRANSMIT')
+        linked = self.linked(n, 'Tangent')
+        return Stmt('hy_setup_hair(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);' % (k, str(linked).lower()),
+                    (self.splat(self.mul(i('Color', 'v'), w)), i('RoughnessU', 'f'), i('RoughnessV', 'f'), i('Offset', 'f'), i('Tangent', 'v') if linked else self.c([0, 0, 0])), 40)
+
+    def principled_hair(self, n, p, w):
+        """Principled Hair BSDF, svm/closure.h: the random factors and the absorption, then one Chiang or Huang closure."""
+        i = lambda k, ty: self.inp(n, k, ty, None)
+        self.flags.add('hair_bsdf')
+        huang, param = p['model'] == 'HUANG', p['parametrization']
+        # The random number: a linked socket, else the attribute of the curve (a mesh has none: 0).
+        uses = not self.zero_in(n, 'Random Roughness') or param == 'MELANIN' and not self.zero_in(n, 'Random Color')
+        if self.linked(n, 'Random'): random = i('Random', 'f')
+        elif not uses: random = self.c(0)
+        else:
+            if not self.zero_in(n, 'Random'): self.bad(n, 'Random is not linked and not 0')
+            random = self.mk('f', 'hy_attr_f(c, %du, {0})' % self.attr('*curve_random'), self.bary(None), cost=15, reads=('attr',))
+        factor = self.mk('f', 'hy_hair_random_factor({0}, {1})', random, i('Random Roughness', 'f'), cost=3) if uses else self.c(1)
+        rough = self.mul(i('Roughness', 'f'), factor)
+        radial = rough if huang else self.mul(i('Radial Roughness', 'f'), factor)
+        if param == 'ABSORPTION': sigma = i('Absorption Coefficient', 'v')
+        elif param == 'COLOR': sigma = self.mk('v', 'hy_hair_sigma_color({0}, {1})', i('Color', 'v'), radial, cost=30)
+        else: sigma = self.mk('v', 'hy_hair_sigma_melanin({0}, {1}, {2}, {3}, {4}, {5})', i('Melanin', 'f'), i('Melanin Redness', 'f'), i('Random Color', 'f'), random,
+                              i('Tint', 'v'), radial, cost=60)
+        weight, offset = self.splat(w), i('Offset', 'f')
+        if not huang:
+            k = self.new_slot('HAIR_CHIANG')
+            return Stmt('hy_setup_hair_chiang(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, {5}, {6});' % k,
+                        (weight, sigma, rough, radial, i('Coat', 'f'), offset, i('IOR', 'f')), 90)
+        ior = i('IOR', 'f')
+        if ior.v is None: self.bad(n, 'Principled Hair (Huang) with a varying IOR')
+        e = float(ior.v)
+        if e not in self.huang: self.huang.append(e)
+        if len(self.huang) > HUANG_IORS: self.bad(n, f'more than {HUANG_IORS} different IORs of Principled Hair (Huang)')
+        lobes = self.mk('v', 'float3({0}, {1}, {2})', i('R lobe', 'f'), i('TT lobe', 'f'), i('TRT lobe', 'f'), cost=1)
+        k = self.new_slot('HAIR_HUANG')
+        return Stmt('if (hy_setup_hair_huang(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, {5}, {6}, %du)) {{\n  hy_add_transparent(s, s.cl[%d].weight);\n  s.cl[%d].weight = 0.0f;\n}}' % (k, 512 * self.huang.index(e), k, k),
+                    (weight, sigma, rough, offset, ior, i('Aspect Ratio', 'f'), lobes), 200)
 
     def bssrdf(self, n, method, w, N, radius, albedo, alpha, ior, g, arg):
         """Text that fills a closure with subsurface scattering and, where a channel may have no radius, a diffuse one."""
@@ -1235,7 +1302,8 @@ class Mat:
 LIVE_READS = {'I', 'cam', 'vis', 'ray'}
 CACHE_KEEP = 60.0      # static values cheaper than this are computed again instead of stored
 CACHE_MIN = 400.0      # materials with less static work than this are not cached
-NORMAL_FMT = ('hy_safe_normalize_fallback(', 'hy_bump(', 'hy_bump_object(', 'hy_normal_map_', 'hy_bevel')
+NORMAL_FMT = ('hy_safe_normalize_fallback(', 'hy_bump(', 'hy_bump_object(', 'hy_normal_map_', 'hy_bevel', 'HY_BEVEL')
+HAIR_FLAGS = {'hair', 'hair_bsdf'}      # curve data is read / a hair closure is filled
 PACK = {'n': 32, 'c': 32, 'v': 48, 'f': 16, 'd': 32, 'q': 64}      # bits: octahedral normal, shared exponent colour, half floats
 
 
@@ -1360,6 +1428,21 @@ def glass_decl(i, eta):
     return ' '.join(out) + ' HY_GLASS_SLICE(hy_glass_c%d, %s)' % (i, ', '.join('hy_glass_%s%d' % (x, i) for x in ('t', 'a', 'it', 'ia')))
 
 
+HUANG_IORS = 4      # each adds 2 KB of static tables
+
+
+def huang_decl(iors):
+    """Per IOR of Huang hair, the slices of ggx_glass_E and ggx_glass_inv_E at its z (the same for eta and 1/eta)."""
+    values = []
+    for eta in iors:
+        z = min(max(math.sqrt(abs((eta - 1) / (eta + 1))), 0), 1) * 15
+        k = min(int(z), 15)
+        for key in ('E', 'inv_E'):
+            t = _T['ggx_glass_' + key].reshape(16, 256)
+            values += list((1 - (z - k)) * t[k] + (z - k) * t[min(k + 1, 15)])
+    return 'static const float hy_huang_table[%d] = {%s};' % (len(values), ', '.join(fnum(x) for x in values))
+
+
 def thin_alpha(rough, ior):
     """hy_thin_alpha() of roughness squared"""
     return min(rough * rough * math.sqrt(max(3.4 * (ior - 1) * (ior - .5) ** 2 / ior ** 3, 0)), 1)
@@ -1385,6 +1468,7 @@ def check_tables(decls, what):
 def compile_one(index, name, tree, opt):
     m = Mat(index, name, tree, opt)
     kind, subst = m.classify(m.closures('transparency'))
+    if kind == 'binary' and m.flags & HAIR_FLAGS: kind, subst = 'non_binary', {}      # the cutout shaders know no curve data
     cut = None
     if kind == 'binary' and opt.get('no_cutout'): kind, subst = 'non_binary', {}     # reference for check/cutout_test.py
     if kind == 'binary':
@@ -1407,7 +1491,7 @@ def compile_one(index, name, tree, opt):
     st = m.closures('surface')
     if kind != 'non_binary': st = drop_transparent(st)
     body = emit(m.ir, st)
-    cut3 = split_static(m, st, m.colors) if opt.get('cache', True) else None
+    cut3 = split_static(m, st, m.colors) if opt.get('cache', True) and not m.flags & HAIR_FLAGS else None      # the cache cells would mix strands
     if cut3 and cut3[3] + (bump[1] if bump else 0) < CACHE_MIN: cut3 = None
     if cut3:
         fix, live, fields, scost = cut3
@@ -1422,9 +1506,13 @@ def compile_one(index, name, tree, opt):
         volume = volume.replace('hy_ramp', 'hy_vol%d_ramp' % index)
         check_tables(m.decls, f'material "{name}"')
         del m.decls[nd:]
-    check_tables(m.decls, f'material "{name}"')
+    check_tables(m.decls + [(bytes(2048 * len(m.huang)),)], f'material "{name}"')      # the Huang tables count too
     types = m.types
     d = ['#define HY_MAX_CLOSURES %d' % len(types)]
+    if m.flags & HAIR_FLAGS: d.append('#ifndef HY_HAIR\n#define HY_HAIR 1\n#endif')
+    if 'hair_bsdf' in m.flags:
+        d += ['#define HY_HAIR_BSDF', '#define HY_RGB_TO_Y float3(%s)' % ', '.join(fnum(x) for x in opt['rgb_to_y'])]
+        if m.huang: d.append('#define HY_HUANG_DECL ' + huang_decl(m.huang))
     if types: d.append('#define HY_CL_TYPES %s' % ', '.join('HY_CL_' + t for t in types))
     pre = 'void material_bump(inout ShadeCtx c)\n{\n' + bump[0] + '}\n\n' if bump else ''
     if bump:
@@ -1478,7 +1566,7 @@ def compile_one(index, name, tree, opt):
     reads = m.attrs + m.uvs + m.tangents + (['island'] if 'island' in m.flags else [])
     meta = dict(index=index, name=name, file='mat_%03d.hlsl' % index, attrs=m.attrs, uvs=m.uvs, tangents=m.tangents, normal_os='normal_os' in m.flags, reads=reads, images=m.images,
                 values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
-                uses_ao='ao' in m.flags, subsurface='sss' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
+                uses_hair=bool(m.flags & HAIR_FLAGS), uses_ao='ao' in m.flags, subsurface='sss' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, displaces=bool(move), max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
     if vol: meta['volume'] = dict(phases=vol[1], by_ray=vol[2], varies=bool(vol[3]) or bool(m.grids), grids=[opt['grid_names'].index(x) for x in m.grids if x != '*velocity'], moves='*velocity' in m.grids, exact='*velocity' not in m.grids and vol[3] == {'gw'} and vol[0].count('hy_grid_f(') == 1 and 'hy_grid_rgb' not in vol[0] and not opt['grid_cubic'].get(name), generated='Pg' in vol[3], emits='v.emission' in vol[0] or 'hy_vol_glow' in vol[0], own=bool(re.search(r'\bc\.(P|o2w|w2o|obj_\w+|particle|inst)\b|hy_inst_attr|hy_\w*particle\w*\(c', vol[0])), surface=m.linked(m.output(), 'Surface'), code=volume)
@@ -1579,7 +1667,7 @@ def build(src, out, only=None, quiet=False, batch=True):
     opt["batch"] = batch
     os.makedirs(out, exist_ok=True)
     lib = hashlib.sha1()
-    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'radial_tiling.hlsli', 'closures.hlsli', 'ggx_tables.hlsli', 'volume.hlsli'):
+    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'radial_tiling.hlsli', 'closures.hlsli', 'hair.hlsli', 'ggx_tables.hlsli', 'volume.hlsli'):
         with open(os.path.join(SHADERS, f), 'rb') as h: lib.update(h.read())
     metas, cuts, vols, errs, units, cut_total = [], [], [], [], [], 0
     for i, (name, tree) in enumerate(mats):

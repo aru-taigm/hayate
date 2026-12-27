@@ -48,16 +48,19 @@ def records(d, V):
 def gen(tests, path):
     attrs, uvs, tans, decls, src = ['attr:generated', 'attr:f1', 'attr:v3', 'attr:col', 'attr:bcol'], ['uv:UVMap', 'uv:UV2'], ['tan:UVMap'], [], []
     opt = dict(values=[], rgb_to_y=[0.2126390, 0.7151687, 0.0721923], caustics_reflective=1, blur_glossy=0, bump_correction={})
+    hair = False
     for i, t in enumerate(tests):
         m = cm.Mat(0, t['name'], t['tree'], opt); m.attrs, m.uvs, m.tangents, m.decls = attrs, uvs, tans, decls
         s, u = m.slot, m.uv
-        m.slot = lambda T, n, s=s: s(T, {'uv:': 'uv:UVMap', 'attr:': 'attr:col', 'tan:': 'tan:UVMap'}.get(n, n) if isinstance(n, str) else n)     # active render layers
+        # active render layers; the curve attributes ('*...') are not on a mesh: a slot that reads 0
+        m.slot = lambda T, n, s=s: 5 if str(n).startswith('attr:*') else s(T, {'uv:': 'uv:UVMap', 'attr:': 'attr:col', 'tan:': 'tan:UVMap'}.get(n, n) if isinstance(n, str) else n)
         first = ''
         if t.get('disp'): src.append('void d%d(inout ShadeCtx c)\n{\n%s}\n' % (i, m.bump_code()[0])); first = '  d%d(c);\n' % i
         e = m.inp(m.nodes[t['root']], 'Color', 'v', None)
+        hair |= bool(m.flags & cm.HAIR_FLAGS)
         src.append('float3 t%d(ShadeCtx c)\n{\n%s%s}\n' % (i, first, emit(m.ir, [Stmt('return {0};', (e,))])))
     assert (len(attrs), len(uvs), len(tans)) == (5, 2, 1), (attrs, uvs, tans)
-    h = '#define HY_MAX_CLOSURES 0\n#define HY_CAUSTICS_REFLECTIVE 1\n#define HY_FILTER_GLOSSY 0.0f\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n#include "test_engine.hlsli"\n'
+    h = ('#define HY_HAIR 1\n' if hair else '') + '#define HY_MAX_CLOSURES 0\n#define HY_CAUSTICS_REFLECTIVE 1\n#define HY_FILTER_GLOSSY 0.0f\n#include "hayate_common.hlsli"\n#include "nodes.hlsli"\n#include "closures.hlsli"\n#include "test_engine.hlsli"\n'
     h += ''.join(cm.ramp_decl(i, x) for i, x in enumerate(decls)) + '\n'.join(src)
     h += '\n[RootSignature("SRV(t0), SRV(t1), UAV(u0)")]\n[numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID)\n{\n  const ShadeCtx c = load_ctx(id.x);\n  const uint o = id.x * %du;\n' % (len(tests) * 12)
     h += ''.join('  u_out.Store3(o + %du, asuint(t%d(c)));\n' % (i * 12, i) for i in range(len(tests))) + '}\n'

@@ -275,6 +275,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         p.thr = beta / (ps * prob); p.dP += tx * p.dD; p.dD = max(p.dD, F.widen_scale * rough); p.mis_pdf = f; p.min_pdf = min(p.min_pdf, f); p.goal = (p.goal & 0xffffffu) | (q8 << 24);
         fl &= ~(PF_REFLECT | PF_SINGULAR | PF_TRANSPARENT | PF_MIS_SKIP); const uint b = bounce + 1u, n = (vr.state & 255u) + 1u; if (b >= F.max_bounce || n >= F.max_volume) fl |= PF_TERM_AFTER_TR;
         p.b0 = (p.b0 & ~255u) | b; p.b1 = trb | (HY_VIS_VOLUME_SCATTER << 8) | (fl << 16); vr.state = min(n, 255u); g_st = sel.s;
+#if HY_HAIR
+        { RWStructuredBuffer<uint2> sf = ResourceDescriptorHeap[U_SELF]; sf[slot] = uint2(ST_NONE, 0); }
+#endif
         ray[slot * 2] = float4(X, 0.0f); ray[slot * 2 + 1] = float4(wi, HY_FLT_MAX);
         if (!(f > 0.0f)) p.thr = 0;
       }

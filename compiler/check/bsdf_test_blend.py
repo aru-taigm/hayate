@@ -117,6 +117,38 @@ case('glass 0 in', lambda b: GS(b, Roughness=0.), 'sheet in')
 case('glass ior 1', lambda b: GS(b, Roughness=.2, IOR=1.), 'sheet')
 case('refraction 0', lambda b: RF(b, Roughness=0.), 'sheet')
 case('thin 0', lambda b: TR(b, Roughness=0., Thin_Wall=True), 'sheet')
+# Hair closures on a flat fan of triangles ('fan', 'fan back', 'fan in'): every triangle has its own first edge, which is dPdu.
+HB = lambda b, comp='Reflection', **k: b.o(b.n('ShaderNodeBsdfHair', dict({'Color': (.8, .6, .4, 1)}, **k), component=comp))
+HP = lambda b, par='COLOR', model='CHIANG', **k: b.o(b.n('ShaderNodeBsdfHairPrincipled', {a.replace('_', ' '): v for a, v in k.items()}, model=model, parametrization=par))
+HU = lambda b, par='COLOR', **k: HP(b, par, 'HUANG', **k)
+hrand = lambda b, k: b.o(b.n('ShaderNodeMath', {0: b.xyz(k, .5), 1: .5}, operation='ADD'))      # about 0 .. 1
+htan = lambda b: b.o(b.n('ShaderNodeVectorMath', {0: b.P(1), 1: (.3, .2, 1)}, operation='CROSS_PRODUCT'))
+for side in ('fan', 'fan back', 'fan in', 'fan in back'):
+    q = side[4:] or 'front'
+    case(f'hair reflect {q}', lambda b: HB(b, RoughnessU=.3, RoughnessV=.5, Offset=.1), side)
+    case(f'hair reflect tangent {q}', lambda b: HB(b, Color=b.rgb(0), Tangent=htan(b), RoughnessU=.2, RoughnessV=.6, Offset=.2), side)
+    case(f'hair transmit {q}', lambda b: HB(b, 'Transmission', RoughnessU=.4, RoughnessV=.8, Offset=-.15), side)
+    case(f'hair transmit tangent {q}', lambda b: HB(b, 'Transmission', Tangent=htan(b), RoughnessU=.25, RoughnessV=.5, Offset=.3), side)
+    case(f'hair chiang color {q}', lambda b: HP(b, Color=base, Roughness=.3, Radial_Roughness=.4, Offset=.035), side)
+    case(f'hair chiang absorption {q}', lambda b: HP(b, 'ABSORPTION', Absorption_Coefficient=(.25, .55, 1.3), Roughness=.55, Radial_Roughness=.3, IOR=1.4, Offset=.1), side)
+    case(f'hair huang color {q}', lambda b: HU(b, Color=base, Roughness=.3, Offset=.035), side)
+for side in ('fan', 'fan back'):
+    q = side[4:] or 'front'
+    case(f'hair chiang melanin random {q}', lambda b: HP(b, 'MELANIN', Melanin=.4, Melanin_Redness=.7, Tint=(.9, .7, .8, 1), Random_Color=.6, Random_Roughness=.5, Random=hrand(b, 0), Roughness=.35, Radial_Roughness=.5), side)
+    case(f'hair chiang coat {q}', lambda b: HP(b, Color=b.rgb(0), Roughness=.6, Radial_Roughness=.9, Coat=.7), side)
+    case(f'hair chiang sharp {q}', lambda b: HP(b, Color=base, Roughness=.08, Radial_Roughness=.12), side)
+    case(f'hair huang R only {q}', lambda b: HU(b, Color=base, Roughness=.4, Offset=.1, TT_lobe=0., TRT_lobe=0.), side)
+    case(f'hair huang TT only {q}', lambda b: HU(b, Color=base, Roughness=.4, R_lobe=0., TRT_lobe=0.), side)
+    case(f'hair huang factors {q}', lambda b: HU(b, 'ABSORPTION', Absorption_Coefficient=(.15, .4, .9), Roughness=.5, IOR=1.4, R_lobe=.3, TT_lobe=.6, TRT_lobe=2.), side)
+    case(f'hair huang melanin random {q}', lambda b: HU(b, 'MELANIN', Melanin=.3, Melanin_Redness=.4, Tint=(.9, .9, .7, 1), Random_Color=.5, Random_Roughness=.3, Random=hrand(b, 1), Roughness=.4), side)
+    case(f'hair huang aspect .7 {q}', lambda b: HU(b, Color=base, Roughness=.35, Aspect_Ratio=.7), side)
+    case(f'hair huang aspect 1.6 {q}', lambda b: HU(b, Color=base, Roughness=.45, Aspect_Ratio=1.6), side)
+    case(f'hair huang sharp {q}', lambda b: HU(b, Color=base, Roughness=.12), side)
+case('hair chiang curve random front', lambda b: HP(b, Color=base, Roughness=.4, Radial_Roughness=.4, Random_Roughness=.8), 'fan')
+case('hair add reflect+transmit front', lambda b: b.o(b.n('ShaderNodeAddShader', {0: HB(b, RoughnessU=.3, RoughnessV=.5, Tangent=htan(b)), 1: HB(b, 'Transmission', RoughnessU=.3, RoughnessV=.5)})), 'fan')
+case('hair mix diffuse reflect front', lambda b: b.o(b.n('ShaderNodeMixShader', {0: b.xyz(2), 1: dif(b), 2: HB(b, RoughnessU=.3, RoughnessV=.6, Offset=.1)})), 'fan')
+case('hair mix diffuse chiang front', lambda b: b.o(b.n('ShaderNodeMixShader', {0: .6, 1: dif(b), 2: HP(b, Color=base, Roughness=.4)})), 'fan')
+case('hair mix principled huang back', lambda b: b.o(b.n('ShaderNodeMixShader', {0: .7, 1: PR(b, Base_Color=base, Roughness=.4), 2: HU(b, Color=base, Roughness=.4)})), 'fan back')
 if os.environ.get('BSDF_TEST'): C = [c for c in C if os.environ['BSDF_TEST'] in c[0]]
 if os.environ.get('BSDF_PART'): a, b = map(int, os.environ['BSDF_PART'].split('/')); C = C[a::b]     # e.g. 0/4: every fourth case, to run parts side by side
 
@@ -131,6 +163,8 @@ def aim(v): sun.rotation_euler = Vector(v).to_track_quat('Z', 'Y').to_euler(); b
 view = np.array(cam.matrix_world.to_3x3() @ Vector((0, 0, 1))); Lb = np.array([.5, .3, -.2]) - view; Lb /= np.linalg.norm(Lb); aim(Lb); Lb = np.array(sun.matrix_world.to_3x3() @ Vector((0, 0, 1)))
 me = bpy.data.meshes.new('sheet'); me.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)]); sh = bpy.data.objects.new('sheet', me); s.collection.objects.link(sh)
 sh.rotation_euler = Vector(view + np.array([.25, .1, .3])).to_track_quat('Z', 'Y').to_euler(); s.render.film_transparent = True
+fm = bpy.data.meshes.new('fan'); ring = [(1.3 * math.cos(2 * math.pi * i / 11), 1.3 * math.sin(2 * math.pi * i / 11), 0) for i in range(11)]
+fm.from_pydata([(0, 0, 0)] + ring, [], [(0, 1 + i, 1 + (i + 1) % 11) for i in range(11)]); fan = bpy.data.objects.new('fan', fm); s.collection.objects.link(fan); fan.rotation_euler = sh.rotation_euler; bpy.context.view_layer.update()
 w = bpy.data.worlds.new('w'); s.world = w
 if not w.node_tree: w.use_nodes = True
 nt = w.node_tree; bg = next((n for n in nt.nodes if n.type == 'BACKGROUND'), None) or nt.nodes.new('ShaderNodeBackground'); wo = next((n for n in nt.nodes if n.type == 'OUTPUT_WORLD'), None) or nt.nodes.new('ShaderNodeOutputWorld'); nt.links.new(bg.outputs[0], wo.inputs[0])
@@ -144,11 +178,14 @@ def render(name, spp):
         for c, nm in enumerate(sp.channelnames): D[nm] = a[..., c]
     f.close(); return D
 rgb = lambda D, n, q='RGB': np.stack([D['ViewLayer.%s.%s' % (n, c)] for c in q], -1)
-info = []; flipped = sheet_in = False
+info = []; flipped = sheet_in = fan_in = False
 for k, (name, f, flip) in enumerate(C):
-    sheet = isinstance(flip, str); o_ = ob; ob.hide_render = sheet; sh.hide_render = not sheet; back = sheet and 'back' in flip; aim(Lb if back else L); inside = sheet and flip.startswith('sheet in')
+    sheet = isinstance(flip, str); is_fan = sheet and flip.startswith('fan'); o_ = ob; ob.hide_render = sheet; sh.hide_render = not sheet or is_fan; fan.hide_render = not is_fan; back = sheet and 'back' in flip; aim(Lb if back else L); inside = sheet and flip.split()[1:2] == ['in']
     if not sheet and flip != flipped: ob.data.flip_normals(); flipped = flip
-    if sheet:
+    if is_fan:
+        ob = fan
+        if inside != fan_in: fm.flip_normals(); fm.update(); fan_in = inside
+    elif sheet:
         ob = sh
         if inside != sheet_in: sh.data.flip_normals(); sheet_in = inside
     m = bpy.data.materials.new('c%d' % k); ob.data.materials.clear(); ob.data.materials.append(m)
@@ -157,9 +194,13 @@ for k, (name, f, flip) in enumerate(C):
     for i, x in enumerate(BASE): n = nt.nodes.new('ShaderNodeOutputAOV'); n.aov_name = 'a%03d' % i; nt.links.new(b.geo(x), n.inputs[0])
     t = hx.Tree(nt, hx.out_material, name)
     sun.hide_render = False; bg.inputs[1].default_value = 0; s.cycles.max_bounces = 0; D = render(name, 1)
+    if 'huang' in name: D.update({k: v for k, v in render(name, 64).items() if k.startswith('ViewLayer.Combined.')})      # Huang hair integrates with random numbers
     if k == 0: print(sorted(D)[:80], flush=True)
     V = [rgb(D, 'a%03d' % i) for i in range(len(BASE))]; V += [rgb(D, 'Combined'), rgb(D, 'Denoising Albedo'), rgb(D, 'Denoising Normal', 'XYZ') @ np.array(cam.matrix_world.to_3x3() @ __import__('mathutils').Matrix.Diagonal((1, 1, -1))).T, rgb(D, 'Denoising Specular Albedo'), np.repeat(D['ViewLayer.Denoising Roughness.X'][..., None], 3, -1)]; mask = np.abs(V[2]).sum(-1) > .5
     sun.hide_render = True; bg.inputs[1].default_value = 1; s.cycles.max_bounces = 1; D = render(name, SPP); V += [rgb(D, 'Combined'), np.repeat(D['ViewLayer.Combined.A'][..., None], 3, -1)]
+    tris = {}
+    if is_fan:                                                   # world corners, in the order Cycles gets them: dPdu and dPdv
+        fm.calc_loop_triangles(); tris = dict(tris=[[list(ob.matrix_world @ fm.vertices[i].co) for i in t.vertices] for t in fm.loop_triangles])
     ob = o_
-    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, backface=bool(inside if sheet else flip), w2o=np.linalg.inv(np.array(ob.matrix_world))[:3].tolist(), sun=(Lb if back else L).tolist())); print('case', k, name, flush=True)
+    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, backface=bool(inside if sheet else flip), w2o=np.linalg.inv(np.array(ob.matrix_world))[:3].tolist(), sun=(Lb if back else L).tolist(), **tris)); print('case', k, name, flush=True)
 json.dump(dict(cases=info, sun=L.tolist(), sun_strength=2.0, dP=cam.data.ortho_scale / RES, spp=SPP), open(os.path.join(OUT, 'cases.json'), 'w')); os.remove(os.path.join(OUT, 'tmp.exr')); print('DONE', flush=True)

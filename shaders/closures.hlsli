@@ -110,6 +110,11 @@ float3 hy_ensure_valid_specular_reflection(float3 Ng, float3 I, float3 N)
 #endif
 float3 hy_maybe_valid_N(ShadeCtx c, float3 N)
 {
+#if HY_HAIR
+  if (hy_on_curve(c)) {
+    return N;
+  }
+#endif
 #if HY_BUMP_MAP_CORRECTION
   if (all(c.Ng == N)) {
     return N;
@@ -240,6 +245,9 @@ void hy_closure_init(out Closure cl)
 #ifdef HY_GLASS
   cl.tint = 0.0f;
   cl.ior_front = 1.0f;
+#endif
+#ifdef HY_HAIR_BSDF
+  cl.hair = 0.0f;
 #endif
 }
 /* bsdf_alloc(): false when the closure is dropped. */
@@ -921,7 +929,7 @@ bool hy_glass_sample(uint type, Closure cl, ShadeCtx c, float3 u, out float3 wo,
   const float pr = hy_average(R) / sum, inv_ior = 1.0f / cl.ior;
   const bool refr = u.z >= pr;
   wo = refr ? (inv_ior * cos_HI + cos_HO) * H - inv_ior * I : 2.0f * cos_HI * H - I;
-  const float cos_NO = dot(cl.N, wo), cos_NgO = thin ? -dot(c.Ng, wo) : dot(c.Ng, wo);
+  const float cos_NO = dot(cl.N, wo), cos_NgO = thin ? -dot(HY_SAMPLE_NG(c, cl.N), wo) : dot(HY_SAMPLE_NG(c, cl.N), wo);
   if ((cos_NgO < 0.0f) != refr || (cos_NO < 0.0f) != refr) {
     return false;
   }
@@ -1070,6 +1078,11 @@ float3 hy_sheen_sample(Closure cl, float3 I, float2 u, out float pdf)
 /* The unlinked Tangent input: around the Z axis of the generated coordinates. */
 float3 hy_default_tangent(ShadeCtx c, float3 generated)
 {
+#if HY_HAIR
+  if (c.kind != 0u) {
+    return hy_safe_normalize(c.dPdu);
+  }
+#endif
   const float3 t = float3(0.5f - generated.y, generated.x - 0.5f, 0.0f);
   const float3 T = hy_safe_normalize_fallback(hy_transform_dir_transposed(c.w2o, t), t);
   return cross(c.N, hy_safe_normalize_fallback(cross(T, c.N), float3(0.0f, 0.0f, 0.0f)));
@@ -1099,6 +1112,10 @@ void hy_set_aniso(inout Closure cl, float2 alpha, float3 T, float3 axis, float r
 }
 #endif
 
+#ifdef HY_HAIR_BSDF
+#include "hair.hlsli"
+#endif
+
 /* ---- closure/bsdf.h: evaluation -------------------------------------------------------------------- */
 
 /* bump_shadowing_term() */
@@ -1107,6 +1124,11 @@ float hy_bump_shadowing(uint type, ShadeCtx c, float3 N, float3 wo, bool is_eval
   if (all(N == c.N)) {
     return 1.0f;
   }
+#if HY_HAIR
+  if (hy_on_curve(c)) {
+    return 1.0f;
+  }
+#endif
   const float cosNsI = dot(c.N, wo);
   const float cosNsN = dot(c.N, N);
   const bool is_diffuse = hy_cl_is_diffuse(type);
@@ -1141,6 +1163,12 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
   if (bump == 0.0f) {
     return f;
   }
+#ifdef HY_HAIR_BSDF
+  if (hy_cl_is_hair(type)) {
+    f = hy_hair_eval(type, cl, c, wo, pdf);
+    return f * bump;
+  }
+#endif
   if (type == HY_CL_DIFFUSE) {
     pdf = max(dot(cl.N, wo), 0.0f) * HY_1_PI;
     f = (float3)pdf;
@@ -1311,7 +1339,7 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
   hy_closure_init(cl);
   uint type = HY_CL_NONE;
   float partial = 0.0f;
-#ifdef HY_GLASS
+#if defined(HY_GLASS) || defined(HY_HAIR_BSDF)
   float u_lobe = 0.0f;   /* what is left of u.z inside the chosen closure */
 #endif
   [unroll] for (i = 0; i < HY_SLOTS; i++) {
@@ -1321,7 +1349,7 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       sampled = (int)i;
       type = hy_cl_types[i];
       cl = s.cl[i];
-#ifdef HY_GLASS
+#if defined(HY_GLASS) || defined(HY_HAIR_BSDF)
       u_lobe = saturate((r - partial) / s.cl[i].sample_weight);
 #endif
     }
@@ -1339,6 +1367,14 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       label = HY_LABEL_SUBSURFACE;
       return true;
     }
+#endif
+#ifdef HY_HAIR_BSDF
+    if (hy_cl_is_hair(type)) {
+      if (!hy_hair_sample(type, cl, c, float3(u.xy, u_lobe), wi, f, p, label, sampled_rough)) {
+        return false;
+      }
+    }
+    else
 #endif
 #ifdef HY_GLASS
     if (hy_cl_transmits(type)) {
@@ -1368,7 +1404,7 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       const float3 F = hy_microfacet_fresnel(type, cl, cos_HI);
       wi = 2.0f * cos_HI * H - c.I;
       const float cos_NO = dot(cl.N, wi);
-      if (all(F == 0.0f) || dot(c.Ng, wi) < 0.0f || cos_NO < 0.0f) {
+      if (all(F == 0.0f) || dot(HY_SAMPLE_NG(c, cl.N), wi) < 0.0f || cos_NO < 0.0f) {
         return false;
       }
       if (singular) {
@@ -1390,7 +1426,7 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
 #ifdef HY_SHEEN
     else if (type == HY_CL_SHEEN) {
       wi = hy_sheen_sample(cl, c.I, u.xy, p);
-      if (!(dot(c.Ng, wi) > 0.0f)) {
+      if (!(dot(HY_SAMPLE_NG(c, cl.N), wi) > 0.0f)) {
         return false;
       }
       f = (float3)p;
@@ -1403,7 +1439,7 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       const bool rough_through = (type == HY_CL_ROUGH_TRANSLUCENT);
       const bool transmit = (type == HY_CL_TRANSLUCENT) || rough_through;
       wi = hy_sample_cos_hemisphere(type == HY_CL_TRANSLUCENT ? -cl.N : cl.N, u.xy, p);
-      const float cos_NgO = dot(c.Ng, wi);
+      const float cos_NgO = dot(HY_SAMPLE_NG(c, cl.N), wi);
       if (transmit ? !(cos_NgO < 0.0f) : !(cos_NgO > 0.0f)) {
         return false;
       }
@@ -1456,6 +1492,11 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
 /* bsdf_albedo() without the weight */
 float3 hy_closure_albedo(uint type, Closure cl, ShadeCtx c)
 {
+#ifdef HY_HAIR_BSDF
+  if (hy_cl_is_hair(type)) {
+    return hy_hair_albedo(type, cl, c);
+  }
+#endif
 #ifdef HY_GLASS
 #ifdef HY_SCHLICK_ALBEDO
   if (hy_cl_base(type) == HY_CL_GGX_GLASS) {
@@ -1498,6 +1539,11 @@ void hy_surface_finish(inout Surface s, ShadeCtx c)
           }
 #endif
         }
+#ifdef HY_HAIR_BSDF
+        if (hy_cl_is_hair(hy_cl_types[i])) {
+          hy_hair_blur(hy_cl_types[i], s.cl[i], blur_roughness);
+        }
+#endif
       }
     }
   }
@@ -1508,7 +1554,11 @@ void hy_surface_finish(inout Surface s, ShadeCtx c)
       if (s.cl[i].sample_weight > 0.0f) {
         const float3 albedo = s.cl[i].weight * hy_closure_albedo(type, s.cl[i], c);
         const float w = hy_average(albedo);
+#ifdef HY_HAIR_BSDF
+        s.normal += (hy_cl_is_hair(type) ? hy_hair_feature_normal(type, s.cl[i], c) : s.cl[i].N) * w;
+#else
         s.normal += s.cl[i].N * w;
+#endif
         const float rough = !hy_cl_is_ggx(type) ? 1.0f : hy_cl_is_aniso(s.cl[i]) ? sqrt(hy_cl_alpha2(s.cl[i])) : s.cl[i].alpha;
         const float dw = hy_smoothstep(0.0f, 0.15f, rough);
         s.albedo += albedo * dw;

@@ -48,6 +48,9 @@ float3 smooth_offset(ShadeCtx c, float3 Ng) {   // shadow_ray_smooth_surface_off
   return n * h;
 }
 float3 shadow_origin(ShadeCtx c, float3 L) {   // shadow_ray_offset()
+#if HY_HAIR
+  if (mesh_kind()) return c.P;
+#endif
   float3 P = c.P; float cut = HY_TERMINATOR_OFFSET; bool self = false;
   float NL = dot(c.N, L); bool tr = NL < 0.0f; NL = abs(NL); float3 Ng = tr ? -c.Ng : c.Ng; float NgL = dot(Ng, L);
   if (cut > 0.0f && !tri_flat(g_prim)) {   // only for smooth faces: a flat one never blocks its own rays
@@ -86,7 +89,13 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT];
   PathRec p = pb[slot]; HitRec h = hb[slot]; float4 r0 = ray[slot * 2], r1 = ray[slot * 2 + 1];
   uint fl = p.b1 >> 16, k = p.sample - 1; motion_time(slot, k);
+#if HY_HAIR
+  g_ray_O = r0.xyz;
+#endif
   ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, r1.xyz, p.dP, p.dD);
+#if HY_HAIR
+  self_store(slot, h.inst);
+#endif
   uint2 bn = tri_binding(h.prim);
 #if HY_SHARED
   bind_material(bn); bind_params(bn.x);
@@ -165,7 +174,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // How often Cycles would pick the map here and not a lamp. Only the MIS weights below that depend on Cycles' own sampling need it.
     float pick_ = 1.0f;
     if (F.nlamp && (F.light_flags & 1u)) {
-      bool through = false; [unroll] for (uint j = 0; j < HY_SLOTS; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT) && any(s.cl[j].weight != 0.0f);
+      bool through = false; [unroll] for (uint j = 0; j < HY_SLOTS; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT || hy_cl_hair_transmits(hy_cl_types[j])) && any(s.cl[j].weight != 0.0f);
       pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { uint q8 = uint(pick_ * 255.0f + 0.5f); pick_ = q8 / 255.0f; p.goal = (p.goal & 0xffffffu) | (q8 << 24); }
     }
     float share = F.env_share * pick_, emis = F.env_mis * (F.light_flags & 16u ? pick_ : 1.0f);
@@ -177,7 +186,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       float pe; float2 euv; De = env_sample(ul.xy, pe, euv);
       if (pe > 0.0f) { bsdf_eval(s, c, De, g, q, rs); if (any(g > 0.0f)) {
         // Light from behind the face, where c.N still sees it, is something no BSDF sample can find: Cycles only counts it with the weight of its own light sampling
-        bool lone = dot(c.N, De) * dot(c.Ng, De) < 0.0f;
+        bool lone = mesh_kind() == 0 && dot(c.N, De) * dot(c.Ng, De) < 0.0f;
         Le = g * env_radiance_uv(euv) * (power_heuristic(pe * (lone ? share : emis), q) / pe);
 #ifdef HY_GLASS
         if (!lone) Le += hy_lone * env_radiance_uv(euv) * ((power_heuristic(pe * share, q) - power_heuristic(pe * emis, q)) / pe);   // the same for refraction without a facet
@@ -197,7 +206,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (c.bounce <= l.max_bounces && lamp_sample(l, c.P, rng2(DIM_LAMP_UV), Pl, Dl, tl, E, pl) && pl > 0.0f) {
           Surface se = s;   // closures that the lamp is invisible to contribute nothing, the pdf stays
 #if HY_SLOTS > 0
-          [unroll] for (uint j = 0; j < HY_SLOTS; j++) if (hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & (!hy_cl_transmits(hy_cl_types[j]) ? LF_GLOSSY : hy_cl_base(hy_cl_types[j]) == HY_CL_GGX_GLASS ? LF_GLOSSY | LF_TRANSMIT : LF_TRANSMIT))) se.cl[j].weight = 0;
+          [unroll] for (uint j = 0; j < HY_SLOTS; j++) if (hy_cl_is_hair(hy_cl_types[j]) ? !(l.flags & (hy_cl_types[j] == HY_CL_HAIR_TRANSMIT ? LF_TRANSMIT : LF_GLOSSY)) : hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & (!hy_cl_transmits(hy_cl_types[j]) ? LF_GLOSSY : hy_cl_base(hy_cl_types[j]) == HY_CL_GGX_GLASS ? LF_GLOSSY | LF_TRANSMIT : LF_TRANSMIT))) se.cl[j].weight = 0;
 #endif
           bsdf_eval(se, c, Dl, g, q, rs);
           pl *= prob; if (any(g > 0.0f)) Ll = g * E * ((lamp_mis(l) ? power_heuristic(pl, q) : 1.0f) / pl);
@@ -245,6 +254,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (!all(isfinite(p.thr))) { RWStructuredBuffer<uint> n = ResourceDescriptorHeap[U_COUNT]; InterlockedAdd(n[CNT_BAD], 1u); key[slot] = KEY_DEAD; return; }
 
 #if HY_SSS
+#if HY_HAIR
+  if ((label & HY_LABEL_SUBSURFACE) && mesh_kind()) { key[slot] = KEY_DEAD; return; }      // no inside to walk through
+#endif
   if (label & HY_LABEL_SUBSURFACE) { sss_enter(slot, c, p, fl, key); return; }
 #endif
 
@@ -304,10 +316,18 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; key[slot] = kv | KEY_NOWAIT;   // free unless the ray is queued again
 #endif
   sr.tbounce++; if (sr.tbounce > F.max_transparent) return;
+#if HY_HAIR
+  g_ray_O = sr.P;
+#endif
   motion_time(slot, p.sample - 1); ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, sr.D, 0, 0); g_streams = tri_binding(h.prim).y;
   c.vis = HY_VIS_SHADOW; c.bounce = depth; c.transparent_bounce = sr.tbounce; c.min_ray_pdf = HY_FLT_MAX;
   c.diffuse_bounce = (p.b0 >> 8) & 255u; c.glossy_bounce = (p.b0 >> 16) & 255u; c.transmission_bounce = p.b0 >> 24;
   rng_setup(slot, p.sample - 1); g_dim = (depth + sr.tbounce + 1u) * DIM_BOUNCE;
+#if HY_HAIR
+  [branch] if (mesh_kind() && mesh_kind() != HY_KIND_POINT) {      // the material at both keys, grey, linear in between
+    float a = 0.0f; [loop] for (uint e = 0; e < 2; e++) { hair_ctx_key(c, float(e)); a += saturate(avg3(material_transparency(c))) * (e ? h.u : 1.0f - h.u); } sr.L *= a;
+  } else
+#endif
   sr.L *= material_transparency(c); sr.tmin = next_t(h.t);
 #if HY_LAMPS
   sr.tbounce |= depth << 16;

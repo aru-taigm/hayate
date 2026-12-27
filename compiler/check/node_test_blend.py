@@ -331,6 +331,20 @@ def disp():
     add('then texco normal', lambda b: D(b, nz(b)), lambda b: b.o(b.n('ShaderNodeTexCoord'), 'Normal'))
 
 
+def hair():
+    """Curves Info and Point Info on a mesh: no strand, attributes 0. With them the shader is built with HY_HAIR, so also nodes that look at the kind."""
+    add = lambda name, f: TESTS.append((name, f))
+    plus = lambda b, x, v: b.o(b.n('ShaderNodeVectorMath', {0: b.P(1), 1: x}, operation='ADD')) if v else b.o(b.n('ShaderNodeMath', {0: b.xyz(0), 1: x}, operation='ADD'))
+    for k, v in (('Is Strand', False), ('Intercept', False), ('Length', False), ('Thickness', False), ('Tangent Normal', True), ('Random', False)):
+        add('hair info ' + k, lambda b, k=k, v=v: plus(b, b.o(b.n('ShaderNodeHairInfo'), k), v))
+    for k, v in (('Position', True), ('Radius', False), ('Random', False)):
+        add('point info ' + k, lambda b, k=k, v=v: plus(b, b.o(b.n('ShaderNodePointInfo'), k), v))
+    add('hair info then tangent', lambda b: b.geo('Tangent'))
+    add('hair info then parametric', lambda b: b.geo('Parametric'))
+    add('hair info then wireframe', lambda b: b.o(b.n('ShaderNodeWireframe', {'Size': .05})))
+    add('hair info then texco normal', lambda b: b.o(b.n('ShaderNodeTexCoord'), 'Normal'))
+
+
 def scene():
     s = bpy.context.scene
     for o in list(bpy.data.objects): bpy.data.objects.remove(o)
@@ -386,14 +400,14 @@ def render_batch(s, ob, k, tests, displaced=False):
     print('batch', k, len(tests), 'tests', int(mask.sum()), 'pixels', flush=True)
 
 
-os.makedirs(OUT, exist_ok=True); s, ob, cam = scene(); reg(); disp(); IM = [i.name for i in bpy.data.images if i.name.startswith('img_')]
+os.makedirs(OUT, exist_ok=True); s, ob, cam = scene(); reg(); disp(); hair(); IM = [i.name for i in bpy.data.images if i.name.startswith('img_')]
 pat = os.environ.get('NODE_TEST', '')
 if pat: TESTS[:] = [t for t in TESTS if pat in t[0]]; DISP[:] = [t for t in DISP if pat in t[0]]
 # at most 60 tests a batch and 6 with a ramp or curve table: one shader holds a limited amount of them
 BATCH = [[]]
 for t in TESTS:
     table = lambda q: 'ramp' in q[0] or 'curve' in q[0]
-    if len(BATCH[-1]) == 60 or table(t) and sum(map(table, BATCH[-1])) == 6: BATCH.append([])
+    if len(BATCH[-1]) == 60 or table(t) and sum(map(table, BATCH[-1])) == 6 or t[0] == 'hair info Is Strand': BATCH.append([])      # HY_HAIR: a shader of their own
     BATCH[-1].append(t)
 for k, x in enumerate(BATCH): render_batch(s, ob, k, x)
 for k, x in enumerate(DISP): render_batch(s, ob, len(BATCH) + k, [x], True)

@@ -8,6 +8,7 @@ import bpy, sys, os, json, time, ctypes, hashlib, argparse, importlib.util, trac
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import volume_grids as VG
+import curves as HC
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 P, I64 = ctypes.c_void_p, ctypes.c_int64
@@ -243,7 +244,13 @@ def needs(tree, name):
             if 'Random Per Island' in u: S.add('island')
             if 'Pointiness' in u: raise Unsupported(f'{name}/{k}: Pointiness')
             if 'Tangent' in u: S.add('attr:generated')
-        elif t in ('HAIR_INFO', 'POINT_INFO', 'VOLUME_INFO'): raise Unsupported(f'{name}/{k}: {t}')
+        elif t == 'HAIR_INFO': S |= {'attr:*curve_'+x.lower() for x in ('Intercept', 'Length', 'Random') if x in u}
+        elif t == 'BSDF_HAIR_PRINCIPLED':
+            if (k, 'Random') not in linked: S.add('attr:*curve_random')
+            if p['model'] == 'HUANG' and ((k, 'Aspect Ratio') in linked or n['ins'].get('Aspect Ratio', 1) != 1): S.add('nrm')
+        elif t == 'POINT_INFO':
+            if 'Random' in u: S.add('attr:*point_random')
+        elif t == 'VOLUME_INFO': raise Unsupported(f'{name}/{k}: {t}')
         elif 'BSDF' in t and 'Tangent' in n['in_types'] and (k, 'Tangent') not in linked and (n['ins'].get('Anisotropic', n['ins'].get('Anisotropy', 0)) or (k, 'Anisotropic') in linked or (k, 'Anisotropy') in linked): S.add('attr:generated')
     return S
 
@@ -332,7 +339,7 @@ NOT_DRAWN = ('EMPTY', 'CAMERA', 'SPEAKER', 'ARMATURE', 'LATTICE', 'LIGHT_PROBE',
 
 class Mesh:
     """One mesh of the package. `me` is looked up again every frame, nothing of Blender is kept."""
-    texspace = grids = None; empty = False
+    texspace = grids = kind = quads = None; empty = False
 
 def attr_ptr(me, name):
     a = me.attributes.get(name); return (ptr(a.data), a) if a is not None and len(a.data) else (None, a)
@@ -441,7 +448,7 @@ class Exporter:
             m = o.DI.wanted(ob)
             if m: o.adapt[ob.session_uid] = o.DI.prepare(s, ob, m); n += 1
         for p in {q.settings for ob in s.objects for q in ob.particle_systems}:                 # number of particles and children as in a render
-            for v, r in (('display_percentage', 100), ('child_percent', p.rendered_child_count), ('display_method', 'RENDER')):
+            for v, r in (('display_step', p.render_step), ('display_percentage', 100), ('child_percent', p.rendered_child_count), ('display_method', 'RENDER')):
                 if getattr(p, v) != r and (v != 'display_method' or p.display_method == 'NONE'): setattr(p, v, r); n += 1
         if s.render.use_simplify: raise Unsupported('Simplify is on')
         if vl.material_override: raise Unsupported('view layer material override')
@@ -529,8 +536,8 @@ class Exporter:
     def material(o, m):
         k = m.as_pointer() if m else 0
         if k in o.mat_i: return o.mat_i[k]
-        if m is None:                                                        # Cycles default surface: diffuse 0.8
-            m = bpy.data.materials.new('__default__'); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); b = nt.nodes.new('ShaderNodeBsdfDiffuse'); b.inputs[0].default_value = (.8, .8, .8, 1); nt.links.new(b.outputs[0], nt.nodes.new('ShaderNodeOutputMaterial').inputs[0])
+        if m is None:                                                        # Cycles default surface: Principled BSDF as a new node
+            m = bpy.data.materials.new('__default__'); m.use_nodes = True; nt = m.node_tree; nt.nodes.clear(); b = nt.nodes.new('ShaderNodeBsdfPrincipled'); nt.links.new(b.outputs[0], nt.nodes.new('ShaderNodeOutputMaterial').inputs[0])
         m = m.original if m.is_evaluated else m
         if m.node_tree is None: raise Unsupported(f'material {m.name}: no node tree')
         t = Tree(m.node_tree, out_material, m.name, o.images.add); out = t.active
@@ -579,30 +586,33 @@ class Exporter:
         if o.cache_state != (st[1], st[4], st[6], st[7]): o.obcache.clear(); o.cache_state = (st[1], st[4], st[6], st[7])           # an object got other data or other materials
         o.quick = None; no = len(o.objmat); cache = o.obcache; dupli = False; first = {}
         n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; par = []; hid = []; rnd = []; col = []; frame_seen = {}; lamps = []
-        for i in o.dg.object_instances:
-            if not i.show_self: continue
-            ob = i.object; ty = ob.type
-            if ty in NOT_DRAWN: continue
+        def one(i, ob, ty, hair):
+            nonlocal n, M, dupli
+            if ty in NOT_DRAWN: return
             inst = i.is_instance; dupli |= inst; k = ob.original.session_uid
-            if not inst and ob.parent and ob.parent.instance_type in ('VERTS', 'FACES'): dupli = True; continue      # the original of such copies is not in a render
+            if not inst and ob.parent and ob.parent.instance_type in ('VERTS', 'FACES'): dupli = True; return      # the original of such copies is not in a render
             if inst:
-                if (ob.hide_render or i.parent.hide_render) and not hidden: continue
+                if (ob.hide_render or i.parent.hide_render) and not hidden: return
                 k = (k, i.parent.original.session_uid, tuple(i.persistent_id))
-            elif k in o.flex and not hidden and ob.hide_render: continue
+            elif k in o.flex and not hidden and ob.hide_render: return
+            if hair: k = (k, 'hair'); dupli = True
             c = cache.get(k)
             if c is None or c[2]:                                            # c[2]: data can be re-created every frame
                 nm = o.names[k] = ob.name; o.who[k] = (ob.original, i.parent.original if inst else None, i.particle_system.settings.original if inst and i.particle_system else None)
-                if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); continue
-                if ty not in ('MESH', 'META', 'VOLUME'):
+                if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); return
+                if ty not in ('MESH', 'META', 'VOLUME', 'CURVES', 'POINTCLOUD'):
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob); o.checked.add(k)
-                g, own = o.geometry_key(ob, inst, i, frame_seen)
+                g, own = o.geometry_key(ob, inst, i, frame_seen) if not hair else (('hair', ob.original.session_uid, *o.object_mats(ob, inst)), True)
                 h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system and i.persistent_id[0] < len(i.particle_system.particles) else 0, o.ray_hidden(ob) | (o.ray_hidden(i.parent) if inst else 0)); cache[k] = c
             g = c[0]
             if g not in live: live[g] = o.live(g, ob); first[g] = (ob.original, c[2])
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
             if n == len(M): M = np.concatenate([M, np.empty_like(M)])
             M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); hid.append(c[5]); col.append(ob.color[:]); keys.append(k); n += 1
+        for i in o.dg.object_instances:
+            ob = i.object; ty = ob.type
+            for hair in ((False,) if i.show_self else ())+((True,) if i.show_particles and ty == 'MESH' and len(ob.particle_systems) and HC.systems(ob) else ()): one(i, ob, ty, hair)
         for u in o.adapt:
             if u not in o.where and (x := [M[j].copy() for j, g in enumerate(mi) if g[0] == 'ad' and g[1] == u]): o.where[u] = x
         o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['pad'][:, 0] = par; R['pad'][:, 1] = hid; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
@@ -612,6 +622,7 @@ class Exporter:
     def live(o, g, ob):
         """What must be known about a geometry after the instance iterator is gone (its objects are temporary): mesh or curve object, name, original, material slots."""
         mesh = ob.type == 'MESH'; me = ob.data if mesh else None; L = dict(me=me, name=ob.name, org=ob.original, ob=None if mesh else ob.original.evaluated_get(o.dg))
+        if g[0] in ('hair', 'curves'): L['me'] = None; L['hair'] = ob.original if g[0] == 'hair' else ob.data; L['name'] += ' (hair)'*(g[0] == 'hair')
         if g not in o.key2mesh:
             sl = ob.material_slots; dm = ob.data.materials; L['slots'] = [sl[i].material if i < len(sl) and (sl[i].link == 'OBJECT' or i >= len(dm)) else dm[i] for i in range(max(len(sl), len(dm)))] or [None]
         if g[0] == 'vol': L['me'] = L['ob'] = None; L['vol'] = o.volume(g, ob, L)
@@ -644,15 +655,55 @@ class Exporter:
         z = np.array(r['tex'][0], 'f'); z = np.where(z != 0, .5/np.where(z != 0, z, 1), 0); return dict(space=bool(r['space']), tex=[*z.tolist(), *(np.array(r['tex'][1], 'f')*z-.5).tolist()], blocks=[dict(name=b['name'], dims=[int(x) for x in b['dims']], format=b['format'], channels=b['channels'], alpha=b.get('alpha', False), m=[float(x) for x in b['m'].ravel()], offset=put(b['data'])) for b in r['blocks']])
     def geometry_key(o, ob, inst, i, seen):
         """Key of the geometry that stays the same over the frames. Second value: look it up again every frame."""
-        mats = tuple((sl.material.original.as_pointer() if sl.material else 0, sl.link) for sl in ob.material_slots); objmat = any(m[1] == 'OBJECT' for m in mats); objmat and not inst and o.objmat.add(ob.original); mk = tuple(m[0] for m in mats) if objmat else ()
-        org = ob.original
+        mk = o.object_mats(ob, inst); org = ob.original
         if ob.type == 'VOLUME' or VG.smoke_modifier(ob): return ('vol', org.session_uid, mk), True
         if org.session_uid in o.adapt and ob.type == 'MESH': return ('ad', org.session_uid, mk), True
+        if ob.type in ('CURVES', 'POINTCLOUD'):
+            p = ob.data.as_pointer()
+            if p not in seen: u = (i.parent if inst else ob).original.session_uid; seen[p] = ('curves', u, sum(1 for v in seen.values() if v[0] == 'curves' and v[1] == u), mk)
+            return seen[p], True
         if ob.type != 'MESH': return ('ob', org.session_uid, mk), True
         if org.type == 'MESH' and org.data is not None and not org.modifiers and not org.data.shape_keys: return ('me', org.data.session_uid, mk), False
         p = ob.data.as_pointer()
-        if p not in seen: u = (i.parent if inst else ob).original.session_uid; seen[p] = ('ev', u, sum(1 for v in seen.values() if v[1] == u), mk)
+        if p not in seen: u = (i.parent if inst else ob).original.session_uid; seen[p] = ('ev', u, sum(1 for v in seen.values() if v[0] == 'ev' and v[1] == u), mk)
         return seen[p], True
+    def object_mats(o, ob, inst):
+        mats = tuple((sl.material.original.as_pointer() if sl.material else 0, sl.link) for sl in ob.material_slots); objmat = any(m[1] == 'OBJECT' for m in mats); objmat and not inst and o.objmat.add(ob.original); return tuple(m[0] for m in mats) if objmat else ()
+
+    # ------------------------------------------------ hair (curves.py)
+    def strands(o, m, lv):
+        """Keys, segments and attributes of a hair geometry now."""
+        x = o.strcache.get(m.key)
+        if x and o.cur is not None and x[0] == o.cur: return x[1]
+        need = set().union(*[o.mats[i]['_needs'] for i in m.materials]); miss = lambda q: o.missing(m.name, q); shape = o.s.cycles_curves.shape; D_ = lv['hair']
+        try: s = HC.from_particles(D_.evaluated_get(o.dg), need, shape, len(m.materials), miss) if m.key[0] == 'hair' else HC.from_points(D_, need, miss) if isinstance(D_, bpy.types.PointCloud) else HC.from_curves(D_, need, shape, miss)
+        except HC.UnsupportedHair as e: raise Unsupported(f'{m.name}: {e}')
+        s.mat = np.clip(s.mat, 0, len(m.materials)-1).astype('u2'); o.strcache[m.key] = (o.cur, s); return s
+    def hair_sources(o, s): return [('position', s.keys.ctypes.data, s.keys.nbytes), ('segments', s.seg.ctypes.data, s.seg.nbytes), ('mat', s.mat.ctypes.data, s.mat.nbytes)]+[(q, a.ctypes.data, a.nbytes) for q, (a, _, _) in s.streams.items()]
+    def static_hair(o, g, lv, name):
+        m = Mesh(); m.key = g; m.name = name; m.index = len(o.meshes); m.dynamic = False; m.streams = {}; m.tan = {}; m.src = []; m.tans = []; m.disp = []; m.mode = 'HAIR'; m.materials = [o.material(x) for x in lv['slots']]; m.mat_names = [o.mats[i]['name'] for i in m.materials]
+        s = o.strands(m, lv); m.nv, m.nt, m.nl, m.npoly = len(s.keys), len(s.seg), 0, 0; m.kind = s.kind; m.quads = 1 << min(max(o.s.cycles_curves.subdivisions, 1), 16)
+        if m.quads > 16: raise Unsupported(f'{name}: more than 4 curve subdivisions')
+        if m.nt == 0: m.empty = True; return m
+        for u in np.unique(s.mat):
+            d = o.mats[m.materials[int(u)]]
+            if any(l[3] == 'Volume' for l in d['tree']['links']): raise Unsupported(f'{name}: volume on hair')
+            if d.get('displacement', 'BUMP') != 'BUMP': raise Unsupported(f'{name}: displacement on hair')
+            if m.kind == 'points' and any(n['type'] == 'BSDF_HAIR_PRINCIPLED' for n in d['tree']['nodes']): raise Unsupported(f'{name}: Principled Hair on a point cloud')      # a point has no direction: Cycles sends rays nowhere
+        P_ = s.keys[:, :3]; r = np.abs(s.keys[:, 3:]).max(); m.bounds = [(P_.min(0)-r).tolist(), (P_.max(0)+r).tolist()]
+        o.put(m, 'pos', s.keys, 'f32x4', 'POINT'); o.put(m, 'idx', s.seg, 'u32x3', 'TRI'); o.put(m, 'mat', s.mat, 'u16', 'TRI')
+        for q, (a, f, d) in s.streams.items(): o.put(m, q, a, f, d)
+        L = o.hair_sources(s); m.arrays = [x[0] for x in L]; m.hash = o.hash_many([L])[0]; return m
+    def compare_hair(o, m, lv):
+        s = o.strands(m, lv); L = o.hair_sources(s)
+        if (len(s.keys), len(s.seg)) != (m.nv, m.nt) or [x[0] for x in L] != m.arrays: raise Unsupported(f'{m.name}: the number of strands or keys changes at frame {o.cur} ({m.nv} -> {len(s.keys)})')
+        h = o.hash_many([L])[0]; m.now = h; m.now_frame = o.cur; d = {n for n, x, y in zip(m.arrays, h, m.hash) if x != y}
+        for q in d-{'position'}:                                             # lengths change by rounding when hair moves; anything else has to stay
+            a = s.streams.get(q); z = m.streams.get(q)
+            if a is None: raise Unsupported(f'{m.name}: {q} changes at frame {o.cur} (only positions may be animated)')
+            b = np.fromfile(os.path.join(o.out, 'geometry.bin'), 'f4', a[0].size, offset=z['offset'])
+            if np.abs(a[0].ravel()-b).max() > .01*max(np.abs(b).max(), 1e-6): raise Unsupported(f'{m.name}: {q} changes at frame {o.cur} (only positions may be animated)')
+        return 'position' in d
 
     # ------------------------------------------------ meshes
     def open_mesh(o, lv):
@@ -673,6 +724,7 @@ class Exporter:
         if r: L.append(('grids', r['hash'].ctypes.data, r['hash'].nbytes))
         return L
     def static_mesh(o, g, lv, name):
+        if 'hair' in lv: return o.static_hair(g, lv, name)
         me, tmp = o.open_mesh(lv); m = Mesh(); m.key = g; m.name = name; nv = len(me.vertices); me.calc_loop_triangles(); nt = len(me.loop_triangles)
         m.nv, m.nt, m.nl, m.npoly = nv, nt, len(me.loops), len(me.polygons); m.index = len(o.meshes); m.dynamic = False; m.streams = {}; m.tan = {}
         ms = [o.material(x) for x in lv['slots']]
@@ -700,7 +752,7 @@ class Exporter:
         for nm in ('material_index', 'sharp_face', 'sharp_edge', 'custom_normal'):
             a = me.attributes.get(nm)
             if a is not None: m.src.append((nm, {'INT': 4, 'BOOLEAN': 1, 'INT16_2D': 4, 'FLOAT_VECTOR': 12}[a.data_type]))
-        for q in sorted(need):
+        for q in sorted(need-{'nrm'}):
             if q == 'island':
                 v = np.empty(nt, 'f'); D.hy_islands(ptr(me.edges), len(me.edges), nv, cv, tris, nt, cp(v)); o.put(m, 'island', v, 'f32', 'TRI'); continue
             if q == 'attr:generated' and 'vol' in lv: continue                       # only inside of the volume: a transform, not an attribute
@@ -759,7 +811,8 @@ class Exporter:
         return r
 
     # ------------------------------------------------ go on with a package that exists
-    STATE = ('name', 'nv', 'nt', 'nl', 'npoly', 'mode', 'src', 'tans', 'arrays', 'hash', 'index', 'dynamic', 'empty', 'mat_names', 'disp')
+    strcache = {}
+    STATE = ('name', 'kind', 'quads', 'nv', 'nt', 'nl', 'npoly', 'mode', 'src', 'tans', 'arrays', 'hash', 'index', 'dynamic', 'empty', 'mat_names', 'disp')
     def write_state(o):
         p = os.path.join(o.out, 'export_state.json'); J = dict(version=VERSION, term=o.term, images=o.images.known, meshes=[{k: getattr(m, k, None) for k in o.STATE} for m in dict.fromkeys(o.key2mesh.values())])
         with open(p+'.tmp', 'w', encoding='utf-8') as h: json.dump(J, h, ensure_ascii=False)
@@ -793,7 +846,7 @@ class Exporter:
             if not m.dynamic: raise Stale(f'shape of {m.name}')
         o.world = J['world']; o.setup_dynamic(); log(f'attached to the package in {time.time()-t0:.1f}s, {len(o.meshes)} meshes checked')
     def reset(o):
-        [bpy.data.meshes.remove(r['me']) for r in o.vols.values() if r['me']]; o.vols = {}; o.volbox = {}; o.flows = False; o.mats_out = None; o.meshes = []; o.key2mesh = {}; o.mats = []; o.mat_i = {}; o.trees = []; o.quick = None; o.world_tree = None; o.prev = o.prev_frame = None; z = bpy.data.scenes.get('__hayate_cam__')
+        [bpy.data.meshes.remove(r['me']) for r in o.vols.values() if r['me']]; o.vols = {}; o.volbox = {}; o.strcache = {}; o.flows = False; o.mats_out = None; o.meshes = []; o.key2mesh = {}; o.mats = []; o.mat_i = {}; o.trees = []; o.quick = None; o.world_tree = None; o.prev = o.prev_frame = None; z = bpy.data.scenes.get('__hayate_cam__')
         if z: bpy.data.scenes.remove(z)
         for f in ('scene.json', 'export_state.json'): p = os.path.join(o.out, f); os.path.exists(p) and os.remove(p)
 
@@ -810,6 +863,10 @@ class Exporter:
         o.geo.close(); t1 = time.time(); log(f'meshes {t1-t0:.1f}s  images {o.images.time:.1f}s ({len(o.images.list)} images, {len(o.images.files)} files)')
         for n, q in sorted(o.warned)[:20]: log('note: attribute not on the mesh, reads 0 like in Cycles:', n, q)
         for m in o.meshes: m.dynamic = m.name in o.hint or m.name in o.dyn or (len(frames) > 1 and any(o.mats[m.materials[u]]['_moves'] == 'LIVE' for u in m.disp)); 
+        for m in o.meshes:                                                   # Cycles moves the points of an object of its own into the world: they stay round
+            if m.kind == 'points' and mi.count(m.key) == 1:
+                w = np.linalg.svd(R['tfm'][mi.index(m.key)].reshape(3, 4)[:, :3], compute_uv=False)
+                if w[0]-w[-1] > 1e-3*w[0]: raise Unsupported(f'{m.name}: point cloud with uneven scale')
         o.motion = '*motion*' in o.hint; miss = o.hint-{m.name for m in o.meshes}-{'*motion*'}
         if miss: raise SystemExit(f'[export] --dynamic names not found: {sorted(miss)}')
         o.probe_dynamic(frames); o.setup_dynamic(); o.world = o.export_world(); o.write_state(); o.write_scene_json()
@@ -817,17 +874,18 @@ class Exporter:
         o.first = f0; log(f'static export {time.time()-t0:.1f}s, geometry {os.path.getsize(os.path.join(o.out, "geometry.bin"))/1e6:.0f} MB, dynamic: {[m.name for m in o.meshes if m.dynamic]}')
     def compare(o, live):
         """Hash every source array of every mesh; list of meshes whose geometry changed. Anything else that changes is an error."""
-        t = time.perf_counter(); L = []; ms = []
+        t = time.perf_counter(); L = []; ms = []; hair = []
         for m in o.meshes:
             lv = live.get(m.key)
             if lv is None: continue
+            if m.kind: o.compare_hair(m, lv) and hair.append(m); continue
             me, tmp = o.open_mesh(lv); u = [x.session_uid if x else 0 for x in me.materials]
             if u != m.__dict__.setdefault('mat_uid', u): raise Unsupported(f'mesh {m.name}: its materials change at frame {o.cur}')
             if (len(me.vertices), len(me.loops), len(me.polygons)) != (m.nv, m.nl, m.npoly): raise Unsupported(f'mesh {m.name}: topology changes at frame {o.cur} ({m.nv}/{m.nl}/{m.npoly} -> {len(me.vertices)}/{len(me.loops)}/{len(me.polygons)})')
             if tmp:                                                          # temporary mesh: hash now, before it is freed
                 q = o.sources(me, m); ms.append((m, o.hash_many([q])[0])); m.last = np.array(view(q[0][1], 'f', m.nv*3)); tmp.to_mesh_clear()
             else: L.append((m, o.sources(me, m)))
-        H = o.hash_many([x[1] for x in L]); ms += [(m, h) for (m, _), h in zip(L, H)]; out = []
+        H = o.hash_many([x[1] for x in L]); ms += [(m, h) for (m, _), h in zip(L, H)]; out = hair
         for m, h in ms:
             m.now = h; m.now_frame = o.cur
             if h == m.hash: continue
@@ -859,7 +917,7 @@ class Exporter:
     def setup_dynamic(o):
         _, _, _, live = o.scan(hidden=True)
         for m in o.meshes:
-            if m.dynamic and not hasattr(m, 'tris'): o.prepare_dynamic(m, live)
+            if m.dynamic and not m.kind and not hasattr(m, 'tris'): o.prepare_dynamic(m, live)
     def prepare_dynamic(o, m, live):
         """Keep the static triangulation (Cycles would only differ where a quad flips its diagonal) and the tangent groups."""
         me, tmp = o.open_mesh(live[m.key]); me.calc_loop_triangles(); s = m.streams['idx']; idx = np.fromfile(os.path.join(o.out, 'geometry.bin'), 'u4', m.nt*3, offset=s['offset']); m.tri_face = np.array(view(ptr(me.loop_triangle_polygons), 'i4', m.nt)); start = np.empty(m.npoly, 'i4'); me.polygons.foreach_get('loop_start', start); start = np.append(start, m.nl).astype('i4'); m.tris = np.empty(m.nt*3, 'i4')
@@ -877,7 +935,7 @@ class Exporter:
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
         ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
-        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(texspace=m.texspace) if m.texspace else {}), **(dict(move=m.mode) if m.disp else {}), **(dict(grids=m.grids) if m.grids else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
+        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(texspace=m.texspace) if m.texspace else {}), **(dict(kind=m.kind, quads=m.quads) if m.kind else {}), **(dict(move=m.mode) if m.disp else {}), **(dict(grids=m.grids) if m.grids else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world
@@ -1012,6 +1070,11 @@ class Exporter:
         for g in live:
             m = o.key2mesh.get(g); st = first.get(g, (0, False))
             if m is None or m.empty or not st[0] or not st[1] or g[0] == 'vol': continue
+            if m.kind:
+                z = o.strands(m, live[g])
+                if z.velocity is None: own[g] = (st[0], o.hash_many([o.hair_sources(z)[:1]])[0][0])
+                elif z.velocity.any(): v = np.zeros_like(z.keys); v[:, :3] = z.velocity*np.float32(.5*sh*r.fps_base/r.fps); vel[m.index] = [(z.keys-v, None), None, (z.keys+v, None)]
+                continue
             me, tmp = o.open_mesh(live[g]); a = me.attributes.get('velocity')
             if a is not None and a.domain == 'POINT' and a.data_type == 'FLOAT_VECTOR':      # simulations bring their own motion, half a shutter to both sides
                 v = np.empty(m.nv*3, 'f'); a.data.foreach_get('vector', v); p = np.array(view(ptr(me.vertices), 'f', m.nv*3)); v *= .5*sh*r.fps_base/r.fps
@@ -1031,6 +1094,10 @@ class Exporter:
             for g, (s, h) in own.items():
                 lv = live2.get(g); m = o.key2mesh[g]
                 if lv is None or not any(x[0] == s for x in at[t]): continue
+                if m.kind:
+                    z = o.strands(m, lv)
+                    if len(z.keys) == m.nv and o.hash_many([o.hair_sources(z)[:1]])[0][0] != h: D_.setdefault(m.index, [None]*s)[[x[1] for x in at[t] if x[0] == s][0]] = (z.keys, None)
+                    continue
                 me, tmp = o.open_mesh(lv)
                 if (len(me.vertices), len(me.loops)) == (m.nv, m.nl) and o.hash_many([[('position', ptr(me.vertices), m.nv*12)]])[0][0] != h:
                     p = np.array(view(ptr(me.vertices), 'f', m.nv*3)); v = None
@@ -1079,6 +1146,7 @@ class Exporter:
         V = o.animated_values(f); t = o.tick('values', t); out = []; jobs = []; bufs = [R]; off = -R.nbytes % 16+R.nbytes
         for m in o.meshes:
             if not m.dynamic or m.key not in live: continue
+            if m.kind: a = o.strands(m, live[m.key]).keys; out.append(dict(mesh=m.index, pos=off)); bufs.append(a); off += a.nbytes+(-a.nbytes % 16); continue
             t = time.perf_counter(); me, tmp = o.open_mesh(live[m.key]); q = normal_src(me, cp(m.tris), cp(m.tri_face), m.mode); t = o.tick('blender_normals', t)
             B = m.bufs[o.flip]; pb, nb = B['pos'], B['nrm']; D.hy_copy(cp(pb), ptr(me.vertices), pb.nbytes); src = NormalSrc(); src.pos = cp(pb); src.cv = cp(m.cv); src.tris = cp(m.tris); src.tri_face = cp(m.tri_face); src.all_flat = q.all_flat          # own copies: the worker reads them while Blender goes on
             if q.sharp: D.hy_copy(cp(B['sharp']), q.sharp, m.npoly); src.sharp = cp(B['sharp'])
@@ -1108,7 +1176,7 @@ class Exporter:
                 i, A = i[ok[i]], A[ok[i]]
                 if len(i): moving.append(dict(steps=s, count=len(i), rows=add(row[i].astype('u4')), tfm=add(A.astype('f4'))))
             for e in out:
-                if e['mesh'] in S_: e['steps'] = [[e['pos'], e['nrm']] if q is None else [add(q[0]), add(q[1]) if q[1] is not None else e['nrm']] for q in S_[e['mesh']]]
+                if e['mesh'] in S_: e['steps'] = [[e['pos'], e.get('nrm', 0)] if q is None else [add(q[0]), add(q[1]) if q[1] is not None else e.get('nrm', 0)] for q in S_[e['mesh']]]
             o.tick('motion', t)
         work = time.perf_counter(); o.join_writer(); o.tick('wait_for_worker', work); o.T.update(zip(('(worker) normals', '(worker) write'), o.work_time)); w0 = time.perf_counter(); o.wait_ring(f); wait = time.perf_counter()-w0
         J = dict(frame=f, bin=f'{f:04d}.bin', cam=cam, instances=dict(offset=0, count=len(R), stride=INST.itemsize), dynamic=out, values=V)

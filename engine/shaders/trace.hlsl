@@ -32,10 +32,22 @@ void main(uint3 id : SV_DispatchThreadID) {
   mask &= ~VOLUME_MASK;
 #endif
   RayQuery<RAY_FLAG_NONE> rq; rq.TraceRayInline(as, 0, mask, d); uint m;
+#if HY_HAIR
+  self_load(slot);
+#endif
+#if HY_MOTION || HY_HAIR
+  HitRec mv = (HitRec)0;
+#endif
 #if HY_MOTION
-  HitRec mv = (HitRec)0; { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
+  { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
 #endif
   while (rq.Proceed()) {
+#if HY_HAIR
+    if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && rq.CandidateInstanceContributionToHitGroupIndex() == HIT_BOXES) {
+      HitRec g; if (hair_classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateObjectRayOrigin(), rq.CandidateObjectRayDirection(), r0.w, rq.CommittedRayT(), false, g, m) != 0) { mv = g; rq.CommitProceduralPrimitiveHit(g.t); }
+      continue;
+    }
+#endif
 #if HY_MOTION
     if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { HitRec g, no = (HitRec)0; uint nm = 0; if (motion_trace(rq.CandidateInstanceID(), r0.xyz, r1.xyz, r0.w, rq.CommittedRayT(), false, g, no, nm)) { mv = g; rq.CommitProceduralPrimitiveHit(g.t); } continue; }
 #endif
@@ -53,7 +65,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (rq.CommittedStatus() != COMMITTED_NOTHING) {
     RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT]; HitRec h;
     h.t = rq.CommittedRayT(); h.inst = rq.CommittedInstanceID(); h.prim = rq.CommittedPrimitiveIndex(); float2 b = rq.CommittedTriangleBarycentrics(); h.u = b.x; h.v = b.y;
-#if HY_MOTION
+#if HY_MOTION || HY_HAIR
     if (rq.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) h = mv;
 #endif
     hb[slot] = h;

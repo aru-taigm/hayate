@@ -1367,6 +1367,11 @@ float3 hy_normal_map_finish(ShadeCtx c, float3 N) { return (all(N == 0.0f) || an
 /* color: 2 * (rgb - .5), green already flipped for DirectX maps. */
 float3 hy_normal_map_tangent(ShadeCtx c, uint tangent_slot, float3 color, float strength)
 {
+#if HY_HAIR
+  if (c.kind != 0u) {
+    return c.N; /* tangent space normal maps are for triangles */
+  }
+#endif
   const float4 t = hy_tangent(c, tangent_slot);
   const float3 normal = hy_safe_normalize(hy_normal_os(c)); /* 5.2 normalizes despite the function's name */
   if (t.w == 0.0f) {
@@ -1382,6 +1387,11 @@ float3 hy_normal_map_tangent(ShadeCtx c, uint tangent_slot, float3 color, float 
 /* The same with "Base: Original" on a displaced mesh: tangent and normal are those from before the vertices moved. */
 float3 hy_normal_map_original(ShadeCtx c, uint tangent_slot, uint normal_slot, float3 color, float strength)
 {
+#if HY_HAIR
+  if (c.kind != 0u) {
+    return c.N;
+  }
+#endif
   const float4 t = hy_tangent(c, tangent_slot), n = hy_tangent(c, normal_slot);
   if (n.w == 0.0f) {
     return hy_normal_map_tangent(c, tangent_slot, color, strength); /* flat or not displaced */
@@ -1456,6 +1466,13 @@ float3 hy_bump_object(ShadeCtx c, float3 dx, float3 dy, float h_c, float h_x, fl
  * for the slope still step along the displaced surface (c.dPdx); only the bump itself uses the steps on the original one. */
 void hy_undisplace(inout ShadeCtx c, uint position_slot, uint normal_slot, out float3 dx, out float3 dy)
 {
+#if HY_HAIR
+  if (c.kind != 0u) { /* curves and points do not move */
+    dx = c.dPdx;
+    dy = c.dPdy;
+    return;
+  }
+#endif
   const float3 p = hy_attr3(c, position_slot, float2(0.0f, 0.0f)), e1 = hy_transform_dir(c.o2w, hy_attr3(c, position_slot, float2(1.0f, 0.0f)) - p), e2 = hy_transform_dir(c.o2w, hy_attr3(c, position_slot, float2(0.0f, 1.0f)) - p);
   c.P = hy_transform_point(c.o2w, p) + e1 * c.bary.x + e2 * c.bary.y;
   dx = e1 * c.du.x + e2 * c.dv.x;
@@ -1476,6 +1493,21 @@ float3 hy_tangent_at(ShadeCtx c, uint slot, float2 bary)
   return hy_tangent(c, slot).xyz;
 }
 float3 hy_tangent_finish(ShadeCtx c, float3 T) { return cross(c.N, hy_safe_normalize(cross(hy_normal_o2w(c, T), c.N))); }
+/* Geometry > Tangent is primitive_tangent(): along the curve on curves and points. */
+#if HY_HAIR
+float3 hy_geometry_tangent(ShadeCtx c, float3 T) { return c.kind != 0u ? hy_safe_normalize(c.dPdu) : T; }
+#  define HY_GEOM_TANGENT(c, T) hy_geometry_tangent(c, T)
+/* svm_node_hair_info(): curve_tangent_normal() */
+float3 hy_tangent_normal(ShadeCtx c)
+{
+  if (!hy_on_curve(c)) {
+    return 0.0f;
+  }
+  return normalize(c.I + c.dPdu * (dot(c.dPdu, -c.I) / dot(c.dPdu, c.dPdu)));
+}
+#else
+#  define HY_GEOM_TANGENT(c, T) T
+#endif
 
 /* hy_world_to_camera() is a rigid transform, so its transpose is the inverse rotation. */
 float3 hy_camera_to_world_vector(float3 v) { return mul(v, (float3x3)hy_world_to_camera()); }
@@ -1488,6 +1520,11 @@ float3 hy_camera_to_world_point(float3 p)
 
 float hy_wireframe(ShadeCtx c, float3 P, float size, bool pixel_size)
 {
+#if HY_HAIR
+  if (c.kind != 0u) {
+    return 0.0f; /* triangles only */
+  }
+#endif
   float3 co[3];
   hy_tri_vertices(c, co[0], co[1], co[2]);
   [unroll] for (int j = 0; j < 3; j++) co[j] = hy_transform_point(c.o2w, co[j]);

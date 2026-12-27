@@ -10,7 +10,7 @@ static uint g_rec;
 float4 rec(uint i) { return asfloat(t_rec.Load4((g_rec * REC + 32u + i) * 16u)); }
 float4 g_const(uint i) { return asfloat(t_rec.Load4(i * 16u)); }
 float4 corner(uint i, float2 b) { return rec(i) * (1.0f - b.x - b.y) + rec(i + 1u) * b.x + rec(i + 2u) * b.y; }
-float4 attr(uint slot, float2 b) { return corner(slot == 4u ? 33u : 12u + slot * 3u, b); }
+float4 attr(uint slot, float2 b) { return slot >= 5u ? 0.0f : corner(slot == 4u ? 33u : 12u + slot * 3u, b); }      /* 5: an attribute the mesh lacks */
 float hy_attr_f(ShadeCtx c, uint slot, float2 bary)
 {
   const float4 v = attr(slot, bary);
@@ -18,6 +18,9 @@ float hy_attr_f(ShadeCtx c, uint slot, float2 bary)
 }
 float3 hy_attr3(ShadeCtx c, uint slot, float2 bary) { return attr(slot, bary).xyz; }
 float4 hy_attr4(ShadeCtx c, uint slot, float2 bary) { return attr(slot, bary); }
+#if HY_HAIR
+bool hy_has_attr(ShadeCtx c, uint slot) { return true; }
+#endif
 float2 hy_uv(ShadeCtx c, uint slot, float2 bary) { return corner(24u + slot * 3u, bary).xy; }
 float4 hy_tangent(ShadeCtx c, uint slot) { return corner(30u, c.bary); }
 float3 hy_normal_os(ShadeCtx c) { return corner(9u, c.bary).xyz; }
@@ -89,5 +92,9 @@ ShadeCtx load_ctx(uint r)
   c.obj_color = g_const(9);
   c.obj_random = g_const(10).x;
   hy_ctx_differentials(c, rec(7).xyz - rec(6).xyz, rec(8).xyz - rec(6).xyz);
+#if HY_HAIR   /* a triangle: kind 0; dPdu and dPdv are its edges, turned around on back faces */
+  c.dPdu = c.backfacing ? rec(6).xyz - rec(7).xyz : rec(7).xyz - rec(6).xyz;
+  c.dPdv = c.backfacing ? rec(6).xyz - rec(8).xyz : rec(8).xyz - rec(6).xyz;
+#endif
   return c;
 }

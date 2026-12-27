@@ -71,6 +71,20 @@
 #define HY_CL_BSSRDF_SKIN     34u
 #define HY_CL_BSSRDF_LEGACY   35u
 #define HY_CL_ROUGH_TRANSLUCENT 36u  /* Oren-Nayar on the far side of a thin sheet, N points there */
+/* closure/bsdf_hair.h, bsdf_principled_hair_*.h. Their low bits mean nothing to hy_cl_base(): test them first. */
+#define HY_CL_HAIR_REFLECT   37u
+#define HY_CL_HAIR_TRANSMIT  38u
+#define HY_CL_HAIR_CHIANG    39u
+#define HY_CL_HAIR_HUANG     40u
+/* Macros where a material has no hair closure, so that its shader is the same as without them. */
+#ifdef HY_HAIR_BSDF
+bool hy_cl_is_hair(uint type) { return type >= HY_CL_HAIR_REFLECT && type <= HY_CL_HAIR_HUANG; }
+/* SD_BSDF_HAS_TRANSMISSION: light reaches the point from behind through these (light picking). */
+bool hy_cl_hair_transmits(uint type) { return type >= HY_CL_HAIR_TRANSMIT && type <= HY_CL_HAIR_HUANG; }
+#else
+#  define hy_cl_is_hair(type) false
+#  define hy_cl_hair_transmits(type) false
+#endif
 
 /* ---- Per material settings -------------------------------------------- */
 /* The generated material file defines these before including closures.hlsli:
@@ -88,6 +102,10 @@
 
 #ifndef HY_SSS
 #  define HY_SSS 0
+#endif
+/* HY_HAIR: scenes with curves or points, and materials with hair closures, Curves Info or Point Info. */
+#ifndef HY_HAIR
+#  define HY_HAIR 0
 #endif
 #if HY_SSS
 #  define HY_SLOTS (HY_MAX_CLOSURES + 1)
@@ -122,6 +140,17 @@ struct ShadeCtx {
   float4 obj_color;
   float island;    /* Geometry > Random Per Island */
   uint rng;        /* random state for hy_ao / hy_bevel, owned by the engine */
+#if HY_HAIR
+  uint kind;       /* 0 triangle, 1 curve as a ribbon, 2 thick curve, 3 thick linear curve, 4 point */
+  float3 dPdu;     /* world space sd->dPdu, already flipped on back faces */
+  float3 dPdv;     /* sd->dPdv, the same way */
+  float curve_v;   /* sd->v of a curve */
+  float curve_radius;    /* object space radius of the curve at the hit */
+  float3 curve_normal;   /* attribute "normal" of elliptical Huang hair, object space */
+  float curve_thickness; /* curve_thickness() */
+  float3 point_position; /* Point Info, world space */
+  float point_radius;
+#endif
 };
 
 /* One BSDF lobe. Which fields are used depends on the (static) slot type. */
@@ -141,6 +170,9 @@ struct Closure {
 #ifdef HY_GLASS
   float3 tint;          /* glass: tint of the reflection (fb: of the refraction) */
   float ior_front;      /* glass: IOR as entered, ior is the inverse on back faces */
+#endif
+#ifdef HY_HAIR_BSDF
+  float4 hair;          /* Huang hair: R, TT, TRT factors, offset of its tables (hair.hlsli lists the other fields) */
 #endif
 };
 
@@ -170,6 +202,9 @@ float3 hy_attr3(ShadeCtx c, uint slot, float2 bary);
 float4 hy_attr4(ShadeCtx c, uint slot, float2 bary);
 float4 hy_inst_attr(ShadeCtx c, uint slot);              /* Attribute node of the types Object, Instancer and View Layer */
 float2 hy_uv(ShadeCtx c, uint slot, float2 bary);
+#if HY_HAIR
+bool hy_has_attr(ShadeCtx c, uint slot);                 /* does the geometry have it? */
+#endif
 /* Tangent of a UV map: xyz object space, interpolated without normalizing; w = sign. */
 float4 hy_tangent(ShadeCtx c, uint slot);
 /* Object space shading normal, interpolated, NOT normalized and NOT flipped on back faces. */
@@ -190,6 +225,45 @@ float hy_ao(inout ShadeCtx c, float3 N, float max_dist, uint samples, bool only_
 float3 hy_bevel(inout ShadeCtx c, float radius, uint samples);
 
 /* ---- Small helpers shared by engine and materials ---- */
+
+#if HY_HAIR
+/* Where Cycles treats curves and points differently from triangles. */
+bool hy_on_curve(ShadeCtx c) { return c.kind >= 1u && c.kind <= 3u; }             /* PRIMITIVE_CURVE */
+float3 hy_sample_Ng(ShadeCtx c, float3 N) { return hy_on_curve(c) ? N : c.Ng; }   /* bsdf_sample(): the closure normal */
+float3 hy_geom_uv(ShadeCtx c, float3 uv)                                          /* Geometry > Parametric: v of ribbons */
+{
+  if (c.kind != 0u) {
+    uv.x -= c.curve_v;
+  }
+  return uv;
+}
+float3 hy_bevel_any(inout ShadeCtx c, float radius, uint samples)                 /* svm_bevel() only finds triangles */
+{
+  if (c.kind != 0u) {
+    return c.N;
+  }
+  return hy_bevel(c, radius, samples);
+}
+#  define HY_SAMPLE_NG(c, N) hy_sample_Ng(c, N)
+#  define HY_GEOM_UV(c, uv) hy_geom_uv(c, uv)
+#  define HY_BEVEL hy_bevel_any
+/* Curves and points have no Generated coordinates of their own: Cycles takes the place in the object, svm_node_tangent() the one in the world. */
+float3 hy_generated(ShadeCtx c, uint slot, float2 bary, float3 P)
+{
+  if (c.kind != 0u && !hy_has_attr(c, slot)) {
+    return mul(c.w2o, float4(P, 1.0f));
+  }
+  return hy_attr3(c, slot, bary);
+}
+#  define HY_GENERATED(c, slot, bary, P) hy_generated(c, slot, bary, P)
+#  define HY_TANGENT_GENERATED(c, slot, bary) (hy_has_attr(c, slot) ? hy_attr3(c, slot, bary) : c.kind != 0u ? c.P : (float3)0.0f)
+#else
+#  define HY_SAMPLE_NG(c, N) c.Ng
+#  define HY_GEOM_UV(c, uv) uv
+#  define HY_BEVEL hy_bevel
+#  define HY_GENERATED(c, slot, bary, P) hy_attr3(c, slot, bary)
+#  define HY_TANGENT_GENERATED(c, slot, bary) hy_attr3(c, slot, bary)
+#endif
 
 float3 hy_transform_point(float3x4 m, float3 p) { return mul(m, float4(p, 1.0f)); }
 float3 hy_transform_dir(float3x4 m, float3 v) { return mul((float3x3)m, v); }

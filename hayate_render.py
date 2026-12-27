@@ -22,12 +22,18 @@ JA = [(r'lamp .*: node', 'ランプのノード（放射ノードの色と強さ
       (r'material inputs are animated', 'アニメーションしているマテリアルの値（「値」ノードと「RGB」ノードだけ動かせます）'), (r'the world is animated', 'アニメーションしているワールド'), (r'holdout', 'ホールドアウト・シャドウキャッチャー'), (r'light linking', 'ライトリンク'),
       (r'shadow caustics', 'シャドウコースティクス（ライトの設定をオフにしてください）'), (r'Simplify is on', 'シーンの「簡略化」（オフにしてください）'), (r'material override', 'ビューレイヤーのマテリアル上書き'), (r'image .*source (\w+)', r'種類が \1 の画像（連番・動画・UDIM は使えません）'), (r'file not found', '見つからない画像ファイル'),
       (r'no camera', 'カメラがないシーン'), (r'Film > Transparent', 'レンダーの「フィルム > 透過」'), (r'shutter curve', 'シャッターカーブの変更'), (r'type (\w+)$', r'種類が \1 の物体'), (r'appears at frame', '最初のコマにはなく、途中から現れる物体'), (r'shadow terminator', '物体ごとに違う影の境目のずらし（shadow terminator）'),
+      (r'Principled Hair \(Huang\) with a varying IOR', 'IOR にノードをつないだプリンシプルヘアー（Huang）'), (r'more than (\d+) different IORs of Principled Hair', r'1 つのマテリアルに IOR の違うプリンシプルヘアー（Huang）が \1 個より多い'), (r'Random is not linked and not 0', 'プリンシプルヘアーの「ランダム」に、つながずに入れた 0 以外の値'), (r'Principled Hair on a point cloud', '点群に付けたプリンシプルヘアー BSDF（Cycles でも正しく計算されません）'), (r'volume on hair', '髪や点群に付けたボリュームの質感'), (r'displacement on hair', '髪や点群に付けた、形を変えるディスプレイスメント（「バンプのみ」なら使えます）'), (r'number of strands or keys changes at frame (\d+)', r'コマ \1 で毛や点の数が変わる物体'),
+      (r'attribute (\S+) of the emitter on its hair', r'発生元の属性「\1」を読む髪（UV マップと色属性だけ使えます）'), (r'more than 4 curve subdivisions', 'カーブの分割数が 4 を超える設定'), (r'point cloud with uneven scale', '縦横で違う倍率に拡大縮小した点群（倍率を適用してください）'),
       (r'no node tree', 'ノードのないマテリアル'), (r'Random Per Island|not supported|Unsupported|unsupported', '対応していない機能')]
 
 def explain(text):
     """部品が出した英語のエラーを、何を直せばよいか分かる日本語にする。元の文も残す。"""
     t = str(text).strip(); m = re.search(r'--size (\w+) has another aspect ratio than the scene \((\w+)\): try (\w+)', t)
     if m: return f'--size {m[1]} は、場面の大きさ {m[2]} と縦横の比が違うので、絵が歪みます。--size {m[3]} なら描けます。'
+    M = re.findall(r'^material "(.*?)", node "(.*?)" \((\w+)\): (.*)$', t, re.M)
+    if M:
+        ja = lambda s: next((q.expand(r) for p, r in JA for q in [re.search(p, s)] if q), '対応していない機能')
+        return 'この場面には、Hayate がまだ描けないマテリアルがあります:' + ''.join(f'\n  マテリアル「{a}」のノード「{b}」: {ja(x)}（{x}）' for a, b, _, x in M[:8]) + (f'\n  ほか {len(M)-8} 件' if len(M) > 8 else '')
     for p, r in JA:
         m = re.search(p, t)
         if m: return f'この場面には、Hayate がまだ描けないものがあります: {m.expand(r)}\n  場所: {t}'
@@ -156,7 +162,10 @@ class Child:
         o.th.join(5)
     def error(o):
         """最後に出た ERROR の行"""
-        o.th.join(3); e = [s for s in o.tail if 'ERROR' in s or s.startswith(('Unsupported', 'compile_materials'))]; return (e[-1] if e else '\n'.join(list(o.tail)[-6:])).replace('[export] ERROR ', '').replace('ERROR: ', '')
+        o.th.join(3); T = list(o.tail); e = [s for s in T if 'ERROR' in s or s.startswith(('Unsupported', 'compile_materials'))]
+        m = [s.strip() for s in T if re.match(r'\s*material ".*", node ', s)] if e and 'unsupported material' in e[-1] else []      # which ones: the lines after it
+        if m: return '\n'.join(m)
+        return (e[-1] if e else '\n'.join(list(o.tail)[-6:])).replace('[export] ERROR ', '').replace('ERROR: ', '')
 
 
 def file_mark(p):

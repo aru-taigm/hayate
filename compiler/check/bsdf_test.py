@@ -32,6 +32,15 @@ float heur(float p, float q) { return p * p / (p * p + q * q); }
   float3 f;
   float pdf, r;
   bsdf_eval(s, c, g_const(11).xyz, f, pdf, r);
+#ifdef HY_HUANG_DECL   /* the integration over the width uses random numbers: average them, as Cycles does with its samples */
+  for (uint k = 1; k < 64; k++) {
+    c.rng = k;
+    float3 f2;
+    bsdf_eval(s, c, g_const(11).xyz, f2, pdf, r);
+    f += (f2 - f) / (k + 1);
+  }
+  c.rng = 0;
+#endif
   const uint o = px * 120u;
   u_out.Store3(o, asuint(s.emission + f * g_const(11).w));
   u_out.Store3(o + 12u, asuint(s.albedo * s.feature_weight + s.emission)); /* the engine adds the emission part */
@@ -85,18 +94,25 @@ def main():
     print('%-38s %-19s %-9s %-9s %-9s %-9s | env, mean over the sphere (Cycles %d spp)   MIS     sampled  evaluated  z(sampled)' % ('case', 'sun max / mean err', 'albedo', 'normal', 'specalb', 'rough', J['spp']))
     for k, c in enumerate(J['cases']):
         if '--only' in sys.argv and not any(a in c['name'] for a in sys.argv[sys.argv.index('--only') + 1].split(',')): continue
-        V = np.load(os.path.join(d, 'c%02d.npy' % k)); m = V.shape[1]; K = np.zeros((32, 4), F); K[0:3, :3] = K[3:6, :3] = K[6:9, :3] = np.eye(3); L = np.array(c['sun'], F); K[11] = [*L, J['sun_strength']]; K[12, 0] = np.array([n], 'u4').view(F)[0]
+        V = np.load(os.path.join(d, 'c%02d.npy' % k)); m = V.shape[1]; K = np.zeros((32, 4), F); K[0:3, :3] = K[3:6, :3] = K[6:9, :3] = np.eye(3); L = np.array(c['sun'], F); K[11] = [*L, J['sun_strength']]; ns = n // 8 if 'huang' in c['name'] else n; K[12, 0] = np.array([ns], 'u4').view(F)[0]      # Huang: a dispatch must end before the driver resets
         R = np.zeros((m, 38, 4), F); R[:, 0, :3], R[:, 0, 3], R[:, 1, :3], R[:, 2, :3], R[:, 3, :3] = V[0], J['dP'], V[1], V[2], V[3]
         R[:, 2, 3] = c.get('backface', False)
         src, meta = cm.compile_one(k, c['name'], c['tree'], opt)[:2]; fn = os.path.join(d, 'c%02d' % k)
         if meta['attrs'] == ['attr:generated'] and not c['sheet']:        # the ball has radius 1: generated = object position / 2 + .5
             o2 = np.array(c['w2o'], F); K[3:6] = o2; R[:, 12:15, :3] = (V[0] @ o2[:, :3].T + o2[:, 3])[:, None] * .5 + .5
+        if 'tris' in c:      # hair: dPdu and dPdv are edges of the triangle under the pixel
+            tri = np.array(c['tris']); a, e1, e2 = tri[:, 0], tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]; d00, d01, d11 = (e1 * e1).sum(1), (e1 * e2).sum(1), (e2 * e2).sum(1)
+            q = V[0][:, None] - a; d20, d21 = (q * e1).sum(2), (q * e2).sum(2); u, v = (d11 * d20 - d01 * d21) / (d00 * d11 - d01 * d01), (d00 * d21 - d01 * d20) / (d00 * d11 - d01 * d01)
+            R[:, 6:9, :3] = tri[np.argmin(np.maximum(0, -np.minimum(np.minimum(u, v), 1 - u - v)), 1)]
         np.concatenate([K.ravel(), R.ravel()]).tofile(os.path.join(d, 'rec.bin'))
         open(fn + '.hlsl', 'w', newline='\n').write(src); dxc(os.path.join(d, 'main.hlsl'), fn + '.dxil', ['HY_MATERIAL_FILE="c%02d.hlsl"' % k])
         run(fn + '.dxil', fn + '.out', m * 120, m, [os.path.join(d, 'rec.bin'), os.path.join(d, 'img.bin')], warp)
         o = np.fromfile(fn + '.out', F).reshape(m, 10, 3).astype(float); lit = np.ones(m, bool) if c['sheet'] else (V[2] @ L > .08) | (V[2] @ L < -.08) & (np.abs(V[5]).sum(1) > 0); e = np.abs(o[:, 0] - V[5])[lit].max(1); ea, en = np.abs(o[:, 1] - V[6]).max(), np.abs(o[:, 2] - V[7]).max()
-        ins = np.ones(m, bool) if c['sheet'] else V[11][:, 0] > .999; V[10] += (1 - V[11][:, :1]) * (.5 - .5 * V[3]) * (1 if c['sheet'] else 0); ref, a, u = V[10][ins].mean(0), o[ins, 3].mean(0), o[ins, 5].mean(0); se = np.sqrt(o[ins, 4].mean(0) / ins.sum() * (1 / n + 1 / J['spp'])); es, er = np.abs(o[:, 7] - V[8]).max(), np.abs(o[:, 8] - V[9]).max(); mi = o[ins, 9].mean(0); z = np.abs((a - ref) / np.maximum(se, 1e-12)).max()
+        ins = np.ones(m, bool) if c['sheet'] else V[11][:, 0] > .999; V[10] += (1 - V[11][:, :1]) * (.5 - .5 * V[3]) * (1 if c['sheet'] else 0); ref, a, u = V[10][ins].mean(0), o[ins, 3].mean(0), o[ins, 5].mean(0); se = np.sqrt(o[ins, 4].mean(0) / ins.sum() * (1 / ns + 1 / J['spp'])); es, er = np.abs(o[:, 7] - V[8]).max(), np.abs(o[:, 8] - V[9]).max(); mi = o[ins, 9].mean(0); z = np.abs((a - ref) / np.maximum(se, 1e-12)).max()
         r = dict(name=c['name'], sun_max=e.max(), sun_mean=e.mean(), sun_ref_max=float(V[5][lit].max()), albedo=ea, normal=en, specular_albedo=es, roughness=er, env_cycles=ref.tolist(), env_sampled=a.tolist(), env_uniform=u.tolist(), env_mis=mi.tolist(), z=float(z), pdf_dev=float(o[:, 6, 0].max()), f_dev=float(o[:, 6, 1].max())); out.append(r)
+        if c['name'].startswith('hair'):     # relative to the brightest pixel, and of the mean over the pixels (Huang integrates with random numbers)
+            r.update(sun_rel=float(e.max() / max(V[5][lit].max(), 1e-30)), sun_mean_rel=float(o[:, 0][lit].mean() / max(V[5][lit].mean(), 1e-30) - 1) if V[5][lit].max() > 0 else 0.0)
+            print('  hair: sun max %.1e of the brightest pixel %.3g, mean over the pixels %+.2f%%' % (r['sun_rel'], r['sun_ref_max'], 100 * r['sun_mean_rel']), flush=True)
         print('%-38s %.1e / %.1e   %.1e   %.1e   %.1e   %.1e | %s  %+.2f%%  %+.2f%%  %+.2f%%  %.1f   sample-vs-eval pdf %.0e f %.0e' % (c['name'], e.max(), e.mean(), ea, en, es, er, np.round(ref, 4), worst(mi / ref - 1), worst(a / ref - 1), worst(u / ref - 1), z, r['pdf_dev'], r['f_dev']), flush=True)
     json.dump(out, open(os.path.join(d, 'bsdf_errors.json'), 'w'), indent=0, default=float)
 

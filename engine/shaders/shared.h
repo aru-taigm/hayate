@@ -79,6 +79,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_VGCELL      (U_DOUT + 47)
 #define U_VGTMP       (U_DOUT + 48)
 #define U_VOLQ        (U_DOUT + 50)       // rays that pass through a volume: slots of paths, later entries of U_SHADOW
+#define U_SELF        (U_DOUT + 51)       // uint2 per slot: instance and curve the ray starts on, only with hair
 #define H_GRID        (U_DOUT + 49)       // GridRec of the meshes that stand for volumes with grids
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
@@ -123,6 +124,12 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 
 // MeshRec.flags
 #define MESH_DYNAMIC  1
+// MeshRec.kind, ShadeCtx.kind
+#define HY_KIND_RIBBON 1
+#define HY_KIND_THICK  2
+#define HY_KIND_LINEAR 3
+#define HY_KIND_POINT  4
+#define HIT_BOXES      1   // contribution to the hit group index of an instance: its boxes are pieces of curves (else: the way of something that moves)
 // H_MATFLAG
 #define MF_CUTOUT      1   // binary alpha, resolved in traversal (hy_cutout)
 #define MF_SEMI        2   // non binary transparency: shadow rays evaluate the material
@@ -150,7 +157,7 @@ struct MeshRec {
   uint flags;
   uint pos_prev, pos_next;
   uint nslots;
-  uint nrm_flat;
+  uint kind;       // 0: triangles, else HY_KIND_* | log2(boxes per segment) << 4 | quads per segment of a ribbon << 8
 };
 struct DispVertex { float3 n; uint corner; };   // normal to evaluate with, triangle * 3 + corner
 struct InstRec {

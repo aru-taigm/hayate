@@ -149,6 +149,11 @@ float3 oct_decode(float2 e) {
   if (v.z < 0.0f) v.xy = (1.0f - abs(v.yx)) * float2(v.x >= 0.0f ? 1.0f : -1.0f, v.y >= 0.0f ? 1.0f : -1.0f);
   return normalize(v);
 }
+#if HY_HAIR
+uint mesh_kind() { return g_mesh.kind & 15u; }
+#else
+uint mesh_kind() { return 0; }
+#endif
 float2 sn2(uint v) { return max(float2(int2(v << 16, v) >> 16) / 32767.0f, -1.0f); }
 #if HY_MOTION
 static uint g_def = ST_NONE; float3 motion_vert(uint i); float3 motion_nrm(uint corner); void motion_mesh(uint mesh); void load_tri(uint mesh, uint prim);
@@ -213,6 +218,9 @@ float4 stream_interp(uint first, float2 bary) {
   if (s.x == ST_NONE) return 0;      // attribute missing on this mesh: Cycles returns 0
   uint dom = s.y >> 8;
   if (dom == ST_TRI) return stream_at(s, g_prim);
+#if HY_HAIR
+  if (mesh_kind()) { float4 a = stream_at(s, g_vi.x); return mesh_kind() == HY_KIND_POINT ? a : lerp(a, stream_at(s, g_vi.x + 1u), bary.x); }
+#endif
   uint3 e = dom == ST_POINT ? g_vi : g_prim * 3u + uint3(0, 1, 2);
   // Same rounding as Cycles on the GPU (triangle_interpolate with fused multiply-adds): White Noise of an interpolated value hashes its bits.
   precise float w0 = 1.0f - bary.x - bary.y; precise float4 r = stream_at(s, e.x) * w0; r = mad(stream_at(s, e.y), bary.x, r); r = mad(stream_at(s, e.z), bary.y, r); return r;
@@ -222,6 +230,9 @@ float avg3(float v) { precise float s = v + v + v; precise float a = s * (1.0f /
 float3x4 m34(float4 r[3]) { return float3x4(r[0], r[1], r[2]); }
 #if HY_MOTION
 #include "motion.hlsli"
+#endif
+#if HY_HAIR
+#include "curves.hlsli"
 #endif
 
 /* ---- material interface: attributes, images, values ---- */
@@ -243,15 +254,21 @@ float hy_attr_f(ShadeCtx c, uint slot, float2 bary) { float4 v = stream_interp(s
 float3 hy_attr3(ShadeCtx c, uint slot, float2 bary) { float4 v = stream_interp(slot, bary); return attr_comps(slot) == 1u ? v.xxx : v.xyz; }
 float4 hy_attr4(ShadeCtx c, uint slot, float2 bary) { return stream_interp(slot, bary); }
 float4 hy_inst_attr(ShadeCtx c, uint slot) { StructuredBuffer<float4> b = ResourceDescriptorHeap[H_INSTATTR]; return b[c.inst * F.ninstattr + slot]; }
+#if HY_HAIR
+bool hy_has_attr(ShadeCtx c, uint slot) { StructuredBuffer<uint2> t = ResourceDescriptorHeap[H_STREAM]; return t[g_streams + slot].x != ST_NONE; }
+#endif
 float2 hy_uv(ShadeCtx c, uint slot, float2 bary) { return stream_interp(g_nattr + slot, bary).xy; }
 float4 hy_tangent(ShadeCtx c, uint slot) {
   StructuredBuffer<uint2> t = ResourceDescriptorHeap[H_STREAM]; uint2 s = t[g_streams + g_nattr + g_nuv + slot];
-  if (s.x == ST_NONE) return 0;
+  if (s.x == ST_NONE || mesh_kind()) return 0;
   uint3 e = g_prim * 3u + uint3(0, 1, 2);
   float4 a = stream_at(s, e.x), b = stream_at(s, e.y), d = stream_at(s, e.z); float w = 1.0f - c.bary.x - c.bary.y;
   return float4(oct_decode(a.xy) * w + oct_decode(b.xy) * c.bary.x + oct_decode(d.xy) * c.bary.y, a.z * w + b.z * c.bary.x + d.z * c.bary.y);
 }
 float3 hy_normal_os(ShadeCtx c) {
+#if HY_HAIR
+  if (mesh_kind()) return normalize(hy_transform_dir_transposed(c.o2w, c.N));
+#endif
   return tri_normal_os(g_prim, c.bary);
 }
 void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d) { tri_verts(g_mesh.pos, a, b, d); }
@@ -303,6 +320,9 @@ float3x4 hy_world_to_camera() { return m34(F.w2c); }
 #ifndef RAY_EPS
 #define RAY_EPS (1.0f / 4194304.0f)
 #endif
+#if HY_HAIR
+static float3 g_ray_O;             // where the ray of fill_ctx() starts
+#endif
 static float g_ray_eps = 0.0f;   // offset for rays that leave the current triangle, see ray_offset()
 void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3 D, float dP, float dD) {
   c = (ShadeCtx)0;
@@ -312,6 +332,11 @@ void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3
   c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); c.obj_random = I.random; c.obj_color = I.color; c.particle = I.pad;
 #if HY_MOTION
   motion_transform(inst, c.o2w, c.w2o);
+#endif
+#if HY_HAIR
+  if (mesh_kind()) {
+    c.dP = dP + t * dD; c.dI = dD; c.P = g_ray_O + D * t; hair_ctx(c, t, D); g_ray_eps = 0.0f; hy_ctx_differentials(c, c.dPdu, c.dPdv); return;
+  }
 #endif
   float3 a, b, d; tri_verts(g_mesh.pos, a, b, d);
   float3 e1 = b - a, e2 = d - a;
@@ -324,9 +349,15 @@ void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3
   c.dP = dP + t * dD; c.dI = dD;
   if (g_mesh.island != ST_NONE) c.island = avg3(asfloat(GEO.Load(g_mesh.island + prim * 4u)));   // the Attribute node averages; White Noise hashes the bits
   e1 = hy_transform_dir(c.o2w, e1); e2 = hy_transform_dir(c.o2w, e2); g_ray_eps = max3(max(abs(e1), abs(e2))) * RAY_EPS;
+#if HY_HAIR
+  c.dPdu = c.backfacing ? -e1 : e1; c.dPdv = c.backfacing ? -e2 : e2;
+#endif
   hy_ctx_differentials(c, e1, e2);
 }
 float3 ray_offset(float3 p, float3 n) {   // Ray Tracing Gems ch. 6, as Cycles bvh/util.h
+#if HY_HAIR
+  if (mesh_kind()) return p;      // the ray does not see the curve it starts on
+#endif
   // Cycles skips the triangle a ray starts on, the hardware test cannot. Its error grows with the size of the triangle: above 64 m the usual offset is too small.
   if (g_ray_eps > 1.0f / 65536.0f) return p + n * max(g_ray_eps, max3(abs(p)) * (1.0f / 65536.0f));
   int3 of = int3(256.0f * n);

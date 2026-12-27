@@ -23,6 +23,13 @@ uint classify(uint inst, uint prim, float2 bary, float t, float3 D, bool shadow,
   if (shadow && (f & MF_SEMI) && !(f & MF_NOTSHADOW)) return 2;
   return 1;
 }
+#if HY_HAIR
+// A box of the scene's structure that belongs to curves. Same results as classify(), h: the hit.
+uint hair_classify(uint inst, uint box, float3 Po, float3 Do, float tmin, float tmax, bool shadow, out HitRec h, out uint mat) {
+  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; float2 b; h.inst = inst; mat = 0; const bool hit = hair_candidate(inst, ib[inst].mesh, box, Po, Do, tmin, tmax, h.t, b, h.prim); h.u = b.x; h.v = b.y; if (!hit) return 0;
+  mat = tri_binding(h.prim).x; const uint f = mat_flags(mat); return shadow && (f & MF_SEMI) && !(f & MF_NOTSHADOW) ? 2u : 1u;
+}
+#endif
 #if HY_MOTION
 // Ray against an instance that moves while the shutter is open. Returns whether h is an opaque hit before tmax; semi: nearest semi transparent one (shadow rays).
 bool motion_trace(uint inst, float3 P, float3 D, float tmin, float tmax, bool shadow, out HitRec h, inout HitRec semi, inout uint semi_mat) {
@@ -31,7 +38,7 @@ bool motion_trace(uint inst, float3 P, float3 D, float tmin, float tmax, bool sh
   RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(motion_tlas(I.mesh), shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 0xff, r);
   while (q.Proceed()) {
     bool box = q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE; uint prim = q.CandidatePrimitiveIndex(), m; float t; float2 b;
-    if (box) { if (!motion_candidate(I.mesh, prim, r.Origin, r.Direction, tmin, q.CommittedRayT(), t, b)) continue; } else { t = q.CandidateTriangleRayT(); b = q.CandidateTriangleBarycentrics(); }
+    if (box) { if (!motion_box(inst, I.mesh, prim, r.Origin, r.Direction, tmin, q.CommittedRayT(), t, b)) continue; } else { t = q.CandidateTriangleRayT(); b = q.CandidateTriangleBarycentrics(); }
     uint k = classify(inst, prim, b, t, D, shadow, m);
     if (k == 1) { if (box) { h.t = t; h.prim = prim; h.u = b.x; h.v = b.y; hit = true; q.CommitProceduralPrimitiveHit(t); } else q.CommitNonOpaqueTriangleHit(); }
     else if (k == 2 && t < semi.t) { semi.t = t; semi.inst = inst; semi.prim = prim; semi.u = b.x; semi.v = b.y; semi_mat = m; }

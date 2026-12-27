@@ -54,6 +54,9 @@ void start_path(uint slot, uint k) {
   float n = F.cam_near * zinv;
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY];
   ray[slot * 2] = float4(wP + n * wD, 0.0f); ray[slot * 2 + 1] = float4(wD, F.cam_far * zinv - n);
+#if HY_HAIR
+  { RWStructuredBuffer<uint2> sf = ResourceDescriptorHeap[U_SELF]; sf[slot] = uint2(ST_NONE, 0); }
+#endif
   RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH];
   PathRec p; p.thr = 1; p.mis_pdf = 0; p.min_pdf = HY_FLT_MAX; p.dP = n * dD; p.dD = dD; p.b0 = 0;
   p.b1 = (HY_VIS_CAMERA << 8) | ((PF_MIS_SKIP | ((F.flags & FF_AOV) ? PF_FEATURES : PF_AOV_DONE)) << 16);

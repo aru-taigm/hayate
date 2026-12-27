@@ -509,9 +509,79 @@ def volume_motion():
     for n, a, T in (('density', d, openvdb.FloatGrid), ('velocity', v.astype('f4'), openvdb.Vec3SGrid)): g = T(); g.name = n; g.copyFromArray(a, ijk=(-20, -20, -20)); g.transform = openvdb.createLinearTransform(voxelSize=.04); G.append(g)
     f = os.path.join(HERE, 'test_volume_motion.vdb'); openvdb.write(f, grids=G); v = bpy.data.volumes.new('swirl'); v.filepath = f; v.velocity_grid = 'velocity'; v.velocity_unit = 'SECOND'; v.velocity_scale = 1.5; o = bpy.data.objects.new('swirl', v); s.collection.objects.link(o); o.location = (2.6, .8, 1.); o.rotation_euler = (0, .3, 0); v.materials.append(vol('puff', 'VolumePrincipled', Color=(.95, .95, .95, 1), Density=8.))
     key(c, 'location', (-.06, -8, 2.4), (.06, -8, 2.4)); lamp(s, 'bulb', 'POINT', (.2, -1.6, 2.6), color=(1, .7, .4), energy=150., shadow_soft_size=.1); return [2]
-S = dict(volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def tufts(s, name, loc, mat, n=60, keys=6, length=1., radius=(.012, .003), seed=1, spread=.35, curl=.12, sc=(1, 1, 1), rot=(0, 0, 0)):
+    """A Curves object: n strands that grow from a disk, with every attribute that the tests read."""
+    r = np.random.default_rng(seed); k = keys+r.integers(0, 3, n); d = bpy.data.hair_curves.new(name); d.add_curves([int(x) for x in k]); t = np.concatenate([np.arange(x)/(x-1) for x in k]); c = np.repeat(np.arange(n), k)
+    a = r.uniform(0, 6.283, n); q = np.sqrt(r.random(n))*spread; b = np.stack([np.cos(a)*q, np.sin(a)*q, 0*q], 1); f = r.uniform(0, 6.283, n); L = length*r.uniform(.6, 1., n)
+    P = b[c]+np.stack([curl*t*np.cos(f[c]+4*t)+.5*q[c]*np.cos(a[c])*t, curl*t*np.sin(f[c]+4*t)+.5*q[c]*np.sin(a[c])*t, L[c]*(t-.25*t*t)], 1)
+    d.position_data.foreach_set('vector', P.astype('f').ravel()); w = d.attributes.new('radius', 'FLOAT', 'POINT'); w.data.foreach_set('value', (radius[0]+(radius[1]-radius[0])*t).astype('f'))
+    w = d.attributes.new('tint', 'FLOAT_COLOR', 'CURVE'); w.data.foreach_set('color', np.concatenate([r.random((n, 3)), np.ones((n, 1))], 1).astype('f').ravel()); w = d.attributes.new('surface_uv_coordinate', 'FLOAT2', 'CURVE'); w.data.foreach_set('vector', (b[:, :2]/spread*.5+.5).astype('f').ravel())
+    w = d.attributes.new('bright', 'FLOAT', 'POINT'); w.data.foreach_set('value', (.2+.8*t).astype('f')); return obj(s, name, d, loc, rot, sc, mat)
+def hair_plain(shape='RIBBONS', sub=2):
+    s = reset(320, 240, elev=.7); cam(s, (0, -5, 1.6), (0, 0, .55), 45); floor(s); s.cycles_curves.shape = shape; s.cycles_curves.subdivisions = sub; g = M('strand'); m = g.end(g.n('BsdfDiffuse', {'Color': (.55, .4, .25, 1)}).outputs[0])
+    tufts(s, 'thin', (-1.4, 0, 0), m, 300, radius=(.006, .002)); tufts(s, 'thick', (0, 0, 0), m, 40, radius=(.05, .02), seed=2); tufts(s, 'wide', (1.4, 0, 0), m, 12, 4, .8, (.14, .05), 3, sc=(1.2, 1.2, 1.2), rot=(.2, 0, .5)); obj(s, 'bare', prim('uv_sphere', radius=.35), (-.7, .6, .35)); return [1]      # no material: Cycles' default
+def hair_plain_thick(): return hair_plain('THICK')
+def hair_plain_linear(): return hair_plain('THICK_LINEAR')
+def fur(s, name, me, loc, mats, n=200, kids=0, length=.5, **k):
+    """An object with particle hair. k: settings of the particle system."""
+    o = obj(s, name, me, loc); [me.materials.append(m) for m in mats if m.name not in me.materials]; m = o.modifiers.new('hair', 'PARTICLE_SYSTEM'); p = m.particle_system.settings; p.type = 'HAIR'; p.count = n; p.hair_length = length; p.root_radius, p.tip_radius, p.radius_scale = 1., .2, .02
+    if kids: p.child_type = 'INTERPOLATED'; p.child_percent = 2; p.rendered_child_count = kids
+    for a, v in k.items(): setattr(p, a, v)
+    return o
+def points(s, name, loc, mat, n=200, r=(.02, .09), seed=1, sc=(1, 1, 1), rot=(0, 0, 0)):
+    q = np.random.default_rng(seed); d = bpy.data.pointclouds.new(name); d.resize(n); d.attributes['position'].data.foreach_set('vector', (q.random((n, 3))*(1, 1, .9)-(.5, .5, -.05)).astype('f').ravel())
+    if r: w = d.attributes.get('radius') or d.attributes.new('radius', 'FLOAT', 'POINT'); w.data.foreach_set('value', q.uniform(*r, n).astype('f'))
+    w = d.attributes.new('tint', 'FLOAT_COLOR', 'POINT'); w.data.foreach_set('color', q.random((n, 4)).astype('f').ravel()); return obj(s, name, d, loc, rot, sc, mat)
+def hair_points():
+    s = reset(320, 240, elev=.7); cam(s, (0, -5, 1.6), (0, 0, .55), 45); floor(s); g = M('grey'); m = g.end(g.n('BsdfDiffuse', {'Color': (.55, .4, .25, 1)}).outputs[0]); q = M('tint'); t = q.end(q.pbr(Base_Color=q.n('Attribute', attribute_name='tint').outputs[0], Roughness=.4).outputs[0])
+    points(s, 'plain', (-1.4, 0, 0), m); points(s, 'tinted', (0, 0, 0), t, 60, (.05, .15), 2, (1.2, 1.2, 1.2), (.1, .2, .5)); points(s, 'default', (1.4, 0, 0), m, 4000, None, 3); return [1]
+def hair_fur():
+    s = reset(320, 240, elev=.7); cam(s, (0, -5, 1.6), (0, 0, .55), 45); floor(s); g = M('strand'); m = g.end(g.n('BsdfDiffuse', {'Color': (.55, .4, .25, 1)}).outputs[0]); q = M('skin'); k = q.end(q.n('BsdfDiffuse', {'Color': (.3, .1, .1, 1)}).outputs[0]); b = lambda: prim('uv_sphere', radius=.35, segments=32, ring_count=16)
+    fur(s, 'plain', b(), (-1.4, 0, .5), (k, m), 400, material=2, shape=.4); fur(s, 'kids', b(), (0, 0, .5), (k, m), 60, 20, material=2, shape=-.5, use_close_tip=False, kink='CURL', kink_amplitude=.03); fur(s, 'spiral', b(), (1.4, 0, .5), (k, m), 80, 3, .35, material=2, kink='SPIRAL', render_step=4, radius_scale=.05); return [1]
+def hair_motion(shape='RIBBONS'):
+    """Hair that moves while the shutter is open: whole objects, bending strands (geometry nodes), hair on a mesh that deforms, points, a velocity attribute."""
+    s = reset(320, 240, elev=.7); cam(s, (0, -5, 1.6), (0, 0, .55), 45); floor(s); s.cycles_curves.shape = shape; s.render.use_motion_blur = True; s.render.motion_blur_shutter = .7; g = M('strand'); m = g.end(g.n('BsdfDiffuse', {'Color': (.55, .4, .25, 1)}).outputs[0])
+    def linear(ad): 
+        for q in [q for l in ad.action.layers for st in l.strips for bag in st.channelbags for q in bag.fcurves]:
+            for p in q.keyframe_points: p.interpolation = 'LINEAR'
+    def key(o, path, a, b):
+        for f, v in zip((1, 3), (a, b)): setattr(o, path, v); o.keyframe_insert(path, frame=f)
+        linear(o.id_data.animation_data)
+    o = tufts(s, 'flow', (0, 1.2, .5), m, 60, radius=(.02, .01)).data; n = len(o.points); w = o.attributes.new('velocity', 'FLOAT_VECTOR', 'POINT'); w.data.foreach_set('vector', np.stack([np.arange(n) % 3*2.-2, 0.*np.arange(n), np.full(n, 3.)], 1).astype('f').ravel())
+    o = tufts(s, 'turn', (-1.6, 0, 0), m, 60, radius=(.02, .01)); key(o, 'rotation_euler', (0, 0, 0), (.2, .1, .6))
+    ng = bpy.data.node_groups.new('bend', 'GeometryNodeTree'); [ng.interface.new_socket('Geometry', in_out=x, socket_type='NodeSocketGeometry') for x in ('INPUT', 'OUTPUT')]; N = ng.nodes.new; L = ng.links.new; a, b, sp, po, xy, cm, ml = [N(t) for t in ('NodeGroupInput', 'NodeGroupOutput', 'GeometryNodeSetPosition', 'GeometryNodeInputPosition', 'ShaderNodeSeparateXYZ', 'ShaderNodeCombineXYZ', 'ShaderNodeMath')]
+    ml.operation = 'MULTIPLY'; L(a.outputs[0], sp.inputs[0]); L(sp.outputs[0], b.inputs[0]); L(po.outputs[0], xy.inputs[0]); L(xy.outputs[2], ml.inputs[0]); L(ml.outputs[0], cm.inputs[0]); L(cm.outputs[0], sp.inputs['Offset'])
+    for f, v in ((1, -.4), (3, .5)): ml.inputs[1].default_value = v; ml.inputs[1].keyframe_insert('default_value', frame=f)
+    linear(ng.animation_data); o = tufts(s, 'bend', (-.5, 0, 0), m, 60, radius=(.03, .01), seed=2); o.modifiers.new('g', 'NODES').node_group = ng
+    me = prim('uv_sphere', radius=.3, segments=32, ring_count=16); o = fur(s, 'emitter', me, (.6, 0, .5), (m,), 200); o.shape_key_add(name='Basis'); k = o.shape_key_add(name='wide'); [setattr(k.data[v.index], 'co', v.co*1.5) for v in me.vertices]; o.modifiers.move(0, 0); key(k, 'value', 0., 1.)
+    o = points(s, 'points', (1.6, 0, 0), m, 80, (.04, .08)); key(o, 'location', (1.5, 0, 0), (1.8, 0, .2)); return [2]
+def hair_motion_thick(): return hair_motion('THICK')
+def hair(shape='RIBBONS'):
+    """Hair shaders on strands: Principled Hair (Chiang) by melanin and by colour, Hair BSDF, Curves Info, UV and attributes of the strands, particle hair with an image, lamps."""
+    s = reset(384, 256, elev=.6); cam(s, (0, -5, 1.6), (0, 0, .5), 42); floor(s); cyc(s, sample_clamp_indirect=0.); s.cycles_curves.shape = shape; k = dict(radius=(.012, .003), length=.9, spread=.3)
+    q = M('melanin'); tufts(s, 'melanin', (-1.75, 0, 0), q.end(q.n('BsdfHairPrincipled', {'Melanin': .6, 'Melanin Redness': .7, 'Random Color': .5, 'Random Roughness': .4, 'Roughness': .3, 'Radial Roughness': .35}, model='CHIANG', parametrization='MELANIN').outputs[0]), 250, seed=1, **k)
+    q = M('colour'); a = q.n('Attribute', attribute_name='tint'); tufts(s, 'colour', (-.9, 0, 0), q.end(q.n('BsdfHairPrincipled', {'Color': a.outputs['Color'], 'Coat': .4, 'Roughness': .4}, model='CHIANG', parametrization='COLOR').outputs[0]), 250, seed=2, **k)
+    q = M('bsdf'); r = q.n('BsdfHair', {'Color': (.8, .6, .4, 1), 'RoughnessU': .2, 'RoughnessV': .6}, component='Reflection'); t = q.n('BsdfHair', {'Color': (.7, .3, .1, 1), 'RoughnessU': .3, 'RoughnessV': .7}, component='Transmission'); h = q.n('HairInfo' if hasattr(bpy.types, 'ShaderNodeHairInfo') else 'CurvesInfo')
+    tufts(s, 'bsdf', (0, 0, 0), q.end(q.n('MixShader', {0: h.outputs['Intercept'], 1: r.outputs[0], 2: t.outputs[0]}).outputs[0]), 250, seed=3, **k)
+    q = M('info'); h = q.n('HairInfo'); u = q.n('UVMap'); x = q.n('CombineColor', {0: h.outputs['Random'], 1: h.outputs['Length'], 2: h.outputs['Intercept']}); m = q.n('Mix', {0: .5, 6: x.outputs[0], 7: u.outputs[0]}, data_type='RGBA'); d = q.n('BsdfDiffuse', {'Color': m.outputs[2], 'Normal': h.outputs['Tangent Normal']}); w = q.n('Math', {0: h.outputs['Thickness'], 1: 60.}, operation='MULTIPLY'); e = q.n('BsdfGlossy', {'Color': w.outputs[0], 'Roughness': .3})
+    tufts(s, 'info', (.9, 0, 0), q.end(q.n('AddShader', {0: d.outputs[0], 1: e.outputs[0]}).outputs[0]), 250, seed=4, **k)
+    n = 64; Y, X = np.mgrid[0:n, 0:n]; im = png('hair_uv', np.stack([.2+.7*(X//8 % 2), .3+.5*(Y//8 % 2), np.full((n, n), .3)], -1), 'sRGB'); q = M('fur'); c = q.n('TexImage', {'Vector': q.n('UVMap', uv_map='UVMap').outputs[0]}); c.image = im; b = q.n('BsdfHairPrincipled', {'Color': c.outputs[0]}, model='CHIANG', parametrization='COLOR')
+    fur(s, 'fur', prim('uv_sphere', radius=.25, segments=32, ring_count=16, calc_uvs=True), (1.8, 0, .45), (q.end(b.outputs[0]),), 300, 8, .3, radius_scale=.012)
+    lamp(s, 'bulb', 'POINT', (.8, -1.6, 1.8), color=(1, .7, .4), energy=60., shadow_soft_size=.1); lamp(s, 'back', 'AREA', (-1, 2.5, 2.2), (0, 0, .4), color=(.6, .75, 1), energy=150., size=1.); return [1]
+def hair_thick(): return hair('THICK')
+def hair_huang(shape='RIBBONS'):
+    """Principled Hair (Huang): round, elliptical, every lobe on its own, seen from near and far."""
+    s = reset(384, 256, elev=.6); cam(s, (0, -5, 1.6), (0, 0, .5), 42); floor(s); cyc(s, sample_clamp_indirect=0.); s.cycles_curves.shape = shape; k = dict(length=.9, spread=.3)
+    for i, (nm, r, ins) in enumerate((('brown', (.012, .003), {'Melanin': .7}), ('oval', (.012, .003), {'Melanin': .4, 'Aspect Ratio': .5}), ('tubes', (.06, .03), {'Melanin': .3, 'Roughness': .35, 'Random Roughness': .5}), ('tt', (.02, .01), {'Melanin': .2, 'R lobe': 0., 'TRT lobe': 0.}), ('trt', (.02, .01), {'Melanin': .2, 'R lobe': .3, 'TT lobe': 0.}))):
+        q = M(nm); tufts(s, nm, (i*.9-1.8, 0, 0), q.end(q.n('BsdfHairPrincipled', {'Roughness': .3, **ins}, model='HUANG', parametrization='MELANIN').outputs[0]), 30 if i == 2 else 200, seed=i+1, radius=r, **k)
+    lamp(s, 'bulb', 'POINT', (.8, -1.6, 1.8), color=(1, .7, .4), energy=60., shadow_soft_size=.1); return [1]
+OPEN_ENDS = ('hair_thick', 'hair_plain_thick')      # on the CPU, Cycles shows the inside of a cut thick strand; on the GPU it does not, and neither does Hayate
+S = dict(hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
     c = s.cycles; c.use_adaptive_sampling = False; c.use_denoising = False; i = s.render.image_settings; i.media_type = 'IMAGE'; i.file_format = 'OPEN_EXR'; i.color_mode = 'RGB'; i.color_depth = '32'; s.render.use_file_extension = False
+    if nm in OPEN_ENDS:
+        p = bpy.context.preferences.addons['cycles'].preferences; p.compute_device_type = 'OPTIX'; p.get_devices(); c.device = 'GPU'
+        for d in p.devices: d.use = d.type == 'OPTIX'
     for f in fr: t = time.time(); s.frame_set(f); s.render.filepath = os.path.join(HERE, f'ref_{nm}_{f:04d}.exr'); bpy.ops.render.render(write_still=True); print('[ref]', nm, f, f'{time.time()-t:.1f}s', flush=True)

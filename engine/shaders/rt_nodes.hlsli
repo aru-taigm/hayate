@@ -17,6 +17,10 @@ float2 rt_disk(float2 r) {
 float hy_ao(inout ShadeCtx c, float3 N, float max_dist, uint samples, bool only_local, bool inside) {
   if (max_dist <= 0.0f || samples < 1) return 1.0f;
   if (inside) N = -N;
+#if HY_HAIR
+  if (only_local && mesh_kind()) return 1.0f;      // Cycles only looks for triangles there
+  const MeshRec own_m = g_mesh; const uint3 own_v = g_vi; const uint own_p = g_prim; g_self = mesh_kind() ? uint2(c.inst, g_vi.y) : uint2(ST_NONE, 0);
+#endif
   float3 T, B; hy_make_orthonormals(N, T, B); uint open = 0;
   for (uint i = 0; i < samples; i++) {
     float2 d = rt_disk(rng2_at(g_sample * samples + i, g_dim + DIM_AO)); float3 D = d.x * T + d.y * B + sqrt(max(1.0f - dot(d, d), 0.0f)) * N;
@@ -38,7 +42,19 @@ float hy_ao(inout ShadeCtx c, float3 N, float max_dist, uint samples, bool only_
     else {
       RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS_NOOMM];
       RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(as, 0, HY_VIS_SHADOW_OPAQUE, r);
+#if HY_HAIR
+      while (q.Proceed()) {
+        if (q.CandidateType() != CANDIDATE_PROCEDURAL_PRIMITIVE) continue;
+        if (q.CandidateInstanceContributionToHitGroupIndex() == HIT_BOXES) {
+          StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; float t; float2 b; uint pr;
+          if (hair_candidate(q.CandidateInstanceID(), ib[q.CandidateInstanceID()].mesh, q.CandidatePrimitiveIndex(), q.CandidateObjectRayOrigin(), q.CandidateObjectRayDirection(), r.TMin, r.TMax, t, b, pr)) q.CommitProceduralPrimitiveHit(t);
+        }
 #if HY_MOTION
+        else if (motion_occluded(q.CandidateInstanceID(), r.Origin, r.Direction, r.TMin, r.TMax)) q.CommitProceduralPrimitiveHit(r.TMax);
+#endif
+      }
+      g_mesh = own_m; g_vi = own_v; g_prim = own_p;
+#elif HY_MOTION
       while (q.Proceed()) if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && motion_occluded(q.CandidateInstanceID(), r.Origin, r.Direction, r.TMin, r.TMax)) q.CommitProceduralPrimitiveHit(r.TMax);
 #else
       q.Proceed();
@@ -66,6 +82,9 @@ uint hash_uint3(uint kx, uint ky, uint kz) {   // Jenkins final mix
   return c;
 }
 float3 hy_bevel(inout ShadeCtx c, float radius, uint samples) {
+#if HY_HAIR
+  if (mesh_kind()) return c.N;
+#endif
   if (radius <= 0.0f || samples < 1 || c.min_ray_pdf < 8.0f) return c.N;
   uint lcg = hash_uint3(g_seed ^ 0x64c6a40eu, g_dim, g_sample); float3 sum_N = 0;
   RaytracingAccelerationStructure as = local_tlas(c.mesh);

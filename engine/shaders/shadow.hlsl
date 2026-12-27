@@ -42,7 +42,26 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_MOTION
   { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
 #endif
+#if HY_HAIR
+#if HY_VOLUME
+  const uint at_ = rec; if (!of_volume)
+#else
+  const uint at_ = slot;
+#endif
+  self_load(slot);
+  if (F.has_semi && s.tmin > 0.0f) {
+    RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; const HitRec last = hb[at_]; StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST];
+    load_tri(ib[last.inst].mesh, last.prim); if (mesh_kind()) g_last = uint2(last.inst, last.prim);
+  }
+#endif
   while (rq.Proceed()) {
+#if HY_HAIR
+    if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && rq.CandidateInstanceContributionToHitGroupIndex() == HIT_BOXES) {
+      HitRec g; uint gm; uint k = hair_classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateObjectRayOrigin(), rq.CandidateObjectRayDirection(), s.tmin, rq.CommittedRayT(), true, g, gm);
+      if (k == 1) rq.CommitProceduralPrimitiveHit(g.t); else if (k == 2 && g.t < h.t) { h = g; mat = gm; }
+      continue;
+    }
+#endif
 #if HY_MOTION
     if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { HitRec g; if (motion_trace(rq.CandidateInstanceID(), s.P, s.D, s.tmin, rq.CommittedRayT(), true, g, h, mat)) rq.CommitProceduralPrimitiveHit(g.t); continue; }
 #endif
