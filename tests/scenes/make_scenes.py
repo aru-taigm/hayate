@@ -112,7 +112,14 @@ def lamps_area():
         if shape in ('RECTANGLE', 'ELLIPSE'): o.data.size_y = sy
     p = (0, -.3, 3.4); o = lamp(s, 'raw', 'AREA', p, (0, 0, .4), energy=4, shape='RECTANGLE', size=.8, sc=(1.5, .6, 1), normalize=False); o.data.size_y = .6
     return [1]
-S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area)
+def lamps_sun():
+    s = reset(320, 240, sky=False); stage(s, wall=False); g = M('glossfloor'); s.objects['plane'].data.materials[0] = g.end(g.pbr(Base_Color=(.3, .28, .25, 1), Roughness=.15).outputs[0])
+    s.world.node_tree.nodes['Background'].inputs['Color'].default_value = (.3, .4, .6, 1)
+    lamp(s, 'sharp', 'SUN', (0, 0, 5), (math.radians(50), 0, math.radians(-40)), color=(1, .9, .75), energy=1.5, angle=0.)
+    lamp(s, 'soft', 'SUN', (0, 0, 5), (math.radians(-62), 0, math.radians(15)), color=(1, .5, .3), energy=1.2, angle=math.radians(5))
+    lamp(s, 'wide', 'SUN', (0, 0, 5), (math.radians(35), 0, math.radians(80)), color=(.4, .6, 1), energy=.6, angle=math.radians(30))
+    return [1]
+S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
