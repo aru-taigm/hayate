@@ -74,12 +74,14 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 ## What works
 
 - Meshes, instances, deforming meshes with constant topology, cameras with depth of field and motion blur, sky and image environments with a sun disc
+- Point, spot, area (square, rectangle, disk, ellipse, spread) and sun lamps, up to 256 per frame: size, soft falloff, colour, temperature, exposure, animation, instances, ray visibility, max bounces, cast shadow and multiple importance switches. Lamp nodes: an Emission shader with constant colour and strength, Blackbody included
 - Principled BSDF (base, metallic, specular, emission, alpha), Diffuse, Glossy, Translucent, Transparent, Emission, Mix and Add Shader
 - Textures: Image, Noise, Voronoi (2D, 3D), White Noise, Wave, Gradient, Checker. Bump, Normal Map, Bevel, Ambient Occlusion, and the usual maths, colour, ramp, attribute and geometry nodes
 
 ## What does not work yet
 
-- **Lamps** of any kind. Light comes from the world and from emissive materials (those are only found by chance, so small bright ones are noisy)
+- Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame. Motion blur of lamps
+- Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
 - Glass and transmission, subsurface scattering, volumes, coat, sheen, anisotropy
 - Hair, point clouds, displacement, shadow catchers, light linking
 - Motion blur of objects (only the camera), animated worlds, UDIM and video textures
@@ -92,7 +94,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds four small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (373 node setups against Cycles) and [export](export/README.md).
+This builds nine small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (373 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 

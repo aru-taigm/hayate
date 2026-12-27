@@ -100,6 +100,12 @@ frames/NNNN.json + NNNN.bin (per frame): {cam:{matrix samples over shutter: >=3 
  hayate.exe render --pkg DIR --frames 1-1360 --out DIR --spp N [--size WxH] [--crop l r b t (fractions, same as Cycles border)] [--dump-aov DIR] [--denoise none|oidn|temporal] [--window K] [--stats]
  Sample sequence: Sobol/Owen with the frame index offsetting the sample index, so neighbouring frames are complementary, never repeated.
 
+## Lamps
+Compiled only with `HY_LAMPS=1` (package has lamps), so other scenes keep their shaders. The host turns each lamp of a frame into a `LampRec` (`load_frame`), the shader code is `engine/shaders/lamps.hlsli`, ported from Cycles `kernel/light`.
+- Next event estimation: one lamp is picked by reservoir with weights that depend only on the lamp and the shading position, then competes with environment and sun disc for the single shadow ray. `ShadowRec` keeps its 48 bytes: the free word holds tmax, the bounce shares a word with the transparent bounce.
+- Lamps do not block. `trace.hlsl` adds every lamp on a traced segment (`miss.hlsl`: sun lamps), MIS weighted with the same choice probability evaluated at the ray origin.
+- Constants (Cycles 5.2, measured): radiance = colour * energy * 2^exposure / (pi * emitter area); the area is that of the sphere for point and spot lamps (times 4 pi r^2; 4 pi without a size), the shape for area lamps, pi sin^2(angle/2) for a sun. Without "normalize" the area is left out.
+
 ## Findings about Cycles 5.2 (measured, useful for anyone who wants to match it)
 - When a mesh has one user and no motion, Cycles bakes the object transform into it: corner normals are transformed and normalised one by one, then interpolated. With non-uniform scale this differs from interpolating in object space.
 - Ray differentials are widened after a bounce: dD = max(dD, min(blur_glossy, 1) * sqrt(mean squared roughness)).
@@ -108,5 +114,6 @@ frames/NNNN.json + NNNN.bin (per frame): {cam:{matrix samples over shutter: >=3 
 - Colour ramps are tables of 257 entries. Color Attribute nodes have no bump derivative, Attribute nodes do.
 
 ## Known differences
+- Lamps: chosen differently from Cycles' light tree, so the noise differs (same mean). A lamp hit does not count as a transparent bounce. From inside a sphere lamp all directions are sampled, not the hemisphere around the normal. Lamps do not appear in the denoiser features. Motion of lamps inside the shutter is not drawn.
 - A bias of +.1 to +.4 % in mean colour remains in dark foliage. Its cause is unknown. It is below the noise of a normal render.
 - Deforming meshes keep the triangulation of the first exported frame (see export/README.md).

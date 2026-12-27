@@ -30,7 +30,7 @@ The format is Contract 1 in docs/DESIGN.md. The .blend is never saved. `build.ba
   that mesh marked dynamic; in ring mode it is an error, because the engine has already read scene.json.
 - Camera shutter samples come from a second scene that only holds the camera, so the big scene is not evaluated again.
 - The sky is rendered by Cycles itself (panorama camera, 1 sample at the texel centre). The sun disc is measured (tele camera, disc on minus disc off) and fitted to the kernel formula; the fit must be within 0.5 % of the peak.
-- Refused with an error, not approximated: lamps, hair/point clouds/volumes, displacement, per-object ray visibility, holdout, shadow catchers, light linking, film transparent, non-perspective cameras, object motion inside the shutter,
+- Lamps (only when the scene has any): `lamps` true in `scene.json`, and a `lamps` list in every frame's json (matrix, size, shape, strength, switches). Refused with an error, not approximated: lamp nodes other than a constant Emission / Blackbody, portals, hair/point clouds/volumes, displacement, per-object ray visibility, holdout, shadow catchers, light linking, film transparent, non-perspective cameras, object motion inside the shutter,
   Pointiness, attributes on edges, UDIM/movie/sequence images, animated worlds, world shaders that depend on the ray type.
 
 ## Known differences and limits
