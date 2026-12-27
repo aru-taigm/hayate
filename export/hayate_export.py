@@ -497,7 +497,7 @@ class Exporter:
         if F: return F
         if o.cache_state != (st[1], st[4], st[6]): o.obcache.clear(); o.cache_state = (st[1], st[4], st[6])           # an object got other data or other materials
         o.quick = None; no = len(o.objmat); cache = o.obcache; dupli = False; first = {}
-        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; rnd = []; col = []; frame_seen = {}; lamps = []
+        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; par = []; rnd = []; col = []; frame_seen = {}; lamps = []
         for i in o.dg.object_instances:
             if not i.show_self: continue
             ob = i.object; ty = ob.type
@@ -515,13 +515,13 @@ class Exporter:
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob); o.checked.add(k)
                 g, own = o.geometry_key(ob, inst, i, frame_seen)
-                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index); cache[k] = c
+                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system else 0); cache[k] = c
             g = c[0]
             if g not in live: live[g] = o.live(g, ob); first[g] = (ob.original, c[2])
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
             if n == len(M): M = np.concatenate([M, np.empty_like(M)])
-            M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); col.append(ob.color[:]); keys.append(k); n += 1
-        o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
+            M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); col.append(ob.color[:]); keys.append(k); n += 1
+        o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['pad'][:, 0] = par; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
         if not dupli and not hidden:
             w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
         return R, mi, keys, live

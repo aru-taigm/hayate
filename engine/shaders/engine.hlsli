@@ -250,7 +250,7 @@ void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3
   StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; InstRec I = ib[inst];
   load_tri(I.mesh, prim);
   c.inst = inst; c.prim = prim; c.mesh = I.mesh; c.bary = bary; c.ray_length = t; c.I = -D;
-  c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); c.obj_random = I.random; c.obj_color = I.color;
+  c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); c.obj_random = I.random; c.obj_color = I.color; c.particle = I.pad;
   float3 a, b, d; tri_verts(g_mesh.pos, a, b, d);
   float3 e1 = b - a, e2 = d - a;
   c.P = hy_transform_point(c.o2w, a * (1.0f - bary.x - bary.y) + b * bary.x + d * bary.y);

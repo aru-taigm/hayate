@@ -86,6 +86,7 @@ struct ShadeCtx {
   float2 bary;     /* weights of vertex 1 and 2 (same as DXR and Cycles) */
   float3x4 o2w, w2o;
   float obj_random;
+  uint particle;
   float4 obj_color;
   float island;    /* Geometry > Random Per Island */
   uint rng;        /* random state for hy_ao / hy_bevel, owned by the engine */

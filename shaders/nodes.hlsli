@@ -871,7 +871,7 @@ void hy_noise_run()
 }
 #endif
 
-/* ---- svm/voronoi.h (2D and 3D) ------------------------------------------------------------------ */
+/* ---- svm/voronoi.h ------------------------------------------------------------------------------ */
 
 #define HY_VORONOI_F1 0u
 #define HY_VORONOI_F2 1u
@@ -885,8 +885,13 @@ struct HyVoronoi {
   float distance;
   float3 color;
   float3 position;
+  float w;        /* 4th coordinate of the position (1D and 4D) */
 };
 
+float hy_reduce_add(float v) { return v; }
+float hy_reduce_max(float v) { return v; }
+float hy_reduce_add(float4 v) { return v.x + v.y + v.z + v.w; }
+float hy_reduce_max(float4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
 float hy_reduce_add(float2 v) { return v.x + v.y; }
 float hy_reduce_add(float3 v) { return v.x + v.y + v.z; }
 float hy_reduce_max(float2 v) { return max(v.x, v.y); }
@@ -897,6 +902,31 @@ float3 hy_cell_color(int2 c) { return hy_hash_i2_to_f3(c); }
 float3 hy_cell_color(int3 c) { return hy_hash_i3_to_f3(c); }
 float3 hy_pad3(float2 v) { return float3(v, 0.0f); }
 float3 hy_pad3(float3 v) { return v; }
+float3 hy_pad3(float v) { return 0.0f; }
+float3 hy_pad3(float4 v) { return v.xyz; }
+float hy_posw(float v) { return v; }
+float hy_posw(float2 v) { return 0.0f; }
+float hy_posw(float3 v) { return 0.0f; }
+float hy_posw(float4 v) { return v.w; }
+/* util/hash.h: 1D hashes the float cell position, 4D is PCG. */
+float4 hy_hash_i4_to_f4(int4 v)
+{
+  v = v * 1664525 + 1013904223;
+  v.x += v.y * v.w;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v.w += v.y * v.z;
+  v = v ^ (v >> 16);
+  v.x += v.y * v.w;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v.w += v.y * v.z;
+  return (float4)(v & 0x7FFFFFFF) * (1.0f / 2147483647.0f);
+}
+float hy_cell_hash(int c) { return hy_hash_f1((float)c); }
+float4 hy_cell_hash(int4 c) { return hy_hash_i4_to_f4(c); }
+float3 hy_cell_color(int c) { return float3(hy_hash_f1((float)c), hy_hash_f2(float2((float)c, 1.0f)), hy_hash_f2(float2((float)c, 2.0f))); }
+float3 hy_cell_color(int4 c) { return hy_hash_i4_to_f4(c).xyz; }
 
 template<uint METRIC, typename T> float hy_voronoi_distance(T a, T b, float exponent)
 {
@@ -933,7 +963,13 @@ int3 hy_cell(int i, int r, int3 tag)
   const int n = 2 * r + 1;
   return int3(i % n, (i / n) % n, i / (n * n)) - r;
 }
-#define HY_CELLS(IT, n) ((sizeof(IT) == 8) ? (n) * (n) : (n) * (n) * (n))
+int hy_cell(int i, int r, int tag) { return i - r; }
+int4 hy_cell(int i, int r, int4 tag)
+{
+  const int n = 2 * r + 1;
+  return int4(i % n, (i / n) % n, (i / (n * n)) % n, i / (n * n * n)) - r;
+}
+#define HY_CELLS(IT, n) ((sizeof(IT) == 4) ? (n) : (sizeof(IT) == 8) ? (n) * (n) : (sizeof(IT) == 12) ? (n) * (n) * (n) : (n) * (n) * (n) * (n))
 
 template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f1(T coord, float randomness, float exponent)
 {
@@ -958,6 +994,7 @@ template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f1(T coord, 
   o.distance = hy_voronoi_distance<METRIC, T>(target, local, exponent);
   o.color = hy_cell_color(cell + target_offset);
   o.position = hy_pad3(target + cell_f);
+  o.w = hy_posw(target + cell_f);
   return o;
 }
 template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f2(T coord, float randomness, float exponent)
@@ -988,6 +1025,7 @@ template<uint METRIC, typename T, typename IT> HyVoronoi hy_voronoi_f2(T coord, 
   o.distance = d2;
   o.color = hy_cell_color(cell + o2);
   o.position = hy_pad3(p2 + cell_f);
+  o.w = hy_posw(p2 + cell_f);
   return o;
 }
 template<uint METRIC, typename T, typename IT>
@@ -1024,10 +1062,23 @@ HyVoronoi hy_voronoi_smooth_f1(T coord, float randomness, float exponent, float 
   o.distance = smooth_distance;
   o.color = smooth_color;
   o.position = hy_pad3(cell_f + smooth_position);
+  o.w = hy_posw(cell_f + smooth_position);
   return o;
+}
+float hy_voronoi_edge_1d(float coord, float randomness)
+{
+  const float cell = floor(coord);
+  const float local = coord - cell;
+  const float mid = hy_hash_f1(cell) * randomness;
+  const float left = -1.0f + hy_hash_f1(cell - 1.0f) * randomness;
+  const float right = 1.0f + hy_hash_f1(cell + 1.0f) * randomness;
+  return min(abs((mid + left) / 2.0f - local), abs((mid + right) / 2.0f - local));
 }
 template<typename T, typename IT> float hy_voronoi_edge(T coord, float randomness)
 {
+  if (sizeof(T) == 4) {
+    return hy_voronoi_edge_1d(hy_posw(coord), randomness);
+  }
   const T cell_f = floor(coord);
   const T local = coord - cell_f;
   const IT cell = (IT)cell_f;
@@ -1127,6 +1178,7 @@ HyVoronoi hy_tex_voronoi(T coord, float scale_in, float detail, float roughness,
     o.distance = 0.0f;
     o.color = 0.0f;
     o.position = 0.0f;
+    o.w = 0.0f;
     const int n = (int)ceil(detail);
     [loop] for (int i = 0; i <= n; i++) {
       const float remainder = ((float)i <= detail) ? 1.0f : detail - floor(detail);
@@ -1138,6 +1190,7 @@ HyVoronoi hy_tex_voronoi(T coord, float scale_in, float detail, float roughness,
       o.distance = hy_mix(o.distance, o.distance + v.distance * amplitude, remainder);
       o.color = hy_mix(o.color, o.color + v.color * amplitude, remainder);
       o.position = hy_mix(o.position, hy_mix(o.position, v.position / scale, amplitude), remainder);
+      o.w = hy_mix(o.w, hy_mix(o.w, v.w / scale, amplitude), remainder);
       scale *= lacunarity;
       amplitude *= roughness;
     }
@@ -1147,6 +1200,7 @@ HyVoronoi hy_tex_voronoi(T coord, float scale_in, float detail, float roughness,
     o.color /= max_amplitude;
   }
   o.position = (scale_in != 0.0f) ? o.position / scale_in : (float3)0.0f;
+  o.w = (scale_in != 0.0f) ? o.w / scale_in : 0.0f;
   return o;
 }
 template<bool NORMALIZE, typename T, typename IT>

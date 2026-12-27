@@ -114,6 +114,8 @@ def reg():
     test('blackbody')(lambda b: b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(0, 1.0), 1: 7000.0, 2: 6000.0}, operation='MULTIPLY_ADD'))})))
     test('blackbody low')(lambda b: b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(1), 1: 500.0, 2: 1300.0}, operation='MULTIPLY_ADD'))})))
     test('wavelength')(lambda b: b.o(b.n('ShaderNodeWavelength', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(0, 1.0), 1: 250.0, 2: 560.0}, operation='MULTIPLY_ADD'))})))
+    for out in ('Index', 'Random'):       # not a particle instance: particle 0
+        test(f'particle info {out}')(lambda b, out=out: b.o(b.n('ShaderNodeParticleInfo'), out))
     # radial tiling
     for norm in (False, True):
         for rn in (0.0, .4, 1.0):
@@ -188,6 +190,24 @@ def reg():
         for ft in ('DISTANCE_TO_EDGE', 'N_SPHERE_RADIUS'):
             test(f'voronoi {d} {ft}')(lambda b, d=d, ft=ft: b.o(b.n('ShaderNodeTexVoronoi', {'Vector': b.P(1.3), 'Scale': 3.1, 'Randomness': .9}, voronoi_dimensions=d, feature=ft), 'Radius' if ft == 'N_SPHERE_RADIUS' else 'Distance'))
         test(f'voronoi {d} edge detail norm')(lambda b, d=d: b.o(b.n('ShaderNodeTexVoronoi', {'Vector': b.P(1.3), 'Scale': 3.1, 'Detail': 2.4, 'Roughness': .6, 'Lacunarity': 2.2}, voronoi_dimensions=d, feature='DISTANCE_TO_EDGE', normalize=True), 'Distance'))
+    for d in ('1D', '4D'):
+        def v1(b, d=d, ft='F1', m='EUCLIDEAN', out='Distance', **k):
+            i = {'W': b.xyz(0, 1.7), 'Scale': 2.1, 'Randomness': .9}
+            if d == '4D': i['Vector'] = b.P(1.3, (.2, .4, 7.3))
+            if ft == 'SMOOTH_F1': i['Smoothness'] = .6
+            if m == 'MINKOWSKI': i['Exponent'] = 1.7
+            i.update(k.pop('ins', {}))
+            return b.o(b.n('ShaderNodeTexVoronoi', i, voronoi_dimensions=d, distance=m, feature=ft, **k), out)
+        for ft in ('F1', 'F2', 'SMOOTH_F1'):
+            for out in ('Distance', 'Color', 'W') + (('Position',) if d == '4D' else ()):
+                test(f'voronoi {d} {ft} {out}')(lambda b, f=v1, ft=ft, out=out: f(b, ft=ft, out=out))
+                test(f'voronoi {d} {ft} {out} detail norm')(lambda b, f=v1, ft=ft, out=out: f(b, ft=ft, out=out, ins={'Detail': 1.4, 'Roughness': .6, 'Lacunarity': 2.2}, normalize=True))
+        for m in ('MANHATTAN', 'CHEBYCHEV', 'MINKOWSKI') if d == '4D' else ():
+            test(f'voronoi 4D {m}')(lambda b, f=v1, m=m: f(b, m=m))
+        test(f'voronoi {d} DISTANCE_TO_EDGE')(lambda b, f=v1: f(b, ft='DISTANCE_TO_EDGE'))
+        test(f'voronoi {d} N_SPHERE_RADIUS')(lambda b, f=v1: f(b, ft='N_SPHERE_RADIUS', out='Radius'))
+        test(f'voronoi {d} edge detail norm')(lambda b, f=v1: f(b, ft='DISTANCE_TO_EDGE', ins={'Detail': 1.4, 'Roughness': .6}, normalize=True))
+        test(f'bump voronoi {d}')(lambda b, f=v1, d=d: b.o(b.n('ShaderNodeBump', {'Height': f(b), 'Distance': .1})))
     for d in ('1D', '2D', '3D', '4D'):
         for out in ('Value', 'Color'):
             def wn(b, d=d, out=out):

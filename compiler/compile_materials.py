@@ -93,7 +93,7 @@ MAPR = {'LINEAR': 0, 'STEPPED': 1, 'SMOOTHSTEP': 2, 'SMOOTHERSTEP': 3}
 LP = {'Is Camera Ray': ('vis', 'CAMERA'), 'Is Shadow Ray': ('vis', 'SHADOW'), 'Is Diffuse Ray': ('vis', 'DIFFUSE'), 'Is Glossy Ray': ('vis', 'GLOSSY'), 'Is Transmission Ray': ('vis', 'TRANSMIT'),
       'Is Volume Scatter Ray': ('vis', 'VOLUME_SCATTER'), 'Is Singular Ray': ('path_flags', 'SINGULAR'), 'Is Reflection Ray': ('path_flags', 'REFLECT')}
 # What hy_cutout() may not read: view dependent or expensive things (P, bary, streams, images and object data are fine).
-NOT_IN_CUTOUT = {'N', 'Ng', 'I', 'vis', 'ao', 'bevel', 'tan', 'cam', 'bf', 'ray', 'tri'}
+NOT_IN_CUTOUT = {'N', 'Ng', 'I', 'vis', 'ao', 'bevel', 'tan', 'cam', 'bf', 'ray', 'tri', 'particle'}
 
 
 class Mat:
@@ -507,6 +507,11 @@ class Mat:
 
     n_ShaderNodeRadialTiling = n_RADIAL_TILING       # the type name Blender 5.2 gives the node
 
+    def n_PARTICLE_INFO(self, n, p, s, var):
+        if s == 'Index': return self.mk('f', '(float)c.particle', cost=1), 'f'
+        if s == 'Random': return self.mk('f', 'hy_uint_to_01(hy_hash2(c.particle, 0u))', cost=10), 'f'
+        self.bad(n, f'Particle Info output {s}: the exporter gives no particle data but Index and Random')
+
     def n_BLACKBODY(self, n, p, s, var): return self.mk('v', 'hy_blackbody({0})', self.inp(n, 'Temperature', 'f', var), cost=20), 'c'
 
     # ---- textures
@@ -538,12 +543,15 @@ class Mat:
     def n_TEX_VORONOI(self, n, p, s, var):
         f = lambda k: self.inp(n, k, 'f', var) if k in n['ins'] or self.linked(n, k) else self.c(0)
         dim, feat = p['voronoi_dimensions'], p['feature']
-        if dim not in ('2D', '3D'): self.bad(n, f'{dim} voronoi')
+        d = int(dim[0])
         scale = f('Scale')
-        v = self.mul(self.coord(n, var), scale)
-        if dim == '2D': v = self.mk('d', '{0}.xy', v, cost=0)
-        ty = 'float2, int2' if dim == '2D' else 'float3, int3'
-        cells = 9 if dim == '2D' else 27
+        if d == 1: v = self.mul(f('W'), scale)
+        else:
+            v = self.mul(self.coord(n, var), scale)
+            if d == 2: v = self.mk('d', '{0}.xy', v, cost=0)
+            if d == 4: v = self.mk('q', 'float4({0}, {1})', v, self.mul(f('W'), scale), cost=0)
+        ty = {1: 'float, int', 2: 'float2, int2', 3: 'float3, int3', 4: 'float4, int4'}[d]
+        cells = 3 ** d
         det = f('Detail')
         k = 1 + (math.ceil(det.v) if det.v is not None else 4)
         norm = 'true' if p.get('normalize') else 'false'
@@ -552,12 +560,13 @@ class Mat:
         if feat == 'N_SPHERE_RADIUS':
             return self.mk('f', 'hy_voronoi_n_sphere_radius<%s>({0}, saturate({1}))' % ty, v, f('Randomness'), cost=cells * 24), 'f'
         ft = {'F1': 0, 'F2': 1, 'SMOOTH_F1': 2}[feat]
-        me = {'EUCLIDEAN': 0, 'MANHATTAN': 1, 'CHEBYCHEV': 2, 'MINKOWSKI': 3}[p['distance']]
+        me = {'EUCLIDEAN': 0, 'MANHATTAN': 1, 'CHEBYCHEV': 2, 'MINKOWSKI': 3}[p['distance']] if d > 1 else 0       # 1D has no metric
         r = self.mk('V', 'hy_tex_voronoi<%du, %du, %s, %s>({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7})' % (ft, me, norm, ty), v, scale, det, f('Roughness'), f('Lacunarity'),
                     f('Smoothness') if ft == 2 else self.c(0), f('Exponent') if me == 3 else self.c(1), f('Randomness'), cost=cells * k * (60 if ft == 2 else 12) * (5 if ft == 2 else 1))
         if s == 'Distance': return self.mk('f', '{0}.distance', r, cost=0), 'f'
         if s == 'Color': return self.mk('v', '{0}.color', r, cost=0), 'c'
         if s == 'Position': return self.mk('v', '{0}.position', r, cost=0), 'v'
+        if s == 'W': return self.mk('f', '{0}.w', r, cost=0), 'f'
         self.bad(n, f'output {s}')
 
     def n_TEX_WHITE_NOISE(self, n, p, s, var):
