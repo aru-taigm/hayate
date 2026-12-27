@@ -79,7 +79,28 @@ s = scene()
 bpy.app.handlers.frame_change_post.append(late_uv); refused('UVs that change', 'UVMap', ['--out', OUT+'/r3', '--frames', '1-4', '--probe', '0', *base]); bpy.app.handlers.frame_change_post.clear()
 s = scene(); b = next(n for n in bpy.data.materials['plain'].node_tree.nodes if n.type == 'BSDF_PRINCIPLED'); [(setattr(b.inputs['Metallic'], 'default_value', v), b.inputs['Metallic'].keyframe_insert('default_value', frame=f)) for f, v in ((1, 0), (8, 1))]; refused('animated socket that is not a Value node', 'animated', ['--out', OUT+'/r4', '--frames', '1-3', *base])
 s = scene(); m = bpy.data.objects['still'].modifiers.new('b', 'BUILD'); m.frame_start = 1; m.frame_duration = 8; refused('topology that changes', '', ['--out', OUT+'/r5', '--frames', '2-4', *base])
-s = scene(); s.render.use_motion_blur = True; refused('objects that move inside the shutter', 'move inside the shutter', ['--out', OUT+'/r6', '--frames', '2-4', *base])
-s = scene(); s.render.use_motion_blur = True; [x.animation_data_clear() for x in s.objects]; [x.shape_key_clear() for x in s.objects if x.name in ('early', 'late')]; o = bpy.data.objects['moving']; [(setattr(o.location, 'z', v), o.keyframe_insert('location', frame=f)) for f, v in ((4, 0), (8, 2))]
-refused('objects that start to move inside the shutter later', "'moving'] at frame 5", ['--out', OUT+'/r8', '--frames', '1-8', *base])
+# ---- motion blur: the steps in a frame against the scene at that time
+def steps(d, f):
+    """{mesh name: transforms of the steps}, {mesh name: positions of the steps}"""
+    J = json.load(open(d+'/scene.json', encoding='utf-8')); F = json.load(open(f'{d}/frames/{f:04d}.json', encoding='utf-8')); b = open(f'{d}/frames/{f:04d}.bin', 'rb').read(); I = np.frombuffer(b, H.INST, F['instances']['count']); T = {}; S = {}
+    for q in F.get('motion', []):
+        for i, r in enumerate(np.frombuffer(b, 'u4', q['count'], q['rows'])): T[J['meshes'][I[r]['mesh']]['name']] = np.frombuffer(b, 'f4', q['steps']*12, q['tfm']+i*q['steps']*48).reshape(-1, 3, 4)
+    for e in F['dynamic']:
+        if 'steps' in e: S[J['meshes'][e['mesh']]['name']] = [np.frombuffer(b, 'f4', J['meshes'][e['mesh']]['nverts']*3, p).reshape(-1, 3) for p, _ in e['steps']]
+    return T, S, J
+def blurred(): s = scene(); s.render.use_motion_blur = True; s.render.motion_blur_shutter = .8; return s
+s = blurred(); bpy.data.objects['moving'].cycles.motion_steps = 2; bpy.data.objects['late'].cycles.use_deform_motion = False; M = OUT+'/m1'; H.run(['--out', M, '--frames', '2-6', *base]); w = [0, 0]
+for f in (2, 6):
+    T, S, J = steps(M, f); ok(f'frame {f}: what moves', set(T) == {'moving'} and len(T['moving']) == 5 and set(S) >= {'early', 'bones'} and 'late' not in S and J['motion'] is True, sorted(T), sorted(S))
+    for n, V in [*T.items(), *S.items()]:
+        for j, v in enumerate(V):
+            q = f+(j/(len(V)-1)-.5)*.8; s.frame_set(math.floor(q), subframe=q-math.floor(q)); e = bpy.data.objects[n].evaluated_get(bpy.context.evaluated_depsgraph_get())
+            if n in T: w[0] = max(w[0], float(np.abs(v-np.array(e.matrix_world)[:3]).max()))
+            else: x = np.empty(len(e.data.vertices)*3, 'f'); e.data.vertices.foreach_get('co', x); w[1] = max(w[1], float(np.abs(v.ravel()-x).max()))
+ok('steps equal the scene at that time', w[0] < 1e-6 and w[1] < 1e-6, 'largest difference (m)', w)
+s = blurred(); [x.animation_data_clear() for x in s.objects]; [x.shape_key_clear() for x in s.objects if x.name in ('early', 'late')]; bpy.data.objects['bones'].modifiers.clear(); o = bpy.data.objects['moving']; [(setattr(o.location, 'z', v), o.keyframe_insert('location', frame=f)) for f, v in ((4, 0), (8, 2))]
+M = OUT+'/m2'; H.run(['--out', M, '--frames', '1-8', '--probe', '0', *base]); Q = [steps(M, f) for f in (2, 5)]; ok('object that starts to move later', not Q[0][0] and set(Q[1][0]) == {'moving'} and Q[1][2]['motion'] is True)
+refused('ring: object that starts to move later and was not announced', '*motion*', ['--out', OUT+'/r8', '--frames', '1-8', '--ahead', '50', '--probe', '0', *base])
+M = OUT+'/m3'; H.run(['--out', M, '--frames', '5', '--allow-object-motion', *base]); Q = steps(M, 5); ok('--allow-object-motion leaves the blur out', not Q[0] and not Q[1] and 'motion' not in Q[2])
+hook = OUT+'/hook.py'; open(hook, 'w').write('def set_frame(f): pass\n'); refused('hook and objects that move', 'move inside the shutter', ['--out', OUT+'/r6', '--frames', '5', '--hook', hook, *base])
 s = scene(); s.render.film_transparent = True; refused('transparent film', 'Transparent', ['--out', OUT+'/r7', '--frames', '2', *base])

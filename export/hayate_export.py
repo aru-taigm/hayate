@@ -405,6 +405,9 @@ class Exporter:
                 if m.show_viewport != m.show_render: m.show_viewport = m.show_render; n += 1
                 for v, r in (('levels', 'render_levels'),):
                     if hasattr(m, r) and getattr(m, v) != getattr(m, r): setattr(m, v, getattr(m, r)); n += 1
+        for p in {q.settings for ob in s.objects for q in ob.particle_systems}:                 # number of particles and children as in a render
+            for v, r in (('display_percentage', 100), ('child_percent', p.rendered_child_count), ('display_method', 'RENDER')):
+                if getattr(p, v) != r and (v != 'display_method' or p.display_method == 'NONE'): setattr(p, v, r); n += 1
         if s.render.use_simplify: raise Unsupported('Simplify is on')
         if vl.material_override: raise Unsupported('view layer material override')
         if n: log('visibility: matched', n, 'viewport settings to the render settings')
@@ -556,7 +559,7 @@ class Exporter:
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob); o.checked.add(k)
                 g, own = o.geometry_key(ob, inst, i, frame_seen)
-                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system else 0, o.ray_hidden(ob) | (o.ray_hidden(i.parent) if inst else 0)); cache[k] = c
+                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system and i.persistent_id[0] < len(i.particle_system.particles) else 0, o.ray_hidden(ob) | (o.ray_hidden(i.parent) if inst else 0)); cache[k] = c
             g = c[0]
             if g not in live: live[g] = o.live(g, ob); first[g] = (ob.original, c[2])
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
@@ -820,16 +823,28 @@ class Exporter:
             g = math.floor(f+sub); o.s.frame_set(int(g), subframe=f+sub-g); o.dg = bpy.context.evaluated_depsgraph_get(); R, mi, keys, live = o.scan(); H = {}
             for g_, lv in live.items(): me, tmp = o.open_mesh(lv); H[g_] = (len(me.vertices), D.hy_hash(ptr(me.vertices), len(me.vertices)*12) if len(me.vertices) else 0, me.name); tmp and tmp.to_mesh_clear()
             Q.append((dict(zip(keys, R['tfm'].copy())), H))
-        if 1:
-            bad = [o.names.get(k, str(k)) for k in Q[0][0] if k in Q[1][0] and np.abs(Q[0][0][k]-Q[1][0][k]).max() > 1e-7]+[Q[0][1][k][2] for k in Q[0][1] if Q[0][1][k] != Q[1][1].get(k)]
-            if bad and r.use_motion_blur: raise Unsupported(f'{len(bad)} objects move inside the shutter (only the camera may): {bad[:8]}. --allow-object-motion exports them without their own blur')
+        bad = [o.names.get(k, str(k)) for k in Q[0][0] if k in Q[1][0] and np.abs(Q[0][0][k]-Q[1][0][k]).max() > 1e-7]+[Q[0][1][k][2] for k in Q[0][1] if Q[0][1][k] != Q[1][1].get(k)]
+        if bad and r.use_motion_blur: raise Unsupported(f'{len(bad)} objects move inside the shutter (with a hook only the camera may): {bad[:8]}. --allow-object-motion exports them without their own blur')
         o.checked.clear(); log(f'object motion check {time.time()-t:.1f}s')
 
     def blurs(o): return o.s.render.use_motion_blur and not o.hook and not o.a.allow_object_motion
     def motion_steps(o, k):
         """Steps over the shutter of an object as Cycles takes them (0: no blur), and whether its shape is blurred too. An instancer can switch both off."""
         a, b = o.who[k]; q = [x.cycles for x in (a, b) if x]
-        return (2**max(1, *[c.motion_steps for c in q], 1)+1 if all(c.use_motion_blur for c in q) else 0), all(c.use_deform_motion for c in q)
+        return (2**max(1, *[c.motion_steps for c in q])+1 if all(c.use_motion_blur for c in q) else 0), all(c.use_deform_motion for c in q)
+    def step_to(o, f, sub):
+        """Goes to a time between two frames. False if nothing that is drawn was touched on the way there (Blender lists what it evaluated again)."""
+        hit = []; other = [h for q in (bpy.app.handlers.frame_change_pre, bpy.app.handlers.frame_change_post, bpy.app.handlers.depsgraph_update_pre, bpy.app.handlers.depsgraph_update_post) for h in q]
+        def look(sc, dg=None):
+            if sc != o.s: return
+            for u in dg.updates if dg else (None,):
+                i = u and u.id.original
+                if isinstance(i, (bpy.types.Scene, bpy.types.Action, bpy.types.Camera, bpy.types.Light, bpy.types.World)) or (isinstance(i, bpy.types.Object) and i.type in ('CAMERA', 'LIGHT')): continue
+                hit.append(i); break
+        bpy.app.handlers.frame_change_post.append(look)
+        try: o.s.frame_set(f, subframe=sub)
+        finally: bpy.app.handlers.frame_change_post.remove(look)
+        o.dg = bpy.context.evaluated_depsgraph_get(); o.cur = None; return bool(hit or other)          # a script of the user's can do anything
     def motion_samples(o, f, R, mi, keys, live):
         """What moves while the shutter is open. The scene is at f and is somewhere else afterwards. -> {steps: (indices into R, transforms)}, {mesh: [(positions, normals) or None = as at f, ...]}"""
         r = o.s.render; sh = r.motion_blur_shutter; first = {}; memo = {}; T = {}; n = np.empty(len(keys), 'i4'); vel = {}
@@ -847,12 +862,14 @@ class Exporter:
                 if v.any(): z = p.copy(); vel[m.index] = [(q, moved_normals(me, m.mode, q)) for q in (z-v,)]+[None]+[(q, moved_normals(me, m.mode, q)) for q in (z+v,)]
             elif g[0] != 'me': own[g] = (st[0], o.hash_many([[('position', ptr(me.vertices), m.nv*12)]])[0][0])
             tmp and tmp.to_mesh_clear()
-        C = R['tfm'].copy(); X = {}; D_ = {}; at = {}
+        C = R['tfm'].copy(); X = {}; D_ = {}; at = {}; same = True
         for s in sorted({*np.unique(n[n > 0]).tolist(), *[x[0] for x in own.values()]}):
             for j in range(s):
                 if j != s//2: at.setdefault(j/(s-1), []).append((s, j))
         for t in sorted(at):
-            q = f+(t-.5)*sh; w = math.floor(q); o.s.frame_set(int(w), subframe=float(q-w)); o.dg = bpy.context.evaluated_depsgraph_get(); o.cur = None; R2, mi2, keys2, live2 = o.scan(); M = R2['tfm']
+            q = f+(t-.5)*sh; w = math.floor(q); same &= not o.step_to(int(w), float(q-w))
+            if same: [X.__setitem__(x, C) for x in at[t]]; continue
+            R2, mi2, keys2, live2 = o.scan(); M = R2['tfm']
             if keys2 != keys: e = dict(zip(keys2, range(len(keys2)))); z = np.array([e.get(k, -1) for k in keys], 'i8'); M = np.where((z >= 0)[:, None], M[np.maximum(z, 0)] if len(M) else C, C)
             for s, j in at[t]: X[s, j] = M.copy() if len(M) else C
             for g, (s, h) in own.items():

@@ -317,7 +317,30 @@ def motion():
     p = bpy.data.objects.new('parent', None); s.collection.objects.link(p); key(p, 'location', (1.6, -1.1, .5), (2., -1.1, .9)); o = ball(s, 'child', (0, 0, 0), mat('green', (.1, .5, .3)), .3); o.parent = p
     o = ball(s, 'sharp', (2.9, -1.1, .4), mat('grey', (.4, .4, .4)), .4); key(o, 'location', (2.6, -1.3, .4), (3.2, -.9, .4)); o.cycles.use_motion_blur = False
     lamp(s, 'lamp', 'AREA', (-3, -4, 5), (.7, 0, -.6), (1, .8, .6), 250., size=1.); key(c, 'location', (0, -9, 4.4), (.3, -9, 4.5)); return [1, 2]
-S = dict(motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def particles():
+    """Particle systems that show fewer particles in the viewport than in a render; children; a hidden emitter."""
+    s = reset(); cam(s, (0, -6, 3.2), (0, 0, .4), 40); floor(s)
+    def mat(name, c): q = M(name); i = q.n('ParticleInfo'); r = q.n('ValToRGB'); r.color_ramp.elements[0].color, r.color_ramp.elements[1].color = (*c, 1), (.8, .8, .8, 1); q.nt.links.new(i.outputs['Random'], r.inputs[0]); return q.end(q.pbr(Base_Color=r.outputs[0], Roughness=.5).outputs[0])
+    co = bpy.data.collections.new('Library'); s.collection.children.link(co); a = obj(s, 'leaf', prim('cone', radius1=.12, depth=.3, vertices=8), (0, 30, 0), mat=mat('leaf', (.1, .5, .1)), col=co); b = obj(s, 'nut', prim('ico_sphere', radius=.1, subdivisions=2), (2, 30, 0), mat=mat('nut', (.6, .2, .05)), col=co)
+    for i, (x, src, child, show) in enumerate(((-1.6, a, 'NONE', True), (0, b, 'SIMPLE', False), (1.6, a, 'INTERPOLATED', True))):
+        o = obj(s, f'emitter{i}', prim('uv_sphere', radius=.6, segments=24, ring_count=12), (x, 0, .7), mat=mat(f'skin{i}', (.3, .3, .6))); m = o.modifiers.new('leaves', 'PARTICLE_SYSTEM'); p = m.particle_system.settings
+        p.type = 'HAIR'; p.use_advanced_hair = True; p.count = 60 if child == 'NONE' else 12; p.render_type = 'OBJECT'; p.instance_object = src; p.particle_size = .8; p.size_random = .5; p.display_percentage = 20; p.child_type = child; p.child_percent = 1; p.rendered_child_count = 5; o.show_instancer_for_render = show; o.show_instancer_for_viewport = not show
+        if i == 2: p.display_method = 'NONE'
+    return [1]
+def lamps_sky():
+    """Lamps of all kinds under a sky, on coarse smooth shaded balls: where light reaches the back of a face, Cycles' result depends on how often it picks the sky and not a lamp."""
+    s = reset(320, 240, sky=False); stage(s, wall=False); s.cycles.max_bounces = 3; [bpy.data.objects.remove(s.objects[i]) for i in ('red', 'plastic', 'metal')]
+    nt = s.world.node_tree; g = nt.nodes.new('ShaderNodeTexGradient'); t = nt.nodes.new('ShaderNodeTexCoord'); m = nt.nodes.new('ShaderNodeMapping'); m.inputs['Rotation'].default_value = (.5, 1.1, .3); r = nt.nodes.new('ShaderNodeValToRGB'); r.color_ramp.elements[0].color = (.1, .12, .2, 1); r.color_ramp.elements[1].color = (.7, .9, 1.4, 1)
+    for x, y in ((t.outputs['Generated'], m.inputs[0]), (m.outputs[0], g.inputs[0]), (g.outputs[0], r.inputs[0]), (r.outputs[0], nt.nodes['Background'].inputs[0])): nt.links.new(x, y)
+    nt.nodes['Background'].inputs['Strength'].default_value = 1.
+    q = M('leafy'); b = q.pbr(Base_Color=(.2, .5, .1, 1), Roughness=.45); leafy = q.end(q.n('MixShader', {0: .6, 1: b.outputs[0], 2: q.n('BsdfTranslucent', {'Color': (.3, .6, .1, 1)}).outputs[0]}).outputs[0]); q = M('clay'); clay = q.end(q.pbr(Base_Color=(.6, .3, .2, 1), Roughness=.7).outputs[0]); q = M('ice'); ice = q.end(q.n('BsdfGlass', {'Color': (.9, .95, 1, 1), 'Roughness': .5, 'IOR': 1.3}).outputs[0])
+    for j in range(2):
+        for i, mt in enumerate((leafy, clay, ice)): me = prim('uv_sphere', radius=.6, segments=7, ring_count=5); shade(me, True); obj(s, f'{mt.name}{j}', me, (i*1.7-1.7, j*1.7-.8, .65), (.2*i, .3*j, .5), mat=mt)
+    s.objects['clay1'].visible_shadow = False
+    lamp(s, 'point', 'POINT', (-2.6, -1.6, 2.), color=(1, .6, .3), energy=60, shadow_soft_size=.2, use_soft_falloff=False); lamp(s, 'soft', 'POINT', (2.6, 1.6, 1.6), color=(.5, 1, .6), energy=40, shadow_soft_size=.3, use_soft_falloff=True)
+    p = (.6, -2.2, 2.6); lamp(s, 'spot', 'SPOT', p, aim((0, 0, .5), p), color=(1, .9, .5), energy=150, spot_size=math.radians(50), spot_blend=.5, shadow_soft_size=.1); p = (-.8, 2.8, 2.4); lamp(s, 'area', 'AREA', p, aim((0, 0, .5), p), color=(.5, .6, 1), energy=70, shape='RECTANGLE', size=1.2, spread=math.radians(120)).data.size_y = .5
+    lamp(s, 'sun', 'SUN', (0, 0, 5), (math.radians(50), 0, math.radians(-40)), color=(1, .9, .75), energy=1., angle=math.radians(8)); return [1]
+S = dict(lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

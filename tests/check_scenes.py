@@ -3,7 +3,7 @@
 """Renders the small test scenes with Hayate and compares them with their Cycles references. Make the scenes first (tests/scenes/make_scenes.py).
   BLENDER_PYTHON check_scenes.py [names] [--spp 256] [--warp]
 BLENDER_PYTHON is the python.exe inside Blender's own folder (it has numpy and OpenImageIO). --warp renders on the CPU: slow, but needs no graphics card.
-Passes when the mean colour of the picture and of its 32 px tiles agrees with Cycles: whole picture within 0.5 %, tiles within what noise allows."""
+Passes when the mean colour of the picture and of its 32 px tiles agrees with Cycles: whole picture within 0.5 %, tiles within what noise allows (scenes in WORST: every tile)."""
 import sys, os, re, glob, subprocess
 sys.dont_write_bytecode = True
 import numpy as np, OpenImageIO as oiio
@@ -14,6 +14,8 @@ for p in sorted(glob.glob(os.path.join(HERE, 'scenes', 'ref_*_*.exr'))): m = re.
 names = [a for a in A if a in REF] or list(REF)
 if not names: sys.exit('no references: run tests/scenes/make_scenes.py first')
 
+
+WORST = {'lamps_sky': .011}   # largest tile, for scenes whose subject is a small difference
 
 def read(p):
     i = oiio.ImageInput.open(p)
@@ -33,6 +35,6 @@ for n in names:
         x, g = read(f'{out}/{f:04d}.exr'), read(os.path.join(HERE, 'scenes', f'ref_{n}_{f:04d}.exr'))
         if x.shape != g.shape: bad += 1; print(f'{n} {f}: size {x.shape}, reference {g.shape}'); continue
         mean = x.mean((0, 1))/g.mean((0, 1))-1; tx, tg = tiles(x), tiles(g); e = np.abs(tx-tg)/(tg+.02*tg.mean())
-        ok = np.isfinite(x).all() and np.abs(mean).max() < .005 and np.percentile(e, 95) < .03; bad += not ok
+        ok = np.isfinite(x).all() and np.abs(mean).max() < .005 and np.percentile(e, 95) < .03 and e.max() < WORST.get(n, 9); bad += not ok
         print(f'{n:10} {f}: mean colour '+' '.join(f'{100*v:+.2f}%' for v in mean)+f'   tiles: median {100*np.median(e):.2f}%, worst {100*e.max():.1f}%   '+('ok' if ok else 'DIFFERENT'), flush=True)
 print('all ok' if not bad else f'{bad} problem(s)'); sys.exit(bool(bad))

@@ -16,7 +16,7 @@ void Scene::load() {
   double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
   load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
   // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
-  { bool differ = rayvis; if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; }
+  { bool differ = rayvis; if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
   displace_static(); double t1 = now();
   build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
@@ -141,7 +141,8 @@ void Scene::load_world() {
     // importance map: mean luminance per cell times the solid angle
     std::vector<double> c(size_t(cw) * ch, 0); double tot = 0;
     parallel(ch, 4, [&](i64 a, i64 b) { for (i64 y = a; y < b; y++) for (u32 x = 0; x < cw; x++) { u32 x0 = u32(u64(x) * W / cw), x1 = std::max(x0 + 1, u32(u64(x + 1) * W / cw)), y0 = u32(u64(y) * H / ch), y1 = std::max(y0 + 1, u32(u64(y + 1) * H / ch)); double s = 0; for (u32 v = y0; v < y1; v++) for (u32 u = x0; u < x1; u++) { const float *q = p + (u64(v) * W + u) * 3; s += (double)q[0] + q[1] + q[2]; } c[y * cw + x] = s / ((x1 - x0) * (y1 - y0)) * sin(3.14159265358979 * (y + .5) / ch); } });
-    for (double v : c) { if (!std::isfinite(v) || v < 0) fail("the environment map has negative or non finite values"); tot += v; } if (tot > 0) { double floor_ = 0.02 * tot / c.size(); for (u32 y = 0; y < ch; y++) for (u32 x = 0; x < cw; x++) c[y * cw + x] += floor_ * sin(3.14159265358979 * (y + .5) / ch);
+    for (double v : c) { if (!std::isfinite(v) || v < 0) fail("the environment map has negative or non finite values"); tot += v; } cb.env_energy = float(tot / (3. * cw * ch) * 3.14159265358979 * 3.14159265358979 / 2);   // average radiance times pi
+    if (tot > 0) { double floor_ = 0.02 * tot / c.size(); for (u32 y = 0; y < ch; y++) for (u32 x = 0; x < cw; x++) c[y * cw + x] += floor_ * sin(3.14159265358979 * (y + .5) / ch);
       cdf.assign((ch + 1) + size_t(ch) * (cw + 1), 0); double T = 0; for (double v : c) T += v; double m = 0; for (u32 y = 0; y < ch; y++) { double row = 0, a = 0; for (u32 x = 0; x < cw; x++) row += c[y * cw + x]; cdf[y] = float(m / T); m += row; float *q = &cdf[(ch + 1) + size_t(y) * (cw + 1)]; for (u32 x = 0; x < cw; x++) { q[x] = float(a / row); a += c[y * cw + x]; } q[cw] = 1; } cdf[ch] = 1; cb.light_flags |= 1; }
   }
   // guide tables: for u in [i/n, (i+1)/n) the cell lies in guide[i] .. guide[i+1], which replaces most of the binary search (same result)

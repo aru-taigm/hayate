@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Hayate authors
 # SPDX-License-Identifier: Apache-2.0
 """A small animated scene for the driver and the add-on: a bending plant with an image cutout, a moving cube, a camera move, a sky.  blender -b --factory-startup -P make_anim.py -- OUT.blend
-The plant deforms inside the shutter, so render it with --allow-object-motion."""
+The plant deforms inside the shutter."""
 import bpy, sys, os, math, numpy as np
 OUT = sys.argv[sys.argv.index('--')+1]; bpy.ops.wm.read_factory_settings(use_empty=True); s = bpy.context.scene; s.render.engine = 'CYCLES'; s.cycles.device = 'CPU'; r = s.render; r.resolution_x, r.resolution_y = 320, 240; s.frame_start, s.frame_end = 1, 24; r.fps = 24; r.use_motion_blur = True; r.motion_blur_shutter = .4
 c = s.cycles; c.max_bounces = 6; c.sample_clamp_indirect = 4

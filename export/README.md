@@ -18,7 +18,7 @@ The format is Contract 1 in docs/DESIGN.md. The .blend is never saved. `build.ba
 | `--env-width N` | width of the baked sky (default 4096, height N/2) |
 | `--static-tangents` | do not write new tangents for deforming meshes (24 bytes per triangle and frame less) |
 | `--no-prev` | do not evaluate frame f-1 for the first frame of a run (prev_transform = transform there) |
-| `--allow-object-motion` | export although objects move inside the shutter (they get no blur of their own) |
+| `--allow-object-motion` | leave out the motion blur of objects; only the camera is blurred then |
 
 `export_status.json` = {state: running|done|error, ...}. A frame exists when frames/NNNN.json exists.
 
@@ -28,9 +28,10 @@ The format is Contract 1 in docs/DESIGN.md. The .blend is never saved. `build.ba
 - Every frame every source array of every mesh (positions, topology, normals data, UVs, attributes) is hashed. Changed positions = the mesh is dynamic. Anything else that changes,
   a new mesh, a change of topology, or an animated material input that is not a Value/RGB node, stops the export with an error. If a mesh starts to deform late, a batch export starts its frames again with
   that mesh marked dynamic; in ring mode it is an error, because the engine has already read scene.json.
-- Camera shutter samples come from a second scene that only holds the camera, so the big scene is not evaluated again.
+- Camera shutter samples come from a second scene that only holds the camera.
+- Motion blur of objects: the scene is evaluated at the times between frames that the objects' motion steps ask for. If Blender reports that nothing drawn was evaluated again, the rest is skipped. Not with a hook: it is not asked for times between frames, so moving objects are refused there.
 - The sky is rendered by Cycles itself (panorama camera, 1 sample at the texel centre). The sun disc is measured (tele camera, disc on minus disc off) and fitted to the kernel formula; the fit must be within 0.5 % of the peak.
-- Lamps (only when the scene has any): `lamps` true in `scene.json`, and a `lamps` list in every frame's json (matrix, size, shape, strength, switches). Refused with an error, not approximated: lamp nodes other than a constant Emission / Blackbody, portals, hair/point clouds/volumes, displacement, per-object ray visibility, holdout, shadow catchers, light linking, film transparent, non-perspective cameras, object motion inside the shutter,
+- Lamps (only when the scene has any): `lamps` true in `scene.json`, and a `lamps` list in every frame's json (matrix, size, shape, strength, switches). Refused with an error, not approximated: lamp nodes other than a constant Emission / Blackbody, portals, hair/point clouds/volumes, displacement, per-object ray visibility, holdout, shadow catchers, light linking, film transparent, non-perspective cameras, object motion inside the shutter with a hook,
   Pointiness, attributes on edges, UDIM/movie/sequence images, animated worlds, world shaders that depend on the ray type.
 
 ## Known differences and limits
@@ -52,7 +53,7 @@ All of them run in Blender on the CPU: `blender -b --factory-startup -P export/t
 | `verify_tree.py OUT` | 144 random node trees with nested groups, reroutes and muted nodes against Cycles (`SEED=n`) |
 | `verify_images.py OUT` | image files, packed and external, against Blender's pixels |
 | `verify_world.py OUT` | sky, sun disc and irradiance on planes against Cycles |
-| `verify_dynamic.py OUT` | per-frame data against a fresh static export, detection of late deformers, ring mode, and what must be refused |
+| `verify_dynamic.py OUT` | per-frame data against a fresh static export, detection of late deformers, the steps of motion blur against the scene at that time, ring mode, and what must be refused |
 
-`tests/scenes/make_scenes.py` (repo root) builds the four test scenes and their references.
+`tests/scenes/make_scenes.py` (repo root) builds the test scenes and their references.
 `make_anim.py OUT.blend` makes a small animated scene, and `verify_addon.py ANIM.blend OUTDIR` renders it through the add-on (needs the GPU).

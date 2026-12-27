@@ -133,15 +133,26 @@ void main(uint3 id : SV_DispatchThreadID) {
   else {
 #if HY_MAX_CLOSURES > 0
     // Next event estimation: one candidate for the sun and one for the environment, one of them gets the shadow ray
+#if HY_LAMPS
+    // How often Cycles would pick the map here and not a lamp. Only the MIS weights below that depend on Cycles' own sampling need it.
+    float pick_ = 1.0f;
+    if (F.nlamp && (F.light_flags & 1u)) {
+      bool through = false; [unroll] for (uint j = 0; j < HY_MAX_CLOSURES; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT) && any(s.cl[j].weight != 0.0f);
+      pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { uint q8 = uint(pick_ * 255.0f + 0.5f); pick_ = q8 / 255.0f; p.goal = (p.goal & 0xffffffu) | (q8 << 24); }
+    }
+    float share = F.env_share * pick_, emis = F.env_mis * (F.light_flags & 16u ? pick_ : 1.0f);
+#else
+    float share = F.env_share, emis = F.env_mis;
+#endif
     float3 ul = rng3(DIM_LIGHT), Le = 0, Ls = 0, De = 0, Ds = 0, g; float q, rs;
     if (F.light_flags & 1u) {
       float pe; float2 euv; De = env_sample(ul.xy, pe, euv);
       if (pe > 0.0f) { bsdf_eval(s, c, De, g, q, rs); if (any(g > 0.0f)) {
-        // A flat face with a bumped c.N gets light from behind that no BSDF sample can find: Cycles only counts it with the weight of its own light sampling
-        bool lone = dot(c.N, De) * dot(c.Ng, De) < 0.0f && tri_flat(g_prim);
-        Le = g * env_radiance_uv(euv) * (power_heuristic(pe * (lone ? F.env_share : F.env_mis), q) / pe);
+        // Light from behind the face, where c.N still sees it, is something no BSDF sample can find: Cycles only counts it with the weight of its own light sampling
+        bool lone = dot(c.N, De) * dot(c.Ng, De) < 0.0f;
+        Le = g * env_radiance_uv(euv) * (power_heuristic(pe * (lone ? share : emis), q) / pe);
 #ifdef HY_GLASS
-        if (!lone) Le += hy_lone * env_radiance_uv(euv) * ((power_heuristic(pe * F.env_share, q) - power_heuristic(pe * F.env_mis, q)) / pe);   // the same for refraction without a facet
+        if (!lone) Le += hy_lone * env_radiance_uv(euv) * ((power_heuristic(pe * share, q) - power_heuristic(pe * emis, q)) / pe);   // the same for refraction without a facet
 #endif
         } }
     }

@@ -53,7 +53,7 @@ void start_path(uint slot, uint k) {
   RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH];
   PathRec p; p.thr = 1; p.mis_pdf = 0; p.min_pdf = HY_FLT_MAX; p.dP = n * dD; p.dD = dD; p.b0 = 0;
   p.b1 = (HY_VIS_CAMERA << 8) | ((PF_MIS_SKIP | ((F.flags & FF_AOV) ? PF_FEATURES : PF_AOV_DONE)) << 16);
-  p.sample = k + 1; p.fthr = pack_f11(1.0f); p.goal = path[slot].goal; path[slot] = p;
+  p.sample = k + 1; p.fthr = pack_f11(1.0f); p.goal = path[slot].goal & 0xffffffu; path[slot] = p;
   RWStructuredBuffer<float4> film = ResourceDescriptorHeap[U_FILM];
   film[slot * 2 + (g_sample & 1u)].w += 1.0f;
 }
@@ -67,7 +67,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (kv == KEY_DEAD) {
       RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH];
       uint k = path[slot].sample;
-      if (k < path[slot].goal) { start_path(slot, k); live = true; } else key[slot] = KEY_DONE;
+      if (k < (path[slot].goal & 0xffffffu)) { start_path(slot, k); live = true; } else key[slot] = KEY_DONE;
     }
   }
   RWStructuredBuffer<uint> cnt = ResourceDescriptorHeap[U_COUNT], q = ResourceDescriptorHeap[U_QUEUE];

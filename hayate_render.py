@@ -18,7 +18,7 @@ class HayateError(RuntimeError):
 
 # ---------------------------------------------------------------- 言葉
 JA = [(r'lamp .*: node', 'ランプのノード（放射ノードの色と強さの定数、黒体だけが使えます）'), (r'lamp .*: portal', 'ポータルのランプ'), (r'area spread below', '広がりが1度未満のエリアランプ'), (r'lamps, more than', '1コマに256個を超えるランプ'), (r'Pointiness', 'ジオメトリノードの Pointiness'), (r'camera type (\w+)', r'カメラの種類 \1（透視投影だけ使えます）'), (r'adaptive subdivision', '適応分割（サブディビジョンサーフェスの「適応分割」をオフにすると、決まった段数で描けます）'), (r'Particle Info output', 'パーティクル情報の、番号とランダム以外の出力'), (r'(Displacement|Volume) output', r'マテリアルの \1 出力'), (r'OSL script', 'OSL スクリプト'),
-      (r'move inside the shutter', 'シャッターが開いている間に動く物体（動けるのはカメラだけ。--allow-object-motion を付けると、ぶれなしで描きます）'), (r'topology changes at frame (\d+)', r'コマ \1 で面の数が変わるメッシュ（毎コマ形が変わるのは、点の位置だけ使えます）'),
+      (r'move inside the shutter', 'フックを使う場面で、シャッターが開いている間に動く物体（フックを使うときに動けるのはカメラだけ。--allow-object-motion を付けると、ぶれなしで描きます）'), (r'topology changes at frame (\d+)', r'コマ \1 で面の数が変わるメッシュ（毎コマ形が変わるのは、点の位置だけ使えます）'),
       (r'material inputs are animated', 'アニメーションしているマテリアルの値（「値」ノードと「RGB」ノードだけ動かせます）'), (r'the world is animated', 'アニメーションしているワールド'), (r'holdout', 'ホールドアウト・シャドウキャッチャー'), (r'light linking', 'ライトリンク'),
       (r'shadow caustics', 'シャドウコースティクス（ライトの設定をオフにしてください）'), (r'Simplify is on', 'シーンの「簡略化」（オフにしてください）'), (r'material override', 'ビューレイヤーのマテリアル上書き'), (r'image .*source (\w+)', r'種類が \1 の画像（連番・動画・UDIM は使えません）'), (r'file not found', '見つからない画像ファイル'),
       (r'no camera', 'カメラがないシーン'), (r'Film > Transparent', 'レンダーの「フィルム > 透過」'), (r'shutter curve', 'シャッターカーブの変更'), (r'type (\w+)$', r'種類が \1 の物体'), (r'appears at frame', '最初のコマにはなく、途中から現れる物体'), (r'shadow terminator', '物体ごとに違う影の境目のずらし（shadow terminator）'),
@@ -321,7 +321,7 @@ def main(argv=None):
     A('blend', help='場面の .blend'); A('--out', required=True, help='EXR を置くフォルダ'); A('--frames', default='', help='1-100,120,200-300:2 の形。省くと .blend の範囲'); A('--hook', default='', help='コマごとに場面を動かす Python（load() と set_frame(f) を持つファイル）')
     A('--spp', type=int, default=128, help='1ピクセルのサンプル数'); A('--denoise', default='temporal', choices=['temporal', 'oidn', 'none'], help='ノイズ取り: 前後のコマも使う / 1コマだけ / なし'); A('--window', type=int, default=4, help='temporal が使う前後のコマ数'); A('--size', default='', help='幅x高さ（試し描き用）'); A('--crop', nargs=4, type=float, metavar=('左', '右', '下', '上'), help='一部だけ描く（0〜1）')
     A('--pkg', default='', help='場面データの置き場所（使い回す。省くと out\\packages の下）'); A('--fresh', action='store_true', help='場面データを作り直す'); A('--overwrite', action='store_true', help='もうあるコマも描き直す'); A('--ahead', type=int, default=6, help='書き出しが先に進んでよいコマ数'); A('--pause-while', default='', help='このプログラムが動いている間は止めて待つ（例 game.exe）')
-    A('--allow-object-motion', action='store_true', help='シャッター中に動く物体を、ぶれなしで描く'); A('--dynamic', default='', help='形が変わるメッシュの名前（ふつうは自動）'); A('--blender', default='', help='blender.exe の場所'); A('--engine', default='', help='hayate.exe の場所'); A('--mat', default='', help=argparse.SUPPRESS); A('--engine-arg', action='append', default=[], help='hayate.exe にそのまま渡す指定（--engine-arg=--stats など。何度でも）'); A('--export-arg', action='append', default=[], help='hayate_export.py にそのまま渡す指定')
+    A('--allow-object-motion', action='store_true', help='物体のモーションブラーを省く（カメラのぶれだけにする）'); A('--dynamic', default='', help='形が変わるメッシュの名前（ふつうは自動）'); A('--blender', default='', help='blender.exe の場所'); A('--engine', default='', help='hayate.exe の場所'); A('--mat', default='', help=argparse.SUPPRESS); A('--engine-arg', action='append', default=[], help='hayate.exe にそのまま渡す指定（--engine-arg=--stats など。何度でも）'); A('--export-arg', action='append', default=[], help='hayate_export.py にそのまま渡す指定')
     a = q.parse_args(argv)
     for s in (sys.stdout, sys.stderr):
         try: s.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
@@ -377,7 +377,7 @@ def main(argv=None):
             except Late as e:
                 new = set(e.args[0])-dyn
                 if not new: raise HayateError(f'形が変わるメッシュの扱いに失敗しました: {sorted(e.args[0])}')
-                dyn |= new; log(f'途中で形が変わるメッシュが見つかりました（{", ".join(sorted(new))}）。覚えて続きからやり直します')
+                dyn |= new; names = sorted(new-{'*motion*'}); log((f'途中で形が変わるメッシュが見つかりました（{", ".join(names)}）' if names else '途中で動き出す物体が見つかりました')+'。覚えて続きからやり直します')
                 for f in ses.stop(): todo.remove(f); done0 += 1
             except EngineFailed as e:
                 for f in ses.stop(): todo.remove(f); done0 += 1; fails = 0

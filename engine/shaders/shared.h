@@ -144,7 +144,7 @@ struct PathRec {
   uint b1;                                      // transparent | vis<<8 | flags<<16
   uint sample;                                  // samples started on this slot; the running one is sample-1
   uint fthr;                                    // feature throughput, r11g11b10 float
-  uint goal;                                    // number of samples this slot takes
+  uint goal;                                    // number of samples this slot takes | env_pick() of the last bounce << 24
 };
 struct HitRec { float t, u, v; uint inst, prim; };
 struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint pad; };
@@ -186,7 +186,7 @@ struct FrameCB {
   float cam_near, cam_far, focus, aperture;
   float blade_rot, blade_ratio; uint blades, cam_steps;
   uint max_bounce, max_diffuse, max_glossy, max_transmission;
-  uint max_transparent; float clamp_direct, clamp_indirect; uint light_flags;   // 1 env, 2 sun, 4 horizon strip
+  uint max_transparent; float clamp_direct, clamp_indirect; uint light_flags;   // 1 env, 2 sun, 4 horizon strip, 8 lamps, 16 MIS weights of the map as in Cycles
   float3 sun_dir; float sun_radius;
   float3 sun_bottom; float sun_limb;
   float3 sun_top; float sun_horizon;
@@ -197,7 +197,9 @@ struct FrameCB {
   float4 w2c[3];                                    // world -> camera, +Z forward, shutter centre
   float4 cam_pos;
   uint cache_buckets; float cache_p1, cache_p2, cache_q1;   // refresh probability (camera hits, later hits), cell size in pixels
-  float cache_q2; uint cache_age; float env_mis; uint cache_pad1;   // env_mis: factor of the map's pdf in the MIS weights, see Scene::init; cell size after a bounce / width of the lobe; running frame number
+  float cache_q2; uint cache_age; float env_mis, env_energy;   // env_mis: factor of the map's pdf in the MIS weights, see Scene::init; cell size after a bounce / width of the lobe; running frame number
+  // all lamps but suns as one node of Cycles' light tree: box, cone of the directions they shine in (axis, half angle, how far beyond it), power; see env_pick()
+  float3 lt_min; float lt_energy; float3 lt_max; float lt_o; float3 lt_axis; float lt_e; uint lt_count, lt_pad0, lt_pad1, lt_pad2;
 };
 #define FF_AOV        1
 #define FF_NO_CUTOUT  2

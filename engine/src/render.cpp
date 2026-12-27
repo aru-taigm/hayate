@@ -33,9 +33,26 @@ static LampRec lamp_record(const Json &x) {
   }
   else fail("lamp type %s is not supported", type.c_str());
   auto &col = x["strength"]; l.strength = {float(col[0].num() * fac), float(col[1].num() * fac), float(col[2].num() * fac)};
-  double lum = .2126 * l.strength.x + .7152 * l.strength.y + .0722 * l.strength.z; double area = 1;   // weight: intensity of a point, irradiance of a sun
+  double lum = (l.strength.x + l.strength.y + l.strength.z) / 3.; double area = 1;   // weight: intensity of a point, irradiance of a sun
   if (type == "AREA") area = 1 / l.p2; else if (type == "SUN") area = l.radius > 0 ? PI * pow(sin(l.radius), 2) : 1; else area = l.radius > 0 ? PI * double(l.radius) * l.radius : 1;
   l.weight = float(std::max(lum * area, 0.0)); l.flags = f; return l;
+}
+// The root of Cycles' light tree: what all lamps but suns have in common
+static void light_tree_root(FrameCB &c, const std::vector<LampRec> &lamps) {
+  const double PI = 3.14159265358979323846; double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30}, ax[3] = {0, 0, 0}, to = 0, te = 0, en = 0; u32 n = 0;
+  for (auto &l : lamps) {
+    u32 t = l.flags & LF_TYPE; if (t == LAMP_SUN) continue;
+    const float *p = &l.co.x, *u = &l.ax.x, *v = &l.ay.x, *d = &l.dir.x; double o = t == LAMP_POINT ? PI : 0, e = t == LAMP_POINT ? PI / 2 : t == LAMP_AREA ? atan(double(l.p0)) : l.p2;
+    for (int k = 0; k < 3; k++) { double r = t == LAMP_AREA ? .5 * (fabs(double(u[k]) * l.len_u) + fabs(double(v[k]) * l.len_v)) : l.radius; lo[k] = std::min(lo[k], p[k] - r); hi[k] = std::max(hi[k], p[k] + r); }
+    en += l.weight; double b[3] = {d[0], d[1], d[2]}; if (!n++) { for (int k = 0; k < 3; k++) ax[k] = b[k]; to = o; te = e; continue; }
+    te = std::max(te, e); if (o > to) { std::swap(o, to); for (int k = 0; k < 3; k++) std::swap(ax[k], b[k]); }
+    double dot = std::clamp(ax[0] * b[0] + ax[1] * b[1] + ax[2] * b[2], -1., 1.), th = acos(dot); if (to + 5e-4 >= PI || std::min(th + o, PI) <= to) continue;
+    double w = (th + to + o) / 2; if (w >= PI) { to = PI; continue; }   // turn the axis towards the other one
+    double q[3], len = 0; for (int k = 0; k < 3; k++) { q[k] = b[k] - dot * ax[k]; len += q[k] * q[k]; } len = sqrt(len); if (!(len > 1e-12)) { to = PI; continue; }
+    for (int k = 0; k < 3; k++) ax[k] = cos(w - to) * ax[k] + sin(w - to) * q[k] / len; to = w;
+  }
+  c.lt_count = n; if (!n) return;
+  c.lt_min = {float(lo[0]), float(lo[1]), float(lo[2])}; c.lt_max = {float(hi[0]), float(hi[1]), float(hi[2])}; c.lt_axis = {float(ax[0]), float(ax[1]), float(ax[2])}; c.lt_o = float(to); c.lt_e = float(te); c.lt_energy = float(en);
 }
 std::unique_ptr<FrameData> Scene::load_frame(int f) {
   double t0 = now(); auto d = std::make_unique<FrameData>(); d->frame = f; std::string p = o.pkg + fmt("/frames/%04d", f), js = p + ".json"; double t = now(); bool told = false;
@@ -141,7 +158,7 @@ void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
   u64 cs = d.cam.steps.size() * 4; if (!cam || cam.size < cs) { G.flush(); cam = G.buffer(std::max<u64>(cs, 4096), L"camera", false); G.srv_struct(H_CAM, cam, 16); } copy(cam, 0, d.cam.steps.data(), cs); u64 vs = std::max<u64>(d.values.size() * 4, 16); if (!vals || vals.size < vs) { G.flush(); vals = G.buffer(vs, L"values", false); G.srv_struct(H_VALUES, vals, 16); } if (!d.values.empty()) copy(vals, 0, d.values.data(), d.values.size() * 4);
   if (!d.lamps.empty()) copy(lamps, 0, d.lamps.data(), d.lamps.size() * sizeof(LampRec));
   FrameCB c = S.cb; c.w = w; c.h = h; c.full_w = full_w; c.full_h = full_h; c.crop_x = (float)x0; c.crop_y = (float)y0; c.spp = o.amin ? o.amin : o.spp; c.sample_base = u32((o.spf_offset >= 0 ? o.spf_offset : d.frame) * u64(o.amin ? o.amax : o.spp) & 0xfffff); c.nslots = nslots; c.slots_per_pixel = per_pixel; u32 sd = (u32)o.seed; sd = (sd ^ 61) ^ (sd >> 16); c.seed = o.seed ? sd * 0x27d4eb2d : 0; c.viewplane = {d.cam.vp[0], d.cam.vp[1], d.cam.vp[2], d.cam.vp[3]}; c.cam_near = d.cam.clip[0]; c.cam_far = d.cam.clip[1]; c.focus = d.cam.focus; c.aperture = d.cam.aperture; c.blade_rot = d.cam.rotation; c.blade_ratio = d.cam.ratio; c.cache_p1 = o.cache_p1; c.cache_p2 = o.cache_p2; c.cache_q1 = o.cache_q1; c.cache_q2 = o.cache_q2; c.cache_age = uploads & 15u; c.blades = d.cam.blades; c.cam_steps = u32(d.cam.steps.size() / 8); c.frame = d.frame; c.flags = (o.aov_on ? FF_AOV : 0) | (o.no_cutout ? FF_NO_CUTOUT : 0) | (S.rayvis ? FF_RAYVIS : 0);
-  c.nlamp = (u32)d.lamps.size(); if (c.nlamp) c.light_flags |= 8;
+  c.nlamp = (u32)d.lamps.size(); if (c.nlamp) c.light_flags |= 8; light_tree_root(c, d.lamps);
   frame_camera(c, d.cam); s.cb_at = take(sizeof c); memcpy(s.up.map + s.cb_at, &c, sizeof c); s.cb = c; last_frame = d.frame; last_id = cur; uploads++;
 }
 // The next frame's upload buffer is filled on another thread while the GPU traces this one. Nothing the GPU uses is touched: when a buffer would have to grow, render() does it later.

@@ -225,4 +225,52 @@ float3 lamps_in_sky(float3 O, float3 D, uint vis, bool reflect_, float mis_pdf, 
   }
   return sum;
 }
+
+/* Cycles picks one light from a tree. At its root the lamps are one branch, suns and the map the other, where they are leaves side by side.
+ * Ported from kernel/light/tree.h, light_tree_importance(): largest and smallest possible contribution. */
+float2 tree_importance(float3 N, bool through, float3 to, float cu, float3 axis, float to_, float te, float dmax, float dmin, float energy) {
+  float su = sqrt(max(1.0f - cu * cu, 0.0f)), ci = dot(to, N); if (through) ci = abs(ci);
+  float si = sqrt(max(1.0f - ci * ci, 0.0f)), near_i = ci >= cu ? 1.0f : ci * cu + si * su; if (!through && near_i < 0.0f) return 0;
+  float far_i = max(ci * cu - si * su, 0.0f), ct = clamp(-dot(axis, to), -1.0f, 1.0f), st = sqrt(max(1.0f - ct * ct, 0.0f));
+  if (all(axis == -to)) { ct = 1.0f; st = 0.0f; }
+  float cm = ct * cu + st * su, co = cos(to_), so = sin(to_), near_o;
+  if (ct >= cu || cm >= co) near_o = 1.0f;
+  else if (to_ + te > HY_PI || cm > cos(to_ + te)) near_o = cm * co + sqrt(max(1.0f - cm * cm, 0.0f)) * so;
+  else return 0;
+  float2 r = float2(abs(near_i * energy * near_o) / (dmin * dmin), 0.0f), cp = ct * cu - st * su;
+  if (!(te - to_ < 0.0f || ct < 0.0f || cu < 0.0f || cp.x < cos(te - to_))) r.y = abs(far_i * energy * (cp.x * co - sqrt(max(1.0f - cp.x * cp.x, 0.0f)) * so)) / (dmax * dmax);
+  return r;
+}
+// light_tree_emitter_importance() of a lamp
+float2 lamp_importance(LampRec l, float3 P, float3 N, bool through) {
+  uint type = lamp_type(l); if (type == LAMP_SUN) { float cu = cos(l.radius); return tree_importance(N, through, -l.dir, cu, l.dir, 0.0f, l.radius, 1.0f / cu, 1.0f, l.weight); }
+  float3 to = l.co - P; float d = max(length(to), 1e-12f), cu, dmax = d, dmin = d, e = l.weight; to /= d;
+  if (type == LAMP_AREA) {
+    cu = 1.0f; float3 u = l.ax * l.len_u, v = l.ay * l.len_v;
+    for (uint i = 0; i < 4; i++) { float3 k = l.co - P + ((i & 1u) - 0.5f) * u + 0.5f * (float(i & 2u) - 1.0f) * v; float n = max(length(k), 1e-12f); cu = min(cu, dot(to, k / n)); dmax = max(dmax, n); }
+    if (!through && !(dot(l.dir, to) < 0.0f && dot(N, l.co - P) + abs(dot(N, u)) + abs(dot(N, v)) > 0.0f)) return 0;
+    return tree_importance(N, through, to, cu, l.dir, 0.0f, atan2_p(l.p0, 1.0f), dmax, dmin, e);
+  }
+  if (l.flags & LF_SPHERE) { if (d > l.radius) { float s = l.radius / d; cu = sqrt(max(1.0f - s * s, 0.0f)); dmax = d / cu; } else { cu = -1.0f; dmax = dmin = l.radius * 0.70710678f; } }
+  else { dmax = sqrt(l.radius * l.radius + d * d); cu = d / dmax; }
+  if (type == LAMP_POINT) return tree_importance(N, through, to, cu, -to, 0.0f, HY_PI * 0.5f, dmax, dmin, e);
+  float a = max(acos(clamp(-dot(l.dir, to), -1.0f, 1.0f)) - acos(clamp(cu, -1.0f, 1.0f)), 0.0f), x = saturate((cos(a) - cos(l.p2)) * l.p1);
+  return tree_importance(N, through, to, cu, l.dir, 0.0f, l.p2, dmax, dmin, e * x * x * (3.0f - 2.0f * x));
+}
+// Probability that light_tree_sample() ends at the map. through: some closure transmits light.
+float env_pick(float3 P, float3 N, bool through) {
+  float2 lo = 0; float far_ = F.env_energy, smax = F.env_energy, smin = 0; uint n = 1;
+  for (uint i = 0; i < F.nlamp; i++) {
+    LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (!sun && F.lt_count != 1) continue;
+    float2 w = lamp_importance(l, P, N, through);
+    if (sun) { far_ += l.weight; smax += w.x; smin += w.y; n += w.x > 0.0f; } else lo = w;
+  }
+  if (F.lt_count > 1) {   // light_tree_node_importance()
+    float3 mid = 0.5f * (F.lt_min + F.lt_max), e = F.lt_max - mid, to = mid - P; float r2 = dot(e, e), d2 = dot(to, to), d = sqrt(d2);
+    if (through || dot(N, to) + dot(abs(N), abs(e)) > 0.0f) { float cu = d2 <= r2 ? -1.0f : sqrt(max(1.0f - r2 / d2, 0.0f)), m = max(0.5f * sqrt(r2), d); lo = tree_importance(N, through, to / max(d, 1e-12f), cu, F.lt_axis, F.lt_o, F.lt_e, m, m, F.lt_energy); }
+  }
+  if (!(F.env_energy > 0.0f)) return 0.0f;
+  float left = 0.5f * (lo.x / (lo.x + far_) + (lo.y > 0.0f ? 1.0f : 0.5f * (lo.x > 0.0f ? 1.0f : 0.0f)));
+  return (1.0f - left) * 0.5f * (F.env_energy / smax + (smin > 0.0f ? 0.0f : 1.0f / n));
+}
 #endif
