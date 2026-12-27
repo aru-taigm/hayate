@@ -9,15 +9,16 @@ static u32 make_kind(const std::string &f, const std::string &d, u32 &bytes) {
   u32 dom = d == "POINT" ? ST_POINT : d == "CORNER" ? ST_CORNER : d == "TRI" ? ST_TRI : 99; if (dom == 99) fail("stream domain '%s' is not supported", d.c_str());
   bytes = k == ST_F32 ? c * 4 : k == ST_SN16 ? 8 : 4; return c | (k << 4) | (dom << 8);
 }
-std::vector<std::string> Scene::common_defs() { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps) d.push_back("HY_LAMPS=1"); return d; }
+const u32 *Scene::index_of(u32 mesh) { auto &d = j["meshes"][mesh]["streams"]["idx"]; return (const u32 *)file(d["file"].str(), d["offset"].u64_(), u64(meshes[mesh].nt) * 12); }
+std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps) d.push_back("HY_LAMPS=1"); if (motion && frame) d.push_back("HY_MOTION=1"); return d; }
 
 void Scene::load() {
-  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean();
+  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
   load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
   // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
   { bool differ = rayvis; if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; }
   displace_static(); double t1 = now();
-  build_blas(false); build_blas(true); build_local(); u64 u, b; G.vram(u, b);
+  build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
   LOG("[vram] geometry %.0f MB, textures %.0f MB, BLAS %.0f MB, OMM %.0f MB; process uses %.0f MB of %.0f MB budget", mem_geo / 1e6, mem_tex / 1e6, mem_blas / 1e6, mem_omm / 1e6, u / 1e6, b / 1e6); files.clear();
 }
@@ -54,6 +55,7 @@ void Scene::load_meshes() {
   for (size_t i = 0; i < jm.size(); i++) {
     auto &x = jm[i]; Mesh &m = meshes[i]; m.name = x["name"].str(); m.nv = x["nverts"].u(); m.nt = x["ntris"].u(); m.dynamic = x["dynamic"].boolean(); tris += m.nt; for (auto &k : x["materials"].a) { m.mats.push_back(k.i()); if (k.i() < 0 || k.i() >= (int)mats.size()) fail("mesh %s: material index %d out of range", m.name.c_str(), k.i()); }
     if (m.mats.empty()) fail("mesh %s has no material slot", m.name.c_str());
+    { auto &b = x["bounds"]; for (int k = 0; k < 6; k++) m.bounds[k] = float(b[k / 3][k % 3].num()); }
     if (x.has("move") && !o.clay) { m.move = std::make_unique<MeshMove>(); m.move->nv = m.nv; m.move->nt = m.nt; m.move->corner = x["move"].str() == "CORNER"; moves = true; }
     for (auto &s : x["streams"].o) { if (s.first == "dvtx" || s.first == "dnrm" || s.first.rfind("uvt:", 0) == 0) continue;
       Stream t; auto &d = s.second; t.src = d["offset"].u64_(); std::string f = d["format"].str(), dom = d["domain"].str(); u64 n = dom == "POINT" ? m.nv : dom == "TRI" ? m.nt : u64(m.nt) * 3;
@@ -209,7 +211,7 @@ void Scene::build_blas(bool cut_pass) {
 }
 void Scene::bake_omm(std::vector<u32> &ms) {
   // Every distinct cutout triangle (same material, same attribute values) gets one micromap; the index buffer refers to it.
-  double t0 = now(); struct Tri { u32 mesh, prim, mat, first; }; u64 n_omm = 0, n_tri = 0, unknown = 0, states = 0; Com<ID3D12PipelineState> pso; std::vector<Gpu::Job> jb(1); jb[0].file = "omm.hlsl"; jb[0].defs = common_defs(); jb[0].defs.push_back("OMM_SAMPLES=6"); jb[0].out = &pso; jb[0].label = "omm bake"; if (has_cut) { jb[0].defs.push_back("HY_CUTOUT_FILE=\"cutout.hlsli\""); jb[0].extra_key = read_text(mat_dir + "/cutout.hlsli"); G.compile(jb); }
+  double t0 = now(); struct Tri { u32 mesh, prim, mat, first; }; u64 n_omm = 0, n_tri = 0, unknown = 0, states = 0; Com<ID3D12PipelineState> pso; std::vector<Gpu::Job> jb(1); jb[0].file = "omm.hlsl"; jb[0].defs = common_defs(false); jb[0].defs.push_back("OMM_SAMPLES=6"); jb[0].out = &pso; jb[0].label = "omm bake"; if (has_cut) { jb[0].defs.push_back("HY_CUTOUT_FILE=\"cutout.hlsli\""); jb[0].extra_key = read_text(mat_dir + "/cutout.hlsli"); G.compile(jb); }
   FrameCB fc = cb; Buffer ucb = G.upload(sizeof(FrameCB) + 256, L"bake cb"); memcpy(ucb.map, &fc, sizeof fc); auto &jm = j["meshes"];
   for (u32 mi : ms) {
     Mesh &m = meshes[mi]; if (!m.cut && !m.semi) continue; const u16 *ts = m.streams.count("mat") ? (const u16 *)file(jm[mi]["streams"]["mat"]["file"].str(), m.streams["mat"].src, u64(m.nt) * 2) : nullptr; std::vector<int> index(m.nt); std::vector<std::vector<Tri>> lv(13); std::vector<std::vector<u32>> owner(13);
@@ -241,9 +243,9 @@ void Scene::bake_omm(std::vector<u32> &ms) {
 }
 void Scene::build_local() {
   // one single-instance TLAS per mesh that bevel / local AO rays may enter (rays are traced in object space)
-  std::vector<u32> &v = local_list; for (u32 i = 0; i < meshes.size(); i++) if (meshes[i].local && meshes[i].nt) v.push_back(i); if (v.empty()) return;
+  std::vector<u32> &v = local_list; for (u32 i = 0; i < meshes.size(); i++) if ((meshes[i].local || motion) && meshes[i].nt) v.push_back(i); if (v.empty()) return;
   D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in{}; in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL; in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE; in.NumDescs = 1; in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY; D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO pi{}; G.dev->GetRaytracingAccelerationStructurePrebuildInfo(&in, &pi);
-  u64 rs = local_rs = (pi.ResultDataMaxSizeInBytes + 255) & ~255ull, ss = local_ss = (pi.ScratchDataSizeInBytes + 255) & ~255ull; std::vector<D3D12_RAYTRACING_INSTANCE_DESC> de(v.size());
+  u64 rs = local_rs = (pi.ResultDataMaxSizeInBytes + 255) & ~255ull, ss = local_ss = (pi.ScratchDataSizeInBytes + 255) & ~255ull; auto &de = local_de; de.resize(v.size()); if (v.size() > 39000) fail("%zu meshes are too many for Ambient Occlusion, Bevel or motion blur", v.size());
   for (size_t i = 0; i < v.size(); i++) { auto &d = de[i]; d = {}; d.Transform[0][0] = d.Transform[1][1] = d.Transform[2][2] = 1; d.InstanceMask = 255; d.AccelerationStructure = meshes[v[i]].blas; if (meshes[v[i]].omm_index) d.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_DISABLE_OMMS; }
   local_desc = G.buffer(de.size() * sizeof(de[0]), L"local instances", false); G.put(local_desc, 0, de.data(), de.size() * sizeof(de[0])); G.put_flush(); local_tlas = G.buffer(rs * v.size(), L"local TLAS", true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE); Buffer sc = G.buffer(ss * v.size(), L"local scratch"); mem_blas += rs * v.size();
   auto &L = G.begin(); for (size_t i = 0; i < v.size(); i++) { D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d{}; d.Inputs = in; d.Inputs.InstanceDescs = local_desc.va() + i * sizeof(de[0]); d.DestAccelerationStructureData = local_tlas.va() + i * rs; d.ScratchAccelerationStructureData = sc.va() + i * ss; L.c->BuildRaytracingAccelerationStructure(&d, 0, nullptr); G.srv_tlas(H_LOCAL + v[i], d.DestAccelerationStructureData); } G.uav_barrier(L.c.Get()); G.wait(G.submit(L));
@@ -276,15 +278,18 @@ std::unique_ptr<Moved> Scene::move_mesh(u32 mi, const float *pos, const int16_t 
 }
 void Scene::displace_static() {
   double t0 = now(); bool any = false; for (auto &m : meshes) any |= m.move || !m.derived.empty(); if (!any) return;
-  p_disp.resize(mats.size()); std::vector<Gpu::Job> jb; std::vector<u8> in(mats.size(), 0); for (auto &m : meshes) if (m.move) for (auto &q : m.move->parts) if (!in[q.mat]) { in[q.mat] = 1; auto &t = mats[q.mat]; Gpu::Job k; k.file = "displace.hlsl"; k.defs = common_defs(); for (auto &x : {"HY_MATERIAL_FILE=\"" + t.file + "\"", std::string("HY_DISPLACE=1"), fmt("HY_NATTR=%zu", t.attrs.size()), fmt("HY_NUV=%zu", t.uvs.size())}) k.defs.push_back(x); k.extra_key = read_text(mat_dir + "/" + t.file); k.out = &p_disp[q.mat]; k.label = "displacement of " + t.name; jb.push_back(k); }
+  p_disp.resize(mats.size()); std::vector<Gpu::Job> jb; std::vector<u8> in(mats.size(), 0); for (auto &m : meshes) if (m.move) for (auto &q : m.move->parts) if (!in[q.mat]) { in[q.mat] = 1; auto &t = mats[q.mat]; Gpu::Job k; k.file = "displace.hlsl"; k.defs = common_defs(false); for (auto &x : {"HY_MATERIAL_FILE=\"" + t.file + "\"", std::string("HY_DISPLACE=1"), fmt("HY_NATTR=%zu", t.attrs.size()), fmt("HY_NUV=%zu", t.uvs.size())}) k.defs.push_back(x); k.extra_key = read_text(mat_dir + "/" + t.file); k.out = &p_disp[q.mat]; k.label = "displacement of " + t.name; jb.push_back(k); }
   if (!jb.empty()) { if (std::find(G.include_dirs.begin(), G.include_dirs.end(), mat_dir) == G.include_dirs.end()) G.include_dirs.push_back(mat_dir); G.compile(jb); }
   std::unique_ptr<FrameData> d; auto &jm = j["meshes"]; size_t n = 0;
   for (u32 i = 0; i < meshes.size(); i++) {
     Mesh &m = meshes[i]; if (m.dynamic || (!m.move && m.derived.empty())) continue; if (!d) d = load_frame(o.f0); auto src = [&](const std::string &s) { auto &q = jm[i]["streams"][s.c_str()]; return file(q["file"].str(), q["offset"].u64_(), 0); };
-    auto r = move_mesh(i, (const float *)src("pos"), (const int16_t *)src("nrm"), m.move ? (const float *)src("dnrm") : nullptr, src, *d); auto &g = geo[m.geo]; if (!r->pos.empty()) { G.put(g, m.pos[0], r->pos.data(), r->pos.size() * 4); G.put(g, m.streams["nrm"].off, r->nrm.data(), r->nrm.size() * 2); n++; } for (auto &s : r->streams) G.put(g, m.streams[s.first].off, s.second.data(), s.second.size()); G.put_flush();
+    auto r = move_mesh(i, (const float *)src("pos"), (const int16_t *)src("nrm"), m.move ? (const float *)src("dnrm") : nullptr, src, *d); auto &g = geo[m.geo]; if (!r->pos.empty()) { m.set_bounds(r->pos.data()); G.put(g, m.pos[0], r->pos.data(), r->pos.size() * 4); G.put(g, m.streams["nrm"].off, r->nrm.data(), r->nrm.size() * 2); n++; } for (auto &s : r->streams) G.put(g, m.streams[s.first].off, s.second.data(), s.second.size()); G.put_flush();
   }
   if (n) LOG("[scene] vertices of %zu meshes displaced, %.2f s", n, now() - t0);
 }
 void Scene::displace_frame(FrameData &d) {
-  for (auto &y : d.dyn) { Mesh &m = meshes[y.mesh]; if (y.moved || (!m.move && m.derived.empty())) continue; y.moved = move_mesh(y.mesh, (const float *)y.pos, (const int16_t *)y.nrm, (const float *)y.dnrm, [&](const std::string &s) { for (auto &t : y.tan) if (t.first == s) return t.second; fail("mesh %s: no stream %s", m.name.c_str(), s.c_str()); }, d); if (!y.moved->pos.empty()) { y.pos = (const u8 *)y.moved->pos.data(); y.nrm = (const u8 *)y.moved->nrm.data(); } for (auto &s : y.moved->streams) y.tan.push_back({s.first, s.second.data()}); }
+  for (auto &y : d.dyn) { Mesh &m = meshes[y.mesh]; if (y.moved || (!m.move && m.derived.empty())) continue; y.moved = move_mesh(y.mesh, (const float *)y.pos, (const int16_t *)y.nrm, (const float *)y.dnrm, [&](const std::string &s) { for (auto &t : y.tan) if (t.first == s) return t.second; fail("mesh %s: no stream %s", m.name.c_str(), s.c_str()); }, d); if (!y.moved->pos.empty()) {
+    if (!y.steps.empty()) { std::vector<float> off(y.moved->pos); const float *b = (const float *)y.pos; for (u64 i = 0; i < off.size(); i++) off[i] -= b[i];   // every step moves by the same amount and gets its own normals
+      for (auto &q : y.steps) { auto &z = y.moved->steps.emplace_back(); auto &n = y.moved->step_nrm.emplace_back(); mesh_move(*m.move, (const float *)q.first, (const int16_t *)q.second, off.data(), z, n); q = {(const u8 *)z.data(), (const u8 *)n.data()}; } }
+    y.pos = (const u8 *)y.moved->pos.data(); y.nrm = (const u8 *)y.moved->nrm.data(); } for (auto &s : y.moved->streams) y.tan.push_back({s.first, s.second.data()}); }
 }

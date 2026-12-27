@@ -19,20 +19,31 @@ void main(uint3 id : SV_DispatchThreadID) {
   uint mask = 0xff;
   [branch] if (F.flags & FF_RAYVIS) { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; mask = (pr[slot].b1 >> 8) & 255u; }
   RayQuery<RAY_FLAG_NONE> rq; rq.TraceRayInline(as, 0, mask, d); uint m;
-  while (rq.Proceed())
+#if HY_MOTION
+  HitRec mv = (HitRec)0; { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
+#endif
+  while (rq.Proceed()) {
+#if HY_MOTION
+    if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { HitRec g, no = (HitRec)0; uint nm = 0; if (motion_trace(rq.CandidateInstanceID(), r0.xyz, r1.xyz, r0.w, rq.CommittedRayT(), false, g, no, nm)) { mv = g; rq.CommitProceduralPrimitiveHit(g.t); } continue; }
+#endif
     if (classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleRayT(), r1.xyz, false, m) != 0) rq.CommitNonOpaqueTriangleHit();
+  }
   uint k = F.nmat, direct = 0;
 #if HY_LAMPS
   // lamps do not block: what lies on this segment is added, also for paths that end at the next surface
   if (F.nlamp) {
     RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH]; PathRec p = path[slot]; uint fl = p.b1 >> 16;
-    float3 L = lamps_on_segment(r0.xyz, r1.xyz, r0.w, rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? rq.CommittedRayT() : r1.w, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0);
+    float3 L = lamps_on_segment(r0.xyz, r1.xyz, r0.w, rq.CommittedStatus() != COMMITTED_NOTHING ? rq.CommittedRayT() : r1.w, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0);
     if (any(L != 0.0f)) film_add(slot, p.sample - 1, film_clamp(p.thr * L, int(p.b0 & 255u) - 1));
   }
 #endif
-  if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+  if (rq.CommittedStatus() != COMMITTED_NOTHING) {
     RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT]; HitRec h;
-    h.t = rq.CommittedRayT(); h.inst = rq.CommittedInstanceID(); h.prim = rq.CommittedPrimitiveIndex(); float2 b = rq.CommittedTriangleBarycentrics(); h.u = b.x; h.v = b.y; hb[slot] = h;
+    h.t = rq.CommittedRayT(); h.inst = rq.CommittedInstanceID(); h.prim = rq.CommittedPrimitiveIndex(); float2 b = rq.CommittedTriangleBarycentrics(); h.u = b.x; h.v = b.y;
+#if HY_MOTION
+    if (rq.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) h = mv;
+#endif
+    hb[slot] = h;
     StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH];
     g_mesh = mb[ib[h.inst].mesh]; k = tri_binding(h.prim).x;
     if (stop && !(mat_flags(k) & MF_EMISSIVE)) { key[slot] = KEY_DEAD; return; }   // nothing to add any more

@@ -68,7 +68,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> sorted = ResourceDescriptorHeap[HY_CACHE == 2 ? U_MISSQ : U_SORTED], key = ResourceDescriptorHeap[U_KEY]; uint slot = sorted[P.a + id.x];
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT];
   PathRec p = pb[slot]; HitRec h = hb[slot]; float4 r0 = ray[slot * 2], r1 = ray[slot * 2 + 1];
-  uint fl = p.b1 >> 16, k = p.sample - 1;
+  uint fl = p.b1 >> 16, k = p.sample - 1; motion_time(slot, k);
   ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, r1.xyz, p.dP, p.dD);
   uint2 bn = tri_binding(h.prim);
 #if HY_SHARED
@@ -244,7 +244,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
   RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; key[slot] = kv | KEY_NOWAIT;   // free unless the ray is queued again
   sr.tbounce++; if (sr.tbounce > F.max_transparent) return;
-  ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, sr.D, 0, 0); g_streams = tri_binding(h.prim).y;
+  motion_time(slot, p.sample - 1); ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, sr.D, 0, 0); g_streams = tri_binding(h.prim).y;
   c.vis = HY_VIS_SHADOW; c.bounce = depth; c.transparent_bounce = sr.tbounce; c.min_ray_pdf = HY_FLT_MAX;
   c.diffuse_bounce = (p.b0 >> 8) & 255u; c.glossy_bounce = (p.b0 >> 16) & 255u; c.transmission_bounce = p.b0 >> 24;
   rng_setup(slot, p.sample - 1); g_dim = (depth + sr.tbounce + 1u) * DIM_BOUNCE;

@@ -65,6 +65,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_DOUT        (H_LOCAL + 40000)   // displacement: float3 per entry of H_DLIST
 #define H_DINST       (U_DOUT + 1)        // displacement: the instance the mesh is evaluated on
 #define H_DVALUES     (U_DOUT + 2)
+#define H_MOTION      (U_DOUT + 3)        // steps of what moves while the shutter is open, see motion.hlsli
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
 #define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO

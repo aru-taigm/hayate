@@ -141,21 +141,41 @@ float3 oct_decode(float2 e) {
   return normalize(v);
 }
 float2 sn2(uint v) { return max(float2(int2(v << 16, v) >> 16) / 32767.0f, -1.0f); }
-float3 load_nrm(uint corner) { return oct_decode(sn2(GEO.Load(g_mesh.nrm + corner * 4u))); }
+#if HY_MOTION
+static uint g_def = ST_NONE; float3 motion_vert(uint i); float3 motion_nrm(uint corner); void motion_mesh(uint mesh); void load_tri(uint mesh, uint prim);
+#else
+void motion_time(uint slot, uint k) {}
+#endif
+float3 load_nrm(uint corner) {
+#if HY_MOTION
+  if (g_def != ST_NONE) return motion_nrm(corner);
+#endif
+  return oct_decode(sn2(GEO.Load(g_mesh.nrm + corner * 4u)));
+}
 bool tri_flat(uint prim) { return GEO.Load(g_mesh.nrm + (prim * 3u + 1u) * 4u) == 0x80008000u; }   // not shaded smooth: the exporter marks the second corner
 float3 tri_normal_os(uint prim, float2 b) {   // interpolated, not normalised
-  uint e = prim * 3u; if (tri_flat(prim)) return load_nrm(e);
+  uint e = prim * 3u;
+#if HY_MOTION
+  if (g_def != ST_NONE && tri_flat(prim)) { float3 a = motion_vert(g_vi.x), n = cross(motion_vert(g_vi.y) - a, motion_vert(g_vi.z) - a); return dot(n, n) > 0.0f ? normalize(n) : float3(0, 0, 1); }
+#endif
+  if (tri_flat(prim)) return load_nrm(e);
   return load_nrm(e) * (1.0f - b.x - b.y) + load_nrm(e + 1u) * b.x + load_nrm(e + 2u) * b.y;
 }
 void tri_verts(uint base, out float3 a, out float3 b, out float3 c) {
 #ifdef HY_DISPLACE
   ByteAddressBuffer p = ResourceDescriptorHeap[H_DPOS]; a = asfloat(p.Load3(g_vi.x * 12u)); b = asfloat(p.Load3(g_vi.y * 12u)); c = asfloat(p.Load3(g_vi.z * 12u)); return;
 #endif
+#if HY_MOTION
+  if (g_def != ST_NONE && base == g_mesh.pos) { a = motion_vert(g_vi.x); b = motion_vert(g_vi.y); c = motion_vert(g_vi.z); return; }
+#endif
   a = asfloat(GEO.Load3(base + g_vi.x * 12u)); b = asfloat(GEO.Load3(base + g_vi.y * 12u)); c = asfloat(GEO.Load3(base + g_vi.z * 12u));
 }
 void load_tri(uint mesh, uint prim) {
   StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH];
   g_mesh = mb[mesh]; g_prim = prim; g_vi = GEO.Load3(g_mesh.idx + prim * 12u);
+#if HY_MOTION
+  motion_mesh(mesh);
+#endif
 }
 uint tri_slot(uint prim) {
   if (g_mesh.mat == ST_NONE) return 0;
@@ -191,6 +211,9 @@ float4 stream_interp(uint first, float2 bary) {
 // Cycles average(make_float3(v)) of a scalar: up to 1 ulp off v
 float avg3(float v) { precise float s = v + v + v; precise float a = s * (1.0f / 3.0f); return a; }
 float3x4 m34(float4 r[3]) { return float3x4(r[0], r[1], r[2]); }
+#if HY_MOTION
+#include "motion.hlsli"
+#endif
 
 /* ---- material interface: attributes, images, values ---- */
 #if HY_SHARED   // one shader for several materials: what differs is data
@@ -277,6 +300,9 @@ void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3
   load_tri(I.mesh, prim);
   c.inst = inst; c.prim = prim; c.mesh = I.mesh; c.bary = bary; c.ray_length = t; c.I = -D;
   c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); c.obj_random = I.random; c.obj_color = I.color; c.particle = I.pad;
+#if HY_MOTION
+  motion_transform(inst, c.o2w, c.w2o);
+#endif
   float3 a, b, d; tri_verts(g_mesh.pos, a, b, d);
   float3 e1 = b - a, e2 = d - a;
   c.P = hy_transform_point(c.o2w, a * (1.0f - bary.x - bary.y) + b * bary.x + d * bary.y);

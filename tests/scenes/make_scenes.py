@@ -290,7 +290,34 @@ def displace():
     q, o = ball('animated', 1.95, (.15, .15, .5), 40, True, 1.7); va = q.n('Value'); height(q, noise(q, 3.), va.outputs[0], 'BOTH')
     for f, x in ((1, .2), (2, .7)): va.outputs[0].default_value = x; va.outputs[0].keyframe_insert('default_value', frame=f)
     return [1, 2]
-S = dict(displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+def motion():
+    """Motion blur of objects: moving, turning, growing, bending, instanced, cut out, see-through, on a moving parent, without blur; a moving camera and a lamp."""
+    from mathutils import Matrix
+    s = reset(384, 288); c = cam(s, (0, -9, 4.4), (0, 0, .7), 40); s.render.use_motion_blur = True; s.render.motion_blur_shutter = .8; floor(s)
+    def key(o, path, a, b):
+        for f, v in ((1, a), (3, b)): setattr(o, path, v); o.keyframe_insert(path, frame=f)
+        ad = o.id_data.animation_data; cv = [q for l in ad.action.layers for st in l.strips for bag in st.channelbags for q in bag.fcurves]
+        for q in cv:
+            for p in q.keyframe_points: p.interpolation = 'LINEAR'
+    def mat(name, c, **k): q = M(name); return q.end(q.pbr(Base_Color=(*c, 1), Roughness=.4, **k).outputs[0])
+    n = 64; y, x = np.mgrid[0:n, 0:n]; chk = png('motion_checker', np.repeat(((x//8+y//8) % 2*.7+.15)[..., None], 3, 2).astype('f'), 'sRGB')
+    q = M('checker'); t = q.n('TexImage'); t.image = chk; checker = q.end(q.pbr(Base_Color=t.outputs[0], Roughness=.5).outputs[0])
+    o = ball(s, 'move', (-2.6, 1, .7), mat('red', (.6, .1, .05))); key(o, 'location', (-3.2, 1, .7), (-1.6, 1.2, .9))
+    o = obj(s, 'turn', prim('cube', size=1), (-.7, 1, .8), mat=checker); key(o, 'rotation_euler', (0, 0, 0), (.6, .3, 2.4)); o.cycles.motion_steps = 3
+    o = ball(s, 'grow', (1, 1.2, .7), mat('blue', (.08, .2, .6))); key(o, 'scale', (.4, 1, 1), (1.3, .7, 1.1))
+    q = M('bend'); me = prim('grid', size=1.4, x_subdivisions=24, y_subdivisions=24); shade(me, True); o = obj(s, 'bend', me, (2.7, 1, .9), (1.2, 0, -.4), mat=q.end(q.pbr(Base_Color=(.2, .5, .15, 1), Roughness=.35).outputs[0])); o.shape_key_add(name='a'); k = o.shape_key_add(name='b')
+    for v, w in zip(k.data, me.vertices): v.co = (w.co.x*.8, w.co.y, .5*math.sin(w.co.x*4)+.2*w.co.y)
+    key(k, 'value', 0., 1.); o.cycles.motion_steps = 2
+    Y, X = np.mgrid[0:n, 0:n]/(n-1.); al = (np.hypot(X-.5, Y-.5) < .45)*(np.hypot(X-.5, Y-.5) > .22); ring = png('motion_ring', np.dstack([np.full((n, n), .8), np.full((n, n), .5), np.full((n, n), .1), al]), 'sRGB')
+    q = M('ring'); t = q.n('TexImage', interpolation='Closest'); t.image = ring; cut = q.end(q.pbr(Base_Color=t.outputs[0], Alpha=t.outputs[1], Roughness=.6).outputs[0])
+    o = obj(s, 'cut', prim('plane', size=1.2), (-2.5, -1, .8), (1.3, 0, 0), mat=cut); key(o, 'rotation_euler', (1.3, 0, 0), (1.3, 1.2, .5))
+    q = M('veil'); w = q.n('MixShader', {0: .5, 1: q.n('BsdfTransparent', {'Color': (.9, .6, .6, 1)}).outputs[0], 2: q.n('BsdfDiffuse', {'Color': (.3, .3, .8, 1)}).outputs[0]}); o = obj(s, 'veil', prim('plane', size=1.1), (-1., -1, .8), (1.2, 0, .3), mat=q.end(w.outputs[0])); key(o, 'location', (-1.2, -1, .8), (-.6, -1, 1.))
+    co = bpy.data.collections.new('Set'); obj(s, 'bit', prim('cube', size=.35), (0, 0, 0), (.4, .5, 0), mat=mat('gold', (.8, .5, .15), Metallic=1.), col=co); obj(s, 'bit2', prim('cube', size=.3), (.5, 0, .2), mat=mat('white', (.7, .7, .7)), col=co)
+    e = bpy.data.objects.new('group', None); e.instance_type = 'COLLECTION'; e.instance_collection = co; e.location = (.5, -1.2, .5); s.collection.objects.link(e); key(e, 'rotation_euler', (0, 0, 0), (0, 0, 1.5))
+    p = bpy.data.objects.new('parent', None); s.collection.objects.link(p); key(p, 'location', (1.6, -1.1, .5), (2., -1.1, .9)); o = ball(s, 'child', (0, 0, 0), mat('green', (.1, .5, .3)), .3); o.parent = p
+    o = ball(s, 'sharp', (2.9, -1.1, .4), mat('grey', (.4, .4, .4)), .4); key(o, 'location', (2.6, -1.3, .4), (3.2, -.9, .4)); o.cycles.use_motion_blur = False
+    lamp(s, 'lamp', 'AREA', (-3, -4, 5), (.7, 0, -.6), (1, .8, .6), 250., size=1.); key(c, 'location', (0, -9, 4.4), (.3, -9, 4.5)); return [1, 2]
+S = dict(motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

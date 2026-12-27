@@ -20,4 +20,21 @@ uint classify(uint inst, uint prim, float2 bary, float t, float3 D, bool shadow,
   if (shadow && (f & MF_SEMI) && !(f & MF_NOTSHADOW)) return 2;
   return 1;
 }
+#if HY_MOTION
+// Ray against an instance that moves while the shutter is open. Returns whether h is an opaque hit before tmax; semi: nearest semi transparent one (shadow rays).
+bool motion_trace(uint inst, float3 P, float3 D, float tmin, float tmax, bool shadow, out HitRec h, inout HitRec semi, inout uint semi_mat) {
+  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; InstRec I = ib[inst]; float3x4 o2w = m34(I.o2w), w2o = m34(I.w2o); motion_transform(inst, o2w, w2o); h.t = tmax; h.inst = inst; h.prim = 0; h.u = h.v = 0; bool hit = false;
+  RayDesc r; r.Origin = hy_transform_point(w2o, P); r.Direction = hy_transform_dir(w2o, D); r.TMin = tmin; r.TMax = tmax;
+  RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(motion_tlas(I.mesh), shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 0xff, r);
+  while (q.Proceed()) {
+    bool box = q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE; uint prim = q.CandidatePrimitiveIndex(), m; float t; float2 b;
+    if (box) { if (!motion_candidate(I.mesh, prim, r.Origin, r.Direction, tmin, q.CommittedRayT(), t, b)) continue; } else { t = q.CandidateTriangleRayT(); b = q.CandidateTriangleBarycentrics(); }
+    uint k = classify(inst, prim, b, t, D, shadow, m);
+    if (k == 1) { if (box) { h.t = t; h.prim = prim; h.u = b.x; h.v = b.y; hit = true; q.CommitProceduralPrimitiveHit(t); } else q.CommitNonOpaqueTriangleHit(); }
+    else if (k == 2 && t < semi.t) { semi.t = t; semi.inst = inst; semi.prim = prim; semi.u = b.x; semi.v = b.y; semi_mat = m; }
+  }
+  if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) { h.t = q.CommittedRayT(); h.prim = q.CommittedPrimitiveIndex(); float2 b = q.CommittedTriangleBarycentrics(); h.u = b.x; h.v = b.y; hit = true; }
+  return hit;
+}
+#endif
 #endif

@@ -25,11 +25,25 @@ float hy_ao(inout ShadeCtx c, float3 N, float max_dist, uint samples, bool only_
     bool hit;
     if (only_local) {
       r.Origin = hy_transform_point(c.w2o, r.Origin); r.Direction = hy_transform_dir(c.w2o, D);
-      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(local_tlas(c.mesh), 0, 0xff, r); q.Proceed(); hit = q.CommittedStatus() != COMMITTED_NOTHING;
+      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(local_tlas(c.mesh), 0, 0xff, r);
+#if HY_MOTION
+      uint3 vi = g_vi; uint pr = g_prim; float t; float2 b;
+      while (q.Proceed()) if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && motion_candidate(c.mesh, q.CandidatePrimitiveIndex(), r.Origin, r.Direction, r.TMin, r.TMax, t, b)) q.CommitProceduralPrimitiveHit(t);
+      g_vi = vi; g_prim = pr;
+#else
+      q.Proceed();
+#endif
+      hit = q.CommittedStatus() != COMMITTED_NOTHING;
     }
     else {
       RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS_NOOMM];
-      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(as, 0, HY_VIS_SHADOW_OPAQUE, r); q.Proceed(); hit = q.CommittedStatus() != COMMITTED_NOTHING;
+      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(as, 0, HY_VIS_SHADOW_OPAQUE, r);
+#if HY_MOTION
+      while (q.Proceed()) if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && motion_occluded(q.CandidateInstanceID(), r.Origin, r.Direction, r.TMin, r.TMax)) q.CommitProceduralPrimitiveHit(r.TMax);
+#else
+      q.Proceed();
+#endif
+      hit = q.CommittedStatus() != COMMITTED_NOTHING;
     }
     if (!hit) open++;
   }
@@ -66,17 +80,31 @@ float3 hy_bevel(inout ShadeCtx c, float radius, uint samples) {
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q; q.TraceRayInline(as, 0, 0xff, r);
     uint n = 0; uint hp[4]; float2 hb[4]; float ht[4];           // a random subset of at most 4 hits
     [unroll] for (uint z = 0; z < 4; z++) { hp[z] = 0; hb[z] = 0; ht[z] = -1.0f; }
+#if HY_MOTION
+    uint3 own = g_vi; uint pr = g_prim;
+#endif
     while (q.Proceed()) {
-      float tt = q.CandidateTriangleRayT(); uint m = min(n, 4u); bool dup = false;
+#if HY_MOTION
+      float tt; float2 bc; if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { if (!motion_candidate(c.mesh, q.CandidatePrimitiveIndex(), r.Origin, r.Direction, r.TMin, r.TMax, tt, bc)) continue; } else { tt = q.CandidateTriangleRayT(); bc = q.CandidateTriangleBarycentrics(); }
+#else
+      float tt = q.CandidateTriangleRayT(); float2 bc = q.CandidateTriangleBarycentrics();
+#endif
+      uint m = min(n, 4u); bool dup = false;
       for (uint k = 0; k < m; k++) if (ht[k] == tt) dup = true;
       if (dup) continue;
       n++; uint s = n - 1;
       if (n > 4) { lcg = 1103515245u * lcg + 12345u; s = lcg % n; if (s >= 4) continue; }
-      hp[s] = q.CandidatePrimitiveIndex(); hb[s] = q.CandidateTriangleBarycentrics(); ht[s] = tt;
+      hp[s] = q.CandidatePrimitiveIndex(); hb[s] = bc; ht[s] = tt;
     }
+#if HY_MOTION
+    g_vi = own; g_prim = pr;
+#endif
     for (uint k = 0; k < min(n, 4u); k++) {
       uint3 vi = GEO.Load3(g_mesh.idx + hp[k] * 12u); float2 b = hb[k]; float w0 = 1.0f - b.x - b.y;
       float3 p0 = asfloat(GEO.Load3(g_mesh.pos + vi.x * 12u)), p1 = asfloat(GEO.Load3(g_mesh.pos + vi.y * 12u)), p2 = asfloat(GEO.Load3(g_mesh.pos + vi.z * 12u));
+#if HY_MOTION
+      if (g_def != ST_NONE) { p0 = motion_vert(vi.x); p1 = motion_vert(vi.y); p2 = motion_vert(vi.z); }
+#endif
       float3 hP = hy_transform_point(c.o2w, p0 * w0 + p1 * b.x + p2 * b.y), g = normalize(cross(p1 - p0, p2 - p0));
       float3 n_ = tri_normal_os(hp[k], b); if (dot(n_, n_) == 0.0f) n_ = g;
       float3 N = normalize(hy_transform_dir_transposed(c.w2o, normalize(n_))); g = normalize(hy_transform_dir_transposed(c.w2o, g));

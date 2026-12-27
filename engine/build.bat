@@ -8,7 +8,7 @@ cd /d "%~dp0"
 call ..\tools\msvc.bat || exit /b 1
 if not exist obj mkdir obj
 if not exist ..\denoise\bin\hayate_denoise.lib call ..\denoise\build.bat || exit /b 1
-cl /nologo /EHsc /std:c++20 /O2 /MD /MP /W3 /utf-8 /arch:AVX2 /wd4996 /wd4244 /wd4267 /Foobj\ src\main.cpp src\gpu.cpp src\scene.cpp src\render.cpp src\exr.cpp src\mesh.cpp /Fe:obj\hayate_new.exe /link ..\denoise\bin\hayate_denoise.lib d3d12.lib dxgi.lib dxguid.lib user32.lib shell32.lib || exit /b 1
+cl /nologo /EHsc /std:c++20 /O2 /MD /MP /W3 /utf-8 /arch:AVX2 /wd4996 /wd4244 /wd4267 /Foobj\ src\main.cpp src\gpu.cpp src\scene.cpp src\render.cpp src\exr.cpp src\mesh.cpp src\motion.cpp /Fe:obj\hayate_new.exe /link ..\denoise\bin\hayate_denoise.lib d3d12.lib dxgi.lib dxguid.lib user32.lib shell32.lib || exit /b 1
 rem the engine compiles its shaders at run time with these two libraries of the SDK
 for %%D in (dxcompiler.dll dxil.dll) do if not exist %%D copy /y "%HY_SDK_BIN%\%%D" . >nul || exit /b 1
 del /q obj\hayate_old*.exe 2>nul

@@ -333,6 +333,20 @@ def normal_src(me, tris, tri_face, mode, pos=None):
     return s
 
 
+def vertex_normals(v, P):
+    """Mean of the unit normals of the triangles v (rows of vertex numbers) around every vertex, as Cycles makes them."""
+    a = P[v[:, 0]]; g = np.cross(P[v[:, 1]]-a, P[v[:, 2]]-a); l = np.linalg.norm(g, axis=1); g /= np.where(l > 0, l, 1)[:, None]
+    n = np.stack([np.bincount(v.ravel(), np.repeat(g[:, k], 3), len(P)) for k in range(3)], 1); l = np.linalg.norm(n, axis=1); return np.where(l[:, None] > 0, n/np.where(l > 0, l, 1)[:, None], (0, 0, 1)).astype('f')
+def moved_normals(me, mode, pos):
+    """Shading normals of a mesh whose vertices are at pos: Cycles makes vertex normals again from the triangles, corner normals get the change of the vertex normal."""
+    tris = ptr(me.loop_triangles); nt = len(me.loop_triangles); s = normal_src(me, tris, ptr(me.loop_triangle_polygons), mode, cp(pos)); out = np.empty(nt*6, 'i2')
+    if mode != 'FACE':
+        c = view(ptr(me.loops), 'i4', len(me.loops)); v = c[view(tris, 'i4', nt*3)].reshape(-1, 3); n = vertex_normals(v, pos.reshape(-1, 3))
+        if mode == 'POINT': s.vn = cp(n)
+        else: k = view(ptr(me.corner_normals), 'f4', len(c)*3).reshape(-1, 3); k = k+(n-vertex_normals(v, view(ptr(me.vertices), 'f', len(me.vertices)*3).reshape(-1, 3)))[c]; k = (k/np.maximum(np.linalg.norm(k, axis=1), 1e-20)[:, None]).astype('f'); s.cn = cp(k)
+    D.hy_normals(s, nt, cp(out)); return out
+
+
 def action_curves(ad):
     """All F-curves that can act on a datablock: action, NLA strips, drivers."""
     A = [ad.action] if ad.action else []; L = list(ad.drivers)
@@ -516,6 +530,7 @@ class Exporter:
             live[g] = o.live(g, ob)
         o.lamp_list = [(x, np.array(x.evaluated_get(o.dg).matrix_world)[:3], False) for x in q['lamps']]
         return R, mi, q['keys'], live
+    who = {}; motion = False
     def scan(o, hidden=False):
         """Instances of the current frame -> record array, mesh datablock per package mesh. hidden: also what is hidden now but animated (may appear later)."""
         st = o.object_state(); F = None if hidden else o.scan_fast(st)
@@ -535,7 +550,7 @@ class Exporter:
             elif k in o.flex and not hidden and ob.hide_render: continue
             c = cache.get(k)
             if c is None or c[2]:                                            # c[2]: data can be re-created every frame
-                nm = o.names[k] = ob.name
+                nm = o.names[k] = ob.name; o.who[k] = (ob.original, i.parent.original if inst else None)
                 if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); continue
                 if ty not in ('MESH', 'META'):
                     raise Unsupported(f'object {nm}: type {ty}')
@@ -551,13 +566,6 @@ class Exporter:
         if not dupli and not hidden:
             w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
         return R, mi, keys, live
-    def lamp_places(o):
-        P_ = {}
-        for ob, m, inst in o.lamp_list:
-            k = (ob.name, 0)
-            while k in P_: k = (ob.name, k[1]+1)
-            P_[k] = m
-        return P_
     def live(o, g, ob):
         """What must be known about a geometry after the instance iterator is gone (its objects are temporary): mesh or curve object, name, original, material slots."""
         mesh = ob.type == 'MESH'; me = ob.data if mesh else None; L = dict(me=me, name=ob.name, org=ob.original, ob=None if mesh else ob.original.evaluated_get(o.dg))
@@ -675,6 +683,7 @@ class Exporter:
         def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] != 'VALUE'} for n in m['tree']['nodes']], m['tree']['links']
         for m in o.mats:
             if m['name'] not in JM or js(strip(m)) != js(strip(JM[m['name']])): raise Stale(f'material {m["name"]}')
+        o.motion = J.get('motion', False)
         if J.get('lamps', False) != o.has_lamps: raise Stale('lamps')
         if js(o.render_dict()) != J['render']: raise Stale('render settings')
         w = o.s.world; o.world_tree = Tree(w.node_tree, out_world, 'world', None) if w else None
@@ -700,7 +709,7 @@ class Exporter:
         o.geo.close(); t1 = time.time(); log(f'meshes {t1-t0:.1f}s  images {o.images.time:.1f}s ({len(o.images.list)} images, {len(o.images.files)} files)')
         for n, q in sorted(o.warned)[:20]: log('note: attribute not on the mesh, reads 0 like in Cycles:', n, q)
         for m in o.meshes: m.dynamic = m.name in o.hint or m.name in o.dyn or (len(frames) > 1 and any(o.mats[m.materials[u]]['_moves'] == 'LIVE' for u in m.disp)); 
-        miss = o.hint-{m.name for m in o.meshes}
+        o.motion = '*motion*' in o.hint; miss = o.hint-{m.name for m in o.meshes}-{'*motion*'}
         if miss: raise SystemExit(f'[export] --dynamic names not found: {sorted(miss)}')
         o.probe_dynamic(frames); o.setup_dynamic(); o.world = o.export_world(); o.write_state(); o.write_scene_json()
         if o.cur != f0: o.prev = None
@@ -728,6 +737,7 @@ class Exporter:
     def probe_dynamic(o, frames):
         """Look for deforming meshes on a few frames before anything is written; every later frame is checked again."""
         if o.a.probe == 0: return
+        if o.blurs(): o.motion_probe(o.cur, *o.scan())
         lo, hi = min(frames), max(frames); q = sorted({lo, lo+1, hi, *[int(x) for x in np.linspace(lo, hi, o.a.probe)]}-{o.cur})
         X = {x.name: x.matrix_world.copy() for x in o.s.objects} if o.hook and not getattr(o.hook, 'STATELESS', False) else {}
         for f in q[:o.a.probe+1]:
@@ -736,10 +746,15 @@ class Exporter:
             for g in live:
                 if g not in o.key2mesh: raise Unsupported(f'{live[g]["name"]}: its geometry appears at frame {f} but not at frame {frames[0]}')
             for m in o.compare(live): m.dynamic = True
+            if o.blurs(): o.motion_probe(f, *o.scan())
         n = 0
         for x in o.s.objects:                                                # a hook may leave poses behind: undo them, so that the probe does not change the frames
             if x.name in X and x != o.s.camera and max(abs(p-q) for a, b in zip(X[x.name], x.matrix_world) for p, q in zip(a, b)) > 1e-7: x.matrix_world = X[x.name]; n += 1
         if n: log('probe: put back', n, 'objects')
+        if o.blurs(): o.set_frame(frames[0])
+    def motion_probe(o, f, *S):
+        T, D_ = o.motion_samples(f, *S); o.motion |= bool(T or D_)
+        for m in o.meshes: m.dynamic |= m.index in D_
     def setup_dynamic(o):
         _, _, _, live = o.scan(hidden=True)
         for m in o.meshes:
@@ -761,7 +776,7 @@ class Exporter:
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
         ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
-        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
+        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world
@@ -797,18 +812,62 @@ class Exporter:
         ap = d.lens*1e-3/(2*max(z.aperture_fstop, 1e-5)) if on else 0.0
         return dict(samples=[dict(t=t, m=[float(x) for x in q.ravel()]) for t, q in S], viewplane=vp, clip=[d.clip_start, d.clip_end], focus=dist, aperture_radius=ap, blades=z.aperture_blades if z.aperture_blades >= 3 else 0, rotation=z.aperture_rotation, ratio=z.aperture_ratio, shutter=sh, type=d.type, fov_x=math.atan(vp[1])-math.atan(vp[0]), fov_y=math.atan(vp[3])-math.atan(vp[2]), lens=d.lens, sensor_width=d.sensor_width, sensor_height=d.sensor_height, sensor_fit=d.sensor_fit, shift_x=d.shift_x, shift_y=d.shift_y, focus_distance=dist, fstop=z.aperture_fstop, frame=f)
     def motion_check(o, f):
-        """Only the camera may move inside the shutter. Compares the scene at the shutter centre and end, without the hook."""
+        """With a hook only the camera may move inside the shutter: the hook is not asked for the time between two frames. Compares the scene at the shutter centre and end, without the hook."""
         r = o.s.render
-        if o.a.allow_object_motion or not (r.use_motion_blur or o.hook): return
+        if o.a.allow_object_motion or not o.hook: return
         t = time.time(); sh = max(r.motion_blur_shutter, .01); Q = []
         for sub in (0.0, sh/2):
             g = math.floor(f+sub); o.s.frame_set(int(g), subframe=f+sub-g); o.dg = bpy.context.evaluated_depsgraph_get(); R, mi, keys, live = o.scan(); H = {}
             for g_, lv in live.items(): me, tmp = o.open_mesh(lv); H[g_] = (len(me.vertices), D.hy_hash(ptr(me.vertices), len(me.vertices)*12) if len(me.vertices) else 0, me.name); tmp and tmp.to_mesh_clear()
             Q.append((dict(zip(keys, R['tfm'].copy())), H))
-        if r.use_motion_blur or o.hook:
+        if 1:
             bad = [o.names.get(k, str(k)) for k in Q[0][0] if k in Q[1][0] and np.abs(Q[0][0][k]-Q[1][0][k]).max() > 1e-7]+[Q[0][1][k][2] for k in Q[0][1] if Q[0][1][k] != Q[1][1].get(k)]
             if bad and r.use_motion_blur: raise Unsupported(f'{len(bad)} objects move inside the shutter (only the camera may): {bad[:8]}. --allow-object-motion exports them without their own blur')
         o.checked.clear(); log(f'object motion check {time.time()-t:.1f}s')
+
+    def blurs(o): return o.s.render.use_motion_blur and not o.hook and not o.a.allow_object_motion
+    def motion_steps(o, k):
+        """Steps over the shutter of an object as Cycles takes them (0: no blur), and whether its shape is blurred too. An instancer can switch both off."""
+        a, b = o.who[k]; q = [x.cycles for x in (a, b) if x]
+        return (2**max(1, *[c.motion_steps for c in q], 1)+1 if all(c.use_motion_blur for c in q) else 0), all(c.use_deform_motion for c in q)
+    def motion_samples(o, f, R, mi, keys, live):
+        """What moves while the shutter is open. The scene is at f and is somewhere else afterwards. -> {steps: (indices into R, transforms)}, {mesh: [(positions, normals) or None = as at f, ...]}"""
+        r = o.s.render; sh = r.motion_blur_shutter; first = {}; memo = {}; T = {}; n = np.empty(len(keys), 'i4'); vel = {}
+        for i, k in enumerate(keys):
+            w = o.who[k]; w = (w[0].session_uid, w[1].session_uid if w[1] else 0)
+            if w not in memo: memo[w] = o.motion_steps(k)
+            n[i] = memo[w][0]; first.setdefault(mi[i], memo[w])
+        own = {}                                                             # meshes that can change their shape: steps, hash of the positions
+        for g in live:
+            m = o.key2mesh.get(g); st = first.get(g, (0, False))
+            if m is None or m.empty or not st[0] or not st[1]: continue
+            me, tmp = o.open_mesh(live[g]); a = me.attributes.get('velocity')
+            if a is not None and a.domain == 'POINT' and a.data_type == 'FLOAT_VECTOR':      # simulations bring their own motion, half a shutter to both sides
+                v = np.empty(m.nv*3, 'f'); a.data.foreach_get('vector', v); p = np.array(view(ptr(me.vertices), 'f', m.nv*3)); v *= .5*sh*r.fps_base/r.fps
+                if v.any(): z = p.copy(); vel[m.index] = [(q, moved_normals(me, m.mode, q)) for q in (z-v,)]+[None]+[(q, moved_normals(me, m.mode, q)) for q in (z+v,)]
+            elif g[0] != 'me': own[g] = (st[0], o.hash_many([[('position', ptr(me.vertices), m.nv*12)]])[0][0])
+            tmp and tmp.to_mesh_clear()
+        C = R['tfm'].copy(); X = {}; D_ = {}; at = {}
+        for s in sorted({*np.unique(n[n > 0]).tolist(), *[x[0] for x in own.values()]}):
+            for j in range(s):
+                if j != s//2: at.setdefault(j/(s-1), []).append((s, j))
+        for t in sorted(at):
+            q = f+(t-.5)*sh; w = math.floor(q); o.s.frame_set(int(w), subframe=float(q-w)); o.dg = bpy.context.evaluated_depsgraph_get(); o.cur = None; R2, mi2, keys2, live2 = o.scan(); M = R2['tfm']
+            if keys2 != keys: e = dict(zip(keys2, range(len(keys2)))); z = np.array([e.get(k, -1) for k in keys], 'i8'); M = np.where((z >= 0)[:, None], M[np.maximum(z, 0)] if len(M) else C, C)
+            for s, j in at[t]: X[s, j] = M.copy() if len(M) else C
+            for g, (s, h) in own.items():
+                lv = live2.get(g); m = o.key2mesh[g]
+                if lv is None or not any(x[0] == s for x in at[t]): continue
+                me, tmp = o.open_mesh(lv)
+                if (len(me.vertices), len(me.loops)) == (m.nv, m.nl) and o.hash_many([[('position', ptr(me.vertices), m.nv*12)]])[0][0] != h:
+                    p = np.array(view(ptr(me.vertices), 'f', m.nv*3)); v = None
+                    if hasattr(m, 'tris'): v = np.empty(m.nt*6, 'i2'); D.hy_normals(normal_src(me, cp(m.tris), cp(m.tri_face), m.mode), m.nt, cp(v))
+                    D_.setdefault(m.index, [None]*s)[[x[1] for x in at[t] if x[0] == s][0]] = (p, v)
+                tmp and tmp.to_mesh_clear()
+        for s in np.unique(n[n > 0]).tolist():
+            A = np.stack([C if j == s//2 else X[s, j] for j in range(s)], 1); i = np.flatnonzero((n == s) & (np.abs(A-C[:, None]).max((1, 2)) > 1e-7))
+            if len(i): T[s] = (i, A[i])
+        D_.update(vel); return T, D_
 
     # ------------------------------------------------ frames
     def animated_values(o, f):
@@ -828,8 +887,7 @@ class Exporter:
     def frame(o, f):
         """Export one frame. The caller guarantees that the scene was at f-1 (or prepares it for the first frame of a run)."""
         T0 = time.perf_counter(); o.T = {}; r = o.s.render
-        if o.prev_frame != f-1: o.prev_lamps = {}
-        if o.prev_frame != f-1 and f > 1 and not o.a.no_prev: o.set_frame(f-1); t = time.perf_counter(); R, _, keys, _ = o.scan(); o.prev = dict(keys=keys, tfm=R['tfm']); o.prev_lamps = o.lamp_places(); o.T = {'previous_frame': time.perf_counter()-T0}; T1 = time.perf_counter()
+        if o.prev_frame != f-1 and f > 1 and not o.a.no_prev: o.set_frame(f-1); t = time.perf_counter(); R, _, keys, _ = o.scan(); o.prev = dict(keys=keys, tfm=R['tfm']); o.T = {'previous_frame': time.perf_counter()-T0}; T1 = time.perf_counter()
         else:
             T1 = T0
             if o.prev_frame != f-1: o.prev = None
@@ -841,14 +899,9 @@ class Exporter:
         if o.prev and o.prev['keys'] == keys: R['prev'] = o.prev['tfm']
         elif o.prev: d = dict(zip(o.prev['keys'], o.prev['tfm'])); R['prev'] = np.array([d.get(k, m) for k, m in zip(keys, R['tfm'])], 'f').reshape(-1, 12)
         else: R['prev'] = R['tfm']
-        blur = sh > 0 and not o.hook and not o.a.allow_object_motion and o.prev is not None; still = blur and [o.names.get(keys[i], str(keys[i])) for i in np.flatnonzero(np.abs(R['prev']-R['tfm']).max(1) > 1e-6)]
-        o.prev = dict(keys=keys, tfm=R['tfm'].copy()); o.prev_frame = f; R = R[ok]; t = o.tick('instances', t); old = {m.name: getattr(m, 'now', None) for m in o.meshes if getattr(m, 'now_frame', None) == f-1}
+        o.prev = dict(keys=keys, tfm=R['tfm'].copy()); o.prev_frame = f; full = R; R = R[ok]; t = o.tick('instances', t)
         late = [m for m in o.compare(live) if not m.dynamic]; t = time.perf_counter()
-        if blur: still += [m.name for m in o.meshes if m.key in live and old.get(m.name, m.now) != m.now]
-        lamps = o.lamp_records() if o.has_lamps else []; here = o.lamp_places()
-        if blur: still += [k[0] for k, m in here.items() if k in o.prev_lamps and np.abs(m-o.prev_lamps[k]).max() > 1e-6]
-        o.prev_lamps = here
-        if still: raise Unsupported(f'{len(still)} objects move inside the shutter (only the camera may): {still[:8]} at frame {f}. --allow-object-motion exports them without their own blur')      # they moved since the last frame and nothing but Blender moves them
+        lamps = o.lamp_records() if o.has_lamps else []
         if late: raise LateDynamic([m.name for m in late])
         V = o.animated_values(f); t = o.tick('values', t); out = []; jobs = []; bufs = [R]; off = -R.nbytes % 16+R.nbytes
         for m in o.meshes:
@@ -858,7 +911,7 @@ class Exporter:
             if q.sharp: D.hy_copy(cp(B['sharp']), q.sharp, m.npoly); src.sharp = cp(B['sharp'])
             if q.cn or q.vn: D.hy_copy(cp(B['n']), q.cn or q.vn, B['n'].nbytes); setattr(src, 'cn' if q.cn else 'vn', cp(B['n']))
             jobs.append(('hy_normals', src, m.nt, cp(nb))); t = o.tick('copy', t); e = dict(mesh=m.index); L = [('pos', pb), ('nrm', nb)]
-            if m.disp: L.append(('dnrm', displace_normals(me, m.mode, cp(m.tris), m.dcorner)))
+            if m.disp: L.append(('dnrm', displace_normals(me, m.mode, m.tris.ctypes.data, m.dcorner)))
             if m.tan and not o.a.static_tangents:
                 for k, h in m.tan.items(): jobs.append(('hy_tan_eval', h, src, cp(B['tan', k]))); L.append((('tan', k), B['tan', k]))
             for k, a in L:
@@ -866,9 +919,23 @@ class Exporter:
                 else: e[k] = off
                 bufs.append(a); off += a.nbytes+(-a.nbytes % 16)
             out.append(e); tmp and tmp.to_mesh_clear()
+        moving = []
+        if sh > 0 and o.blurs():
+            t = time.perf_counter(); T, S_ = o.motion_samples(f, full, mi, keys, live); row = np.cumsum(ok)-1; late = [m.name for m in o.meshes if m.index in S_ and not m.dynamic]+['*motion*']*bool((T or S_) and not o.motion)
+            if late: raise LateDynamic(late)
+            def add(a):
+                nonlocal off
+                p = off; a = np.ascontiguousarray(a); bufs.append(a); off += a.nbytes+(-a.nbytes % 16); return p
+            for s, (i, A) in T.items():
+                i, A = i[ok[i]], A[ok[i]]
+                if len(i): moving.append(dict(steps=s, count=len(i), rows=add(row[i].astype('u4')), tfm=add(A.astype('f4'))))
+            for e in out:
+                if e['mesh'] in S_: e['steps'] = [[e['pos'], e['nrm']] if q is None else [add(q[0]), add(q[1]) if q[1] is not None else e['nrm']] for q in S_[e['mesh']]]
+            o.tick('motion', t)
         work = time.perf_counter(); o.join_writer(); o.tick('wait_for_worker', work); o.T.update(zip(('(worker) normals', '(worker) write'), o.work_time)); w0 = time.perf_counter(); o.wait_ring(f); wait = time.perf_counter()-w0
         J = dict(frame=f, bin=f'{f:04d}.bin', cam=cam, instances=dict(offset=0, count=len(R), stride=INST.itemsize), dynamic=out, values=V)
         if o.has_lamps: J['lamps'] = lamps
+        if moving: J['motion'] = moving
         o.writer = threading.Thread(target=o.write_frame, args=(f, bufs, J, jobs)); o.writer.start(); o.written.append(f); o.flip ^= 1
         o.T['total'] = time.perf_counter()-T1-wait; o.T['MB'] = sum(a.nbytes for a in bufs)/1e6; o.frame_log.append((f, dict(o.T))); log(f'frame {f}: '+'  '.join(f'{k} {v:.3f}' for k, v in o.T.items()))
     def write_frame(o, f, bufs, J, jobs):
@@ -927,6 +994,7 @@ def run(argv):
                 if a.ahead: o.late = e.args[0]; raise Unsupported(f'meshes {e.args[0]} start to deform at frame {fr[i]} but the engine already read scene.json: pass --dynamic or raise --probe')
                 log(f'frame {fr[i]}: found more deforming meshes {e.args[0]}; writing the frames again'); 
                 for m in o.meshes: m.dynamic = m.dynamic or m.name in e.args[0]
+                o.motion |= '*motion*' in e.args[0]
                 o.setup_dynamic(); o.write_scene_json(); o.prev_frame = None; o.prev = None; i = 0; ph()
         o.join_writer(); o.status('done', frames=len(fr), phase='frames', dynamic=[m.name for m in o.meshes if m.dynamic]); return o
     except BaseException as e: o.status('error', error=str(e)[:2000] or repr(e), late=o.late); raise
