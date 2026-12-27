@@ -184,3 +184,52 @@ API void hy_tan_eval(const Tan *T, const NormalSrc *s, i16 *out /* 4 per corner 
     for (u32 i = T->gstart[g]; i < T->gstart[g+1]; i++) memcpy(out+i64(T->gitem[i])*4, e, 8); } });
   for (i64 c = 0; c < nc; c++) if (T->copy_from[c] != 0xFFFFFFFFu) memcpy(out+c*4, out+i64(T->copy_from[c])*4, 8);
 }
+
+// ---- adaptive subdivision: triangles are cut until every edge is about one dicing step long on the screen. Whether an edge is cut depends on the edge alone, so neighbours always fit. ----
+struct DiceCam { float m[12] /* object to camera, z forward */, right[3], top[3], angle /* of a pixel */, off /* extra step size per distance from the picture */; int ortho; };
+struct Dice { std::vector<f3> pos; std::vector<int> tri, patch; std::vector<float> uv, vuv; std::vector<int> vpatch; };
+static f3 patch_point(const f3 *c, float u, float v) { f3 a = (1-u)*c[0]+u*c[1], b = (1-u)*c[3]+u*c[2]; return (1-v)*a+v*b; }
+static float dice_step(const DiceCam *C, int n, f3 p) {   // world size of a pixel there (Camera::world_to_raster_size), the smallest over the cameras
+  float r = FLT_MAX;
+  for (int i = 0; i < n; i++) {
+    const DiceCam &c = C[i]; const float *m = c.m; f3 q = {m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3], m[4]*p.x+m[5]*p.y+m[6]*p.z+m[7], m[8]*p.x+m[9]*p.y+m[10]*p.z+m[11]}; float d = c.ortho ? 1.f : len(q), f;
+    float a = q.x*c.right[0]+q.z*c.right[2]-c.right[1], b = -q.x*c.right[0]+q.z*c.right[2]-c.right[1], e = q.y*c.top[0]+q.z*c.top[2]-c.top[1], g = -q.y*c.top[0]+q.z*c.top[2]-c.top[1];
+    if (c.ortho) f = std::max({a, b, e, g, -q.z, 0.f}); else f = a > 0 && b > 0 && e > 0 && g > 0 ? d : std::max({a, b, e, g, 0.f});
+    r = std::min(r, c.angle*(d+c.off*(c.ortho ? f/std::max(c.right[1], 1e-9f) : f)));
+  }
+  return r;
+}
+// corners: 4 points per patch; tri: vertex numbers, uv: place of every corner in its patch, forced: rows (vertex, vertex, middle) of edges that are cut already. Returns null when more than `most` triangles would come out.
+API Dice *hy_dice_new(const f3 *corners, const f3 *pos, i64 nv, const int *tri, const float *uv, const int *patch, i64 nt, const int *forced, i64 nf, const DiceCam *cam, int ncam, float rate, float object_len, int levels, i64 most) {
+  Dice *D = new Dice; D->pos.assign(pos, pos+nv); struct E { u64 k; i64 c; bool operator<(const E &o) const { return k < o.k || (k == o.k && c < o.c); } }; auto key = [](int a, int b) { return a < b ? u64(a) << 32 | u32(b) : u64(b) << 32 | u32(a); };
+  std::vector<int> T(tri, tri+nt*3), P(patch, patch+nt), T2, P2; std::vector<float> U(uv, uv+nt*6), U2; std::vector<E> F(nf); for (i64 i = 0; i < nf; i++) F[i] = {key(forced[3*i], forced[3*i+1]), forced[3*i+2]}; std::sort(F.begin(), F.end());
+  auto keep = [&](const int *t, const float *u, int p) { D->tri.insert(D->tri.end(), t, t+3); D->uv.insert(D->uv.end(), u, u+6); D->patch.push_back(p); };
+  for (int lv = 0; lv < levels && !T.empty(); lv++) {
+    i64 n = i64(P.size()); std::vector<E> e(n*3); par(n, 16384, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) for (int k = 0; k < 3; k++) e[3*i+k] = {key(T[3*i+k], T[3*i+(k+1)%3]), 3*i+k}; }); std::sort(std::execution::par, e.begin(), e.end());
+    std::vector<i64> first; for (i64 i = 0; i < n*3; i++) if (!i || e[i].k != e[i-1].k) first.push_back(i); i64 m = i64(first.size()); first.push_back(n*3); std::vector<int> cut(m, -1);
+    par(m, 4096, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) { u64 k = e[first[i]].k; auto f = std::lower_bound(F.begin(), F.end(), E{k, -1}); if (f != F.end() && f->k == k) { cut[i] = int(f->c); continue; } f3 x = D->pos[k >> 32], y = D->pos[u32(k)]; float l = len(x-y), s = object_len > 0 ? object_len : rate*dice_step(cam, ncam, .5f*(x+y)); if (l > 1.41421356f*s) cut[i] = -2; } });
+    i64 v0 = i64(D->pos.size()), v = v0; for (i64 i = 0; i < m; i++) if (cut[i] == -2) cut[i] = int(v++); if (v > most) { delete D; return nullptr; } D->pos.resize(v); std::vector<int> mid(n*3);
+    par(m, 4096, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) { for (i64 j = first[i]; j < first[i+1]; j++) mid[e[j].c] = cut[i]; if (cut[i] < v0) continue; i64 c = e[first[i]].c, t = c/3; int k = int(c%3), l = (k+1)%3; const float *q = &U[6*t]; D->pos[cut[i]] = patch_point(corners+4*i64(P[t]), .5f*(q[2*k]+q[2*l]), .5f*(q[2*k+1]+q[2*l+1])); } });
+    T2.clear(); U2.clear(); P2.clear();
+    for (i64 i = 0; i < n; i++) {
+      const int *M = &mid[3*i]; int c = (M[0] >= 0)+(M[1] >= 0)+(M[2] >= 0); if (!c) { keep(&T[3*i], &U[6*i], P[i]); continue; }
+      int V[6]; float W[12]; int r = c == 1 ? (M[0] >= 0 ? 0 : M[1] >= 0 ? 1 : 2) : c == 2 ? (M[0] < 0 ? 1 : M[1] < 0 ? 2 : 0) : 0;      // turned so that edge 0 (and 1) is cut
+      for (int k = 0; k < 3; k++) { int s = (k+r)%3, l = (s+1)%3; V[k] = T[3*i+s]; V[3+k] = M[s]; for (int j = 0; j < 2; j++) { W[2*k+j] = U[6*i+2*s+j]; W[6+2*k+j] = .5f*(U[6*i+2*s+j]+U[6*i+2*l+j]); } }
+      auto add = [&](int a, int b, int d) { for (int x : {a, b, d}) { T2.push_back(V[x]); U2.push_back(W[2*x]); U2.push_back(W[2*x+1]); } P2.push_back(P[i]); };
+      if (c == 1) { add(0, 3, 2); add(3, 1, 2); }
+      else if (c == 3) { add(0, 3, 5); add(3, 1, 4); add(5, 4, 2); add(3, 4, 5); }
+      else { add(3, 1, 4); f3 a = D->pos[V[0]]-D->pos[V[4]], b = D->pos[V[3]]-D->pos[V[2]]; if (dot(a, a) <= dot(b, b)) { add(0, 3, 4); add(0, 4, 2); } else { add(0, 3, 2); add(3, 4, 2); } }
+    }
+    T.swap(T2); U.swap(U2); P.swap(P2); if (i64(P.size()+D->patch.size()) > most) { delete D; return nullptr; }
+  }
+  for (size_t i = 0; i < P.size(); i++) keep(&T[3*i], &U[6*i], P[i]);
+  D->vuv.resize(D->pos.size()*2); D->vpatch.assign(D->pos.size(), -1); for (size_t c = 0; c < D->tri.size(); c++) { int v = D->tri[c]; if (D->vpatch[v] < 0) { D->vpatch[v] = D->patch[c/3]; D->vuv[2*v] = D->uv[2*c]; D->vuv[2*v+1] = D->uv[2*c+1]; } }
+  return D;
+}
+API void hy_dice_size(const Dice *d, i64 *n) { n[0] = i64(d->pos.size()); n[1] = i64(d->patch.size()); }
+API void hy_dice_get(const Dice *d, f3 *pos, int *tri, int *patch) { memcpy(pos, d->pos.data(), d->pos.size()*12); memcpy(tri, d->tri.data(), d->tri.size()*4); memcpy(patch, d->patch.data(), d->patch.size()*4); }
+API void hy_dice_eval(const Dice *d, const float *corners, int c, int per_vertex, float *out) {   // corners: 4 values of c numbers per patch
+  i64 n = per_vertex ? i64(d->pos.size()) : i64(d->tri.size());
+  par(n, 32768, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) { int p = per_vertex ? d->vpatch[i] : d->patch[i/3]; const float *q = per_vertex ? &d->vuv[2*i] : &d->uv[2*i]; if (p < 0) { for (int j = 0; j < c; j++) out[i*c+j] = 0; continue; } float u = q[0], v = q[1]; const float *x = corners+i64(p)*4*c; for (int j = 0; j < c; j++) out[i*c+j] = (1-v)*((1-u)*x[j]+u*x[c+j])+v*((1-u)*x[3*c+j]+u*x[2*c+j]); } });
+}
+API void hy_dice_free(Dice *d) { delete d; }

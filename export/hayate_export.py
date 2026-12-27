@@ -21,6 +21,7 @@ class LateDynamic(RuntimeError): pass
 class Stale(RuntimeError): pass
 
 
+WIDTH = dict(FLOAT=4, INT=4, INT8=1, BOOLEAN=1, FLOAT2=8, FLOAT_VECTOR=12, FLOAT_COLOR=16, BYTE_COLOR=4, QUATERNION=16, INT16_2D=4)      # bytes of an attribute's element
 def log(*a): print('[export]', *a, flush=True)
 
 
@@ -265,8 +266,8 @@ def first_corners(idx, mat, slots, nv):
     c = np.flatnonzero(np.repeat(np.isin(mat, slots), 3)); v, k = np.unique(idx[c], return_index=True); r = np.full(nv, 0xffffffff, 'u4'); r[v] = c[k]; return r
 
 def displace_normals(me, mode, tris, corner):
-    if mode != 'CORNER': return np.array(view(ptr(me.vertex_normals), 'f4', len(me.vertices)*3))
-    n = view(ptr(me.corner_normals), 'f4', len(me.loops)*3).reshape(-1, 3); t = view(tris, 'i4', len(me.loop_triangles)*3); ok = corner != 0xffffffff; r = np.zeros((len(corner), 3), 'f4'); r[ok] = n[t[corner[ok]]]; return r.ravel()
+    if mode != 'CORNER': return np.array(view(normals_ptr(me), 'f4', len(me.vertices)*3))
+    n = view(normals_ptr(me), 'f4', len(me.loops)*3).reshape(-1, 3); t = view(tris, 'i4', len(me.loop_triangles)*3); ok = corner != 0xffffffff; r = np.zeros((len(corner), 3), 'f4'); r[ok] = n[t[corner[ok]]]; return r.ravel()
 
 class Images:
     def __init__(o, out): o.out = out; o.known = {}; o.list = []; o.by_id = {}; o.by_key = {}; o.files = {}; os.makedirs(os.path.join(out, 'images'), exist_ok=True); o.time = 0
@@ -322,6 +323,8 @@ class KnownImages:
 ATTR = {'FLOAT': ('value', 1, 'f'), 'INT': ('value', 1, 'i'), 'INT8': ('value', 1, 'b'), 'BOOLEAN': ('value', 1, '?'), 'FLOAT2': ('vector', 2, 'f'), 'FLOAT_VECTOR': ('vector', 3, 'f'), 'FLOAT_COLOR': ('color', 4, 'f'), 'BYTE_COLOR': ('color', 4, None), 'QUATERNION': ('value', 4, 'f'), 'FLOAT4': ('value', 4, 'f')}
 FMT = {1: 'f32', 2: 'f32x2', 3: 'f32x3', 4: 'f32x4'}
 
+MOVING = ('ARMATURE', 'CAST', 'CURVE', 'HOOK', 'LAPLACIANDEFORM', 'LATTICE', 'MESH_DEFORM', 'SHRINKWRAP', 'SIMPLE_DEFORM', 'SMOOTH', 'CORRECTIVE_SMOOTH', 'LAPLACIANSMOOTH', 'SURFACE_DEFORM', 'WARP', 'WAVE', 'DISPLACE')
+MAKING = ('SUBSURF', 'MIRROR', 'ARRAY', 'SOLIDIFY', 'BEVEL', 'TRIANGULATE', 'EDGE_SPLIT')
 # curves, surfaces and texts come a second time as instances of the mesh they evaluate to; Cycles draws only that one
 NOT_DRAWN = ('EMPTY', 'CAMERA', 'SPEAKER', 'ARMATURE', 'LATTICE', 'LIGHT_PROBE', 'CURVE', 'SURFACE', 'FONT', 'GREASEPENCIL')
 
@@ -334,7 +337,11 @@ def attr_ptr(me, name):
 
 def normals_mode(me):
     """'FACE' all flat, 'POINT' vertex normals, 'CORNER' corner normals; Cycles follows Mesh::normals_domain() too."""
-    return me.normals_domain
+    return NORMALS[me.as_pointer()][0] if me.as_pointer() in NORMALS else me.normals_domain
+NORMALS = {}      # meshes made by hayate_dice.py: mode and normals of the mesh they come from, as Cycles keeps them
+def normals_ptr(me):
+    if me.as_pointer() in NORMALS: return NORMALS[me.as_pointer()][1].ctypes.data
+    return ptr(me.corner_normals if me.normals_domain == 'CORNER' else me.vertex_normals)
 
 def view(p, dt, n):
     """numpy view on Blender memory (valid only until Blender changes the data)."""
@@ -352,8 +359,8 @@ def color_name(me, n):
 def normal_src(me, tris, tri_face, mode, pos=None):
     s = NormalSrc(); s.pos = pos or ptr(me.vertices); s.cv = ptr(me.loops); s.tris = tris; s.tri_face = tri_face; s.all_flat = mode == 'FACE'
     s.sharp = attr_ptr(me, 'sharp_face')[0] if mode != 'FACE' else None
-    if mode == 'CORNER': s.cn = ptr(me.corner_normals)
-    elif mode == 'POINT': s.vn = ptr(me.vertex_normals)
+    if mode == 'CORNER': s.cn = normals_ptr(me)
+    elif mode == 'POINT': s.vn = normals_ptr(me)
     return s
 
 
@@ -367,7 +374,7 @@ def moved_normals(me, mode, pos):
     if mode != 'FACE':
         c = view(ptr(me.loops), 'i4', len(me.loops)); v = c[view(tris, 'i4', nt*3)].reshape(-1, 3); n = vertex_normals(v, pos.reshape(-1, 3))
         if mode == 'POINT': s.vn = cp(n)
-        else: k = view(ptr(me.corner_normals), 'f4', len(c)*3).reshape(-1, 3); k = k+(n-vertex_normals(v, view(ptr(me.vertices), 'f', len(me.vertices)*3).reshape(-1, 3)))[c]; k = (k/np.maximum(np.linalg.norm(k, axis=1), 1e-20)[:, None]).astype('f'); s.cn = cp(k)
+        else: k = view(normals_ptr(me), 'f4', len(c)*3).reshape(-1, 3); k = k+(n-vertex_normals(v, view(ptr(me.vertices), 'f', len(me.vertices)*3).reshape(-1, 3)))[c]; k = (k/np.maximum(np.linalg.norm(k, axis=1), 1e-20)[:, None]).astype('f'); s.cn = cp(k)
     D.hy_normals(s, nt, cp(out)); return out
 
 
@@ -414,6 +421,7 @@ class Exporter:
             if lc.collection.hide_viewport != lc.collection.hide_render: lc.collection.hide_viewport = lc.collection.hide_render; n += 1
             for c in lc.children: walk(c)
         walk(vl.layer_collection)
+        import hayate_dice as DI; o.DI = DI; o.adapt = {}; o.where = {}; o.diced = {}; o.diced_tris = 0
         o.flex = set()                                                       # visibility may be animated: always evaluated, scan() leaves out what hide_render hides
         for ob in s.objects:
             if ob.animation_data:
@@ -424,11 +432,12 @@ class Exporter:
             elif ob.hide_viewport != ob.hide_render: ob.hide_viewport = ob.hide_render; n += 1
             if ob.hide_get(): ob.hide_set(False); n += 1
             if ob.show_instancer_for_viewport != ob.show_instancer_for_render: ob.show_instancer_for_viewport = ob.show_instancer_for_render; n += 1
-            if len(ob.modifiers) and getattr(ob.modifiers[-1], 'use_adaptive_subdivision', False) and ob.modifiers[-1].show_render and not ob.hide_render: raise Unsupported(f'{ob.name}: adaptive subdivision')
             for m in ob.modifiers:
                 if m.show_viewport != m.show_render: m.show_viewport = m.show_render; n += 1
                 for v, r in (('levels', 'render_levels'),):
                     if hasattr(m, r) and getattr(m, v) != getattr(m, r): setattr(m, v, getattr(m, r)); n += 1
+            m = o.DI.wanted(ob)
+            if m: o.adapt[ob.session_uid] = o.DI.prepare(s, ob, m); n += 1
         for p in {q.settings for ob in s.objects for q in ob.particle_systems}:                 # number of particles and children as in a render
             for v, r in (('display_percentage', 100), ('child_percent', p.rendered_child_count), ('display_method', 'RENDER')):
                 if getattr(p, v) != r and (v != 'display_method' or p.display_method == 'NONE'): setattr(p, v, r); n += 1
@@ -594,6 +603,8 @@ class Exporter:
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
             if n == len(M): M = np.concatenate([M, np.empty_like(M)])
             M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); hid.append(c[5]); col.append(ob.color[:]); keys.append(k); n += 1
+        for u in o.adapt:
+            if u not in o.where and (x := [M[j].copy() for j, g in enumerate(mi) if g[0] == 'ad' and g[1] == u]): o.where[u] = x
         o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['pad'][:, 0] = par; R['pad'][:, 1] = hid; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
         if not dupli and not hidden:
             w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
@@ -607,8 +618,9 @@ class Exporter:
     def geometry_key(o, ob, inst, i, seen):
         """Key of the geometry that stays the same over the frames. Second value: look it up again every frame."""
         mats = tuple((sl.material.original.as_pointer() if sl.material else 0, sl.link) for sl in ob.material_slots); objmat = any(m[1] == 'OBJECT' for m in mats); objmat and not inst and o.objmat.add(ob.original); mk = tuple(m[0] for m in mats) if objmat else ()
-        if ob.type != 'MESH': return ('ob', ob.original.session_uid, mk), True
         org = ob.original
+        if org.session_uid in o.adapt and ob.type == 'MESH': return ('ad', org.session_uid, mk), True
+        if ob.type != 'MESH': return ('ob', org.session_uid, mk), True
         if org.type == 'MESH' and org.data is not None and not org.modifiers and not org.data.shape_keys: return ('me', org.data.session_uid, mk), False
         p = ob.data.as_pointer()
         if p not in seen: u = (i.parent if inst else ob).original.session_uid; seen[p] = ('ev', u, sum(1 for v in seen.values() if v[1] == u), mk)
@@ -617,6 +629,10 @@ class Exporter:
     # ------------------------------------------------ meshes
     def open_mesh(o, lv):
         """Evaluated mesh datablock of a geometry (curves etc. are converted like Cycles does)."""
+        u = lv['org'].session_uid
+        if u in o.adapt and lv['me'] is not None:
+            if u in o.diced: return o.diced[u].follow(lv['me']), None
+            o.need_edges = {'island'} if any('island' in o.mats[o.material(x)]['_needs'] for x in lv.get('slots', ())) else set(); d = o.diced[u] = o.DI.Diced(o, lv['name'], lv['me'], o.adapt[u], o.where[u]); return d.me, None
         if lv['me'] is not None: return lv['me'], None
         ob = lv['ob']; return ob.to_mesh(preserve_all_data_layers=True, depsgraph=o.dg), ob
     def sources(o, me, m):
@@ -671,14 +687,26 @@ class Exporter:
         m.arrays = [x[0] for x in o.sources(me, m)]; m.hash = o.hash_many([o.sources(me, m)])[0]; tmp and tmp.to_mesh_clear(); return m
     def missing(o, name, q):
         o.warned.add((name, q))
+    def undeformed(o, org, n, name):
+        """Vertices without the modifiers that only move them, as Blender makes the texture space; evaluated on a copy in a scene of its own."""
+        on = [m for m in org.modifiers if m.show_viewport]; bad = [m.type for m in on if m.type not in MOVING+MAKING]
+        if bad: raise Unsupported(f'{name}: Generated coordinates of a mesh whose modifiers change the vertices ({", ".join(sorted(set(bad)))})')
+        z = bpy.data.scenes.new('__hayate_orco__'); c = org.copy(); c.animation_data_clear(); c.hide_viewport = False; z.collection.objects.link(c); d = None
+        if c.data.shape_keys: d = c.data = c.data.copy(); c.shape_key_clear()
+        for m in list(c.modifiers):
+            if not m.show_viewport or m.type in MOVING: c.modifiers.remove(m)
+        z.frame_set(o.s.frame_current); g = z.view_layers[0].depsgraph; me = c.evaluated_get(g).data; r = np.array(view(ptr(me.vertices), 'f', len(me.vertices)*3)); bpy.data.scenes.remove(z); bpy.data.objects.remove(c); d and bpy.data.meshes.remove(d)
+        if len(r) != n*3: raise Unsupported(f'{name}: Generated coordinates of a mesh whose modifiers change the vertices')
+        return r
     def generated(o, lv, me):
-        org, nm = lv['org'], lv['name']
+        org, nm = lv['org'], lv['name']; base = lv['me'] if org.session_uid in o.diced else me; full = me; me = base
         if org.type == 'MESH' and (org.modifiers or org.data.shape_keys):
-            if len(org.data.vertices) != len(me.vertices): raise Unsupported(f'{nm}: Generated coordinates of a mesh whose modifiers change the vertices')
-            co = np.empty(len(me.vertices)*3, 'f'); org.data.vertices.foreach_get('co', co); T = org.data
+            T = org.data; co = np.empty(len(me.vertices)*3, 'f')
+            if len(T.vertices) == len(me.vertices): T.vertices.foreach_get('co', co)
+            else: co = o.undeformed(org, len(me.vertices), nm)
         elif org.type != 'MESH': raise Unsupported(f'{nm}: Generated coordinates on {org.type}')
         else: co = np.array(view(ptr(me.vertices), 'f', len(me.vertices)*3)); T = me
-        sz = np.array(T.texspace_size, 'f'); lo = np.array(T.texspace_location, 'f'); q = np.where(sz != 0, .5/np.where(sz != 0, sz, 1), 0).astype('f'); return (co.reshape(-1, 3)*q-(lo*q-.5)).astype('f').ravel()
+        sz = np.array(T.texspace_size, 'f'); lo = np.array(T.texspace_location, 'f'); q = np.where(sz != 0, .5/np.where(sz != 0, sz, 1), 0).astype('f'); r = (co.reshape(-1, 3)*q-(lo*q-.5)).astype('f'); return r.ravel() if full is me else o.diced[org.session_uid].eval(r[o.diced[org.session_uid].p.cv], True)
     def put(o, m, name, a, fmt, dom):
         a = np.ascontiguousarray(a); t = time.perf_counter(); off = o.geo.tell(); pad = -off % 64; o.geo.write(b'\0'*pad); a.tofile(o.geo) if a.nbytes else None; m.streams[name] = dict(file='geometry.bin', offset=off+pad, format=fmt, domain=dom); o.tick('write_static', t)
     def hash_many(o, LL):
@@ -1077,14 +1105,14 @@ def frame_list(t):
 def parse(argv):
     q = argparse.ArgumentParser(prog='hayate_export'); A = q.add_argument
     A('--out', required=True); A('--frames', default='', help='1-10,20,30-40:2 (default: current frame)'); A('--hook', default='', help='python file with load() and set_frame(f)'); A('--ahead', type=int, default=0, help='ring mode: at most K unread frames'); A('--ring-timeout', type=float, default=1800)
-    A('--dynamic', default='', help='names of meshes known to deform'); A('--probe', type=int, default=4, help='frames looked at to find deforming meshes (0 = none)'); A('--static-only', action='store_true'); A('--env-width', type=int, default=4096); A('--no-prev', action='store_true', help='do not evaluate frame f-1 for the first frame of a run'); A('--static-tangents', action='store_true'); A('--allow-object-motion', action='store_true'); A('--keep-frames', action='store_true'); A('--attach', action='store_true', help='the package in --out was exported from the same scene: check that and only write frames'); A('--no-world-check', action='store_true'); A('--temp-frames', action='store_true', help='frame files are read and deleted at once: let Windows keep them in memory')
+    A('--dynamic', default='', help='names of meshes known to deform'); A('--probe', type=int, default=4, help='frames looked at to find deforming meshes (0 = none)'); A('--height', type=int, default=0, help='height of the picture when it is not the one of the scene (adaptive subdivision follows it)'); A('--static-only', action='store_true'); A('--env-width', type=int, default=4096); A('--no-prev', action='store_true', help='do not evaluate frame f-1 for the first frame of a run'); A('--static-tangents', action='store_true'); A('--allow-object-motion', action='store_true'); A('--keep-frames', action='store_true'); A('--attach', action='store_true', help='the package in --out was exported from the same scene: check that and only write frames'); A('--no-world-check', action='store_true'); A('--temp-frames', action='store_true', help='frame files are read and deleted at once: let Windows keep them in memory')
     return q.parse_args(argv)
 
 def run(argv):
     a = parse(argv); sys.path.insert(0, HERE); o = Exporter(a); o.status('running', phase='static'); o.written = []
     try:
         if o.hook and hasattr(o.hook, 'load'): t = time.time(); o.hook.load(); log(f'hook load {time.time()-t:.1f}s')
-        fr = frame_list(a.frames) if a.frames else [o.s.frame_current]; o.sync_visibility()
+        fr = frame_list(a.frames) if a.frames else [o.s.frame_current]; o.all_frames = fr; o.sync_visibility()
         if a.attach:
             try: o.attach(fr)
             except Stale as e: log(f'the package does not fit this scene any more ({e}): exporting it again'); a.attach = False; o.reset(); o.static(fr)

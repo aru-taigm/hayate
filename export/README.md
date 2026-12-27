@@ -31,13 +31,15 @@ The format is Contract 1 in docs/DESIGN.md. The .blend is never saved. `build.ba
 - Camera shutter samples come from a second scene that only holds the camera.
 - Motion blur of objects: the scene is evaluated at the times between frames that the objects' motion steps ask for. If Blender reports that nothing drawn was evaluated again, the rest is skipped. Not with a hook: it is not asked for times between frames, so moving objects are refused there.
 - The sky is rendered by Cycles itself (panorama camera, 1 sample at the texel centre). The sun disc is measured (tele camera, disc on minus disc off) and fitted to the kernel formula; the fit must be within 0.5 % of the peak.
+- Worlds that use the `Is ... Ray` outputs of Light Path are rendered once for every kind of ray that differs (`KINDS` in hayate_world.py), with these outputs replaced by constants. Light sampling uses the picture where all of them are 0, as Cycles does.
+- Adaptive subdivision (hayate_dice.py): the mesh is cut into triangles until every edge is about one dicing step long, seen from all cameras of the exported frames together, so the cuts stay the same during an animation. Whether an edge is cut depends on that edge alone, so there are no gaps. Catmull-Clark meshes are first subdivided by Blender to a fixed fine level. Cycles cuts in another pattern: silhouettes and flat shaded facets differ by about a pixel. At most 12 million triangles per scene; beyond that the steps get larger, with a note in the log. Objects that move are measured where they are on the first frame.
 - Lamps (only when the scene has any): `lamps` true in `scene.json`, and a `lamps` list in every frame's json (matrix, size, shape, strength, switches). Refused with an error, not approximated: lamp nodes other than a constant Emission / Blackbody, portals, hair/point clouds/volumes, displacement, per-object ray visibility, holdout, shadow catchers, light linking, film transparent, non-perspective cameras, object motion inside the shutter with a hook,
-  Pointiness, attributes on edges, UDIM/movie/sequence images, animated worlds, world shaders that depend on the ray type.
+  Pointiness, attributes on edges, UDIM/movie/sequence images, animated worlds, world shaders that depend on the length or the depth of a ray.
 
 ## Known differences and limits
 - Deforming meshes keep the triangulation of the first exported frame. Blender may split a non-planar quad along the other diagonal on another frame; those quads, and the tangents of the corners around them, then differ from Cycles.
   Everything else is bit-identical to a fresh export of that frame (tests/verify_dynamic.py).
-- Generated coordinates of meshes whose modifiers change the vertex count, and of curves/texts, are refused.
+- Generated coordinates of meshes whose modifiers add vertices are taken from a copy without the deforming modifiers. Only for the common modifiers (`MAKING` in hayate_export.py); with others, and on curves/texts, they are refused.
 - Cycles converts a value at a group socket or muted node only if Blender can fold it to a constant. Blender does this itself before Cycles runs. The node types it folds were found by experiment (`FOLD` in hayate_export.py).
 - Cycles 5.2 normalises the interpolated normal in the tangent space Normal Map node, but not the tangent.
 - The sky's horizon is a hard edge for the 4096 px map. env_horizon.bin (+-1.5 degrees) carries it at 8 times the vertical resolution.

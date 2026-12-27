@@ -17,7 +17,7 @@ class HayateError(RuntimeError):
 
 
 # ---------------------------------------------------------------- 言葉
-JA = [(r'lamp .*: node', 'ランプのノード（放射ノードの色と強さの定数、黒体だけが使えます）'), (r'lamp .*: portal', 'ポータルのランプ'), (r'area spread below', '広がりが1度未満のエリアランプ'), (r'lamps, more than', '1コマに256個を超えるランプ'), (r'Pointiness', 'ジオメトリノードの Pointiness'), (r'camera type (\w+)', r'カメラの種類 \1（透視投影だけ使えます）'), (r'adaptive subdivision', '適応分割（サブディビジョンサーフェスの「適応分割」をオフにすると、決まった段数で描けます）'), (r'Particle Info output', 'パーティクル情報の、番号とランダム以外の出力'), (r'(Displacement|Volume) output', r'マテリアルの \1 出力'), (r'OSL script', 'OSL スクリプト'),
+JA = [(r'lamp .*: node', 'ランプのノード（放射ノードの色と強さの定数、黒体だけが使えます）'), (r'lamp .*: portal', 'ポータルのランプ'), (r'area spread below', '広がりが1度未満のエリアランプ'), (r'lamps, more than', '1コマに256個を超えるランプ'), (r'Pointiness', 'ジオメトリノードの Pointiness'), (r'camera type (\w+)', r'カメラの種類 \1（透視投影だけ使えます）'), (r'adaptive subdivision (of|makes)', '面の数や属性が変わるメッシュ、または細かくなりすぎるメッシュの適応サブディビジョン（モディファイアーの「適応サブディビジョン」をオフにすると、決まった段数で描けます）'), (r'world: Light Path output', 'ワールドの中の、レイの長さや深さを使うライトパス（「カメラレイ」などのレイの種類だけ使えます）'), (r'Generated coordinates', 'この物体の「生成」座標（頂点を作り直すモディファイアーや、カーブ・テキストでは使えません）'), (r'displacement.*attribute|attribute.*displacement', 'ディスプレイスメントのあるマテリアルでの、物体・インスタンサーの属性'), (r'attribute .* (of|on) instances|attribute .*order of the instances', '入れ子になった複製や、番号の重なった複製の属性'), (r'Particle Info output', 'パーティクル情報の、番号とランダム以外の出力'), (r'(Displacement|Volume) output', r'マテリアルの \1 出力'), (r'OSL script', 'OSL スクリプト'),
       (r'move inside the shutter', 'フックを使う場面で、シャッターが開いている間に動く物体（フックを使うときに動けるのはカメラだけ。--allow-object-motion を付けると、ぶれなしで描きます）'), (r'topology changes at frame (\d+)', r'コマ \1 で面の数が変わるメッシュ（毎コマ形が変わるのは、点の位置だけ使えます）'),
       (r'material inputs are animated', 'アニメーションしているマテリアルの値（「値」ノードと「RGB」ノードだけ動かせます）'), (r'the world is animated', 'アニメーションしているワールド'), (r'holdout', 'ホールドアウト・シャドウキャッチャー'), (r'light linking', 'ライトリンク'),
       (r'shadow caustics', 'シャドウコースティクス（ライトの設定をオフにしてください）'), (r'Simplify is on', 'シーンの「簡略化」（オフにしてください）'), (r'material override', 'ビューレイヤーのマテリアル上書き'), (r'image .*source (\w+)', r'種類が \1 の画像（連番・動画・UDIM は使えません）'), (r'file not found', '見つからない画像ファイル'),
@@ -183,7 +183,7 @@ class Session:
 
     # ------------------------------------------------ 場面データの使い回し
     def signature(o): 
-        S = [file_mark(o.blend), [file_mark(p) for p in (o.hook,) if p], [hashlib.sha1(open(os.path.join(ROOT, 'export', n), 'rb').read()).hexdigest() for n in ('hayate_export.py', 'hayate_world.py', 'hyexp.dll')], [x for x in o.export_args]]; return hashlib.sha1(json.dumps(S).encode()).hexdigest()
+        S = [file_mark(o.blend), [file_mark(p) for p in (o.hook,) if p], [hashlib.sha1(open(os.path.join(ROOT, 'export', n), 'rb').read()).hexdigest() for n in ('hayate_export.py', 'hayate_world.py', 'hayate_dice.py', 'hyexp.dll')], [x for x in o.export_args]]; return hashlib.sha1(json.dumps(S).encode()).hexdigest()
     def info(o):
         try: return json.load(open(o.info_path, encoding='utf-8'))
         except (OSError, ValueError): return {}
@@ -198,6 +198,7 @@ class Session:
             p = os.path.join(o.pkg, f); os.path.exists(p) and os.remove(p)
         cmd = [o.blender, '-b', o.blend, '-P', os.path.join(ROOT, 'export', 'hayate_export.py'), '--', '--out', o.pkg, '--frames', fr, '--ahead', str(o.ahead), '--ring-timeout', '86400', '--temp-frames']
         if o.hook: cmd += ['--hook', o.hook]
+        if o.size: cmd += ['--height', o.size.lower().split('x')[1]]
         if o.dyn: cmd += ['--dynamic', ','.join(sorted(o.dyn))]
         if reuse: cmd += ['--attach']
         o.reuse = reuse; o.phase = 'export'; o.t0 = time.time(); o.exp = Child('書き出し', cmd+o.export_args, o.log, o.job); o.log('Blender で場面を開いています（'+('前回の場面データを使います' if reuse else '初回は場面データの書き出しもします')+'）')
