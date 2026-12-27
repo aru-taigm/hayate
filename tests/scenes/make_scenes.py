@@ -575,8 +575,90 @@ def hair_huang(shape='RIBBONS'):
     for i, (nm, r, ins) in enumerate((('brown', (.012, .003), {'Melanin': .7}), ('oval', (.012, .003), {'Melanin': .4, 'Aspect Ratio': .5}), ('tubes', (.06, .03), {'Melanin': .3, 'Roughness': .35, 'Random Roughness': .5}), ('tt', (.02, .01), {'Melanin': .2, 'R lobe': 0., 'TRT lobe': 0.}), ('trt', (.02, .01), {'Melanin': .2, 'R lobe': .3, 'TT lobe': 0.}))):
         q = M(nm); tufts(s, nm, (i*.9-1.8, 0, 0), q.end(q.n('BsdfHairPrincipled', {'Roughness': .3, **ins}, model='HUANG', parametrization='MELANIN').outputs[0]), 30 if i == 2 else 200, seed=i+1, radius=r, **k)
     lamp(s, 'bulb', 'POINT', (.8, -1.6, 1.8), color=(1, .7, .4), energy=60., shadow_soft_size=.1); return [1]
+def animated():
+    """Key frames and drivers on the inputs of nodes: colours, numbers, vectors, group inputs with conversions, emission from zero, cutouts, bump, displacement, glass, fog, subsurface, hair."""
+    s = reset(384, 256, elev=.6); cam(s, (0, -6.5, 2.4), (0, 0, .75), 40); floor(s); cyc(s, sample_clamp_indirect=0.)
+    def key(x, a, b, p='default_value'):
+        for f, v in ((1, a), (3, b)): setattr(x, p, v); x.keyframe_insert(p, frame=f)
+    def at(i): return (i % 5*1.15-2.3, i//5*1.5-1., .5)
+    def put(i, nm, sh, r=.45): return ball(s, nm, at(i), sh, r, 48)
+    q = M('pbr'); b = q.pbr(Base_Color=(.6, .1, .05, 1), Roughness=.1, Coat_Roughness=.2); [key(b.inputs[n], u, v) for n, u, v in (('Base Color', (.6, .1, .05, 1), (.05, .3, .6, 1)), ('Roughness', .1, .6), ('Metallic', 0., .8), ('Coat Weight', 0., .7))]; put(0, 'pbr', q.end(b.outputs[0]))
+    q = M('emit'); b = q.pbr(Base_Color=(.2, .2, .2, 1)); b.inputs['Emission Color'].default_value = (1, .5, .2, 1); key(b.inputs['Emission Strength'], 0., 3.); put(1, 'emit', q.end(b.outputs[0]))
+    q = M('mapped'); tc = q.n('TexCoord'); mp = q.n('Mapping', {'Vector': tc.outputs['Object']}); key(mp.inputs['Location'], (0, 0, 0), (.3, .1, .7)); key(mp.inputs['Rotation'], (0, 0, 0), (.4, .8, 0)); n = q.n('TexNoise', {'Vector': mp.outputs[0], 'Scale': 4.}, noise_dimensions='4D'); d = n.inputs['W'].driver_add('default_value').driver; d.expression = 'frame*.37'; key(n.inputs['Detail'], 1., 4.5); bp = q.n('Bump', {'Height': n.outputs[0], 'Distance': .1}); key(bp.inputs['Strength'], .1, .9); put(2, 'mapped', q.end(q.pbr(Base_Color=n.outputs[1], Normal=bp.outputs[0]).outputs[0]))
+    q = M('cutout'); w = q.n('TexWave', {'Vector': q.n('TexCoord').outputs['Object'], 'Scale': 2.}); g = q.n('Math', {0: w.outputs[1]}, operation='GREATER_THAN'); key(g.inputs[1], .2, .6); t = q.n('BsdfTransparent'); put(3, 'cutout', q.end(q.n('MixShader', {0: g.outputs[0], 1: t.outputs[0], 2: q.pbr(Base_Color=(.3, .5, .1, 1)).outputs[0]}).outputs[0]))
+    q = M('faded'); b = q.pbr(Base_Color=(.5, .4, .1, 1)); key(b.inputs['Alpha'], 1., .35); put(4, 'faded', q.end(b.outputs[0]))
+    q = M('glass'); b = q.n('BsdfGlass', {'IOR': 1.45}); key(b.inputs['Color'], (1, 1, 1, 1), (.4, .8, .5, 1)); key(b.inputs['Roughness'], 0., .3); put(5, 'glass', q.end(b.outputs[0]))
+    q = M('displaced'); n = q.n('TexNoise', {'Vector': q.n('TexCoord').outputs['Object'], 'Scale': 3.}); d = q.n('Displacement', {'Height': n.outputs[0], 'Midlevel': .5}); key(d.inputs['Scale'], .1, .6); q.nt.links.new(d.outputs[0], q.out.inputs['Displacement']); q.m.displacement_method = 'BOTH'; put(6, 'displaced', q.end(q.pbr(Base_Color=(.4, .35, .3, 1)).outputs[0]), .35)
+    q = M('fog'); v = q.n('VolumePrincipled'); key(v.inputs['Density'], .5, 5.); key(v.inputs['Color'], (.8, .8, .8, 1), (.9, .4, .2, 1)); q.nt.links.new(v.outputs[0], q.out.inputs['Volume']); put(7, 'fog', q.m)
+    ng = bpy.data.node_groups.new('grouped', 'ShaderNodeTree'); [ng.interface.new_socket(a, in_out=x, socket_type='NodeSocket'+t) for a, x, t in (('Tint', 'INPUT', 'Color'), ('Amount', 'INPUT', 'Float'), ('Color', 'OUTPUT', 'Color'))]; a = ng.nodes.new('NodeGroupInput'); e = ng.nodes.new('NodeGroupOutput'); mx = ng.nodes.new('ShaderNodeMix'); mx.data_type = 'RGBA'; ng.links.new(a.outputs['Amount'], mx.inputs[0]); ng.links.new(a.outputs['Tint'], mx.inputs[6]); ng.links.new(a.outputs['Amount'], mx.inputs[7]); ng.links.new(mx.outputs[2], e.inputs[0])
+    q = M('group'); g = q.nt.nodes.new('ShaderNodeGroup'); g.node_tree = ng; key(g.inputs['Tint'], (.7, .2, .1, 1), (.1, .2, .7, 1)); key(g.inputs['Amount'], .1, .5); r = q.n('RGB'); key(r.outputs[0], (.9, .9, .9, 1), (.4, .9, .5, 1)); m = q.n('Mix', {6: g.outputs[0], 7: r.outputs[0]}, data_type='RGBA', blend_type='MULTIPLY'); key(m.inputs[0], .2, 1.); put(8, 'group', q.end(q.pbr(Base_Color=m.outputs[2]).outputs[0]))
+    q = M('skin'); b = q.pbr(Base_Color=(.8, .5, .4, 1)); key(b.inputs['Subsurface Weight'], 0., 1.); b.inputs['Subsurface Radius'].default_value = (1, .4, .2); key(b.inputs['Subsurface Scale'], .05, .3); put(9, 'skin', q.end(b.outputs[0]))
+    k = s.world.node_tree.nodes['Sky Texture']; key(k, .7, .35, 'sun_elevation'); key(k, 2.4, 2.9, 'sun_rotation'); key(s.world.node_tree.nodes['Background'].inputs['Strength'], .1, .16)
+    q = M('strand'); b = q.n('BsdfHairPrincipled', model='CHIANG', parametrization='MELANIN'); key(b.inputs['Melanin'], .2, .9); key(b.inputs['Roughness'], .2, .5); tufts(s, 'tuft', (0, -1.8, 0), q.end(b.outputs[0]), 150, radius=(.012, .003), length=.6, spread=.4); return [1, 3]
+def sequences():
+    """Image sequences: colour, cutout, light, displacement and the environment, every node with its own range of frames."""
+    s = reset(384, 256, sky=False); cam(s, (0, -6, 2.2), (0, 0, .7), 40); floor(s); n = 128; Y, X = np.mgrid[0:n, 0:n]/n; W = s.world.node_tree
+    def seq(name, f, cs='sRGB'):
+        for i in range(1, 6): bpy.data.images.remove(png(f'{name}_{i:03d}', f(i), cs))
+        im = bpy.data.images.load(os.path.join(TEX, name+'_001.png')); im.colorspace_settings.name = cs; im.source = 'SEQUENCE'; return im
+    def tex(q, im, start=1, n=5, offset=0, cyclic=False, kind='TexImage', **k):
+        t = q.n(kind, k); t.image = im; u = t.image_user; u.frame_start, u.frame_duration, u.frame_offset, u.use_cyclic = start, n, offset, cyclic; return t
+    A = seq('seq_color', lambda i: np.stack([.1+.8*((X*(2+i)).astype(int) % 2), .15*i+0*X, .1+.8*Y], -1)); B = seq('seq_ring', lambda i: np.repeat(np.clip((.12+.05*i-np.abs(np.hypot(X-.5, Y-.5)-.06*i))*12, 0, 1)[..., None], 4, 2)); H = seq('seq_height', lambda i: np.repeat((.5+.5*np.sin(X*6*i)*np.cos(Y*12))[..., None], 3, 2), 'Non-Color')
+    def card(nm, sh, x, z=.8): return obj(s, nm, prim('plane', size=1.3, calc_uvs=True), (x, 0, z), (1.35, 0, 0), mat=sh)
+    q = M('colour'); card('colour', q.end(q.pbr(Base_Color=tex(q, A).outputs[0], Roughness=.6).outputs[0]), -2.1)
+    q = M('cut'); t = tex(q, B, start=-1, n=5); g = q.n('Math', {0: t.outputs[1], 1: .5}, operation='GREATER_THAN'); card('cut', q.end(q.n('MixShader', {0: g.outputs[0], 1: q.n('BsdfTransparent').outputs[0], 2: q.pbr(Base_Color=(.6, .3, .1, 1)).outputs[0]}).outputs[0]), -.7)
+    q = M('screen'); card('screen', q.end(q.n('Emission', {'Color': tex(q, A, offset=1, n=2, cyclic=True).outputs[0], 'Strength': 1.5}).outputs[0]), .7)
+    q = M('relief'); d = q.n('Displacement', {'Height': tex(q, H, offset=2, n=3).outputs[0], 'Scale': .25}); q.nt.links.new(d.outputs[0], q.out.inputs['Displacement']); q.m.displacement_method = 'BOTH'; g = prim('grid', size=1.3, x_subdivisions=48, y_subdivisions=48, calc_uvs=True); shade(g, True); obj(s, 'relief', g, (2.1, 0, .8), (1.35, 0, 0), mat=q.end(q.pbr(Base_Color=(.4, .45, .5, 1)).outputs[0]))
+    E = seq('seq_sky', lambda i: np.stack([.2+.6*(np.abs(X-.15*i) < .08), .3+.4*Y, .35+.1*i*Y], -1)); w = M.__new__(M); w.nt = W; b = W.nodes['Background']; t = tex(w, E, kind='TexEnvironment'); W.links.new(t.outputs[0], b.inputs[0]); b.inputs['Strength'].default_value = 1.; return [1, 3]
+def collections():
+    """Objects that only exist in an instanced collection: their render settings count, not those of the viewport."""
+    s = reset(384, 256); cam(s, (0, -7, 2.6), (0, 0, .7), 40); floor(s); co = bpy.data.collections.new('Library')
+    q = M('shell'); m = q.end(q.pbr(Base_Color=(.55, .22, .1, 1), Roughness=.4).outputs[0]); q = M('leafy'); h = q.end(q.pbr(Base_Color=(.12, .4, .15, 1), Roughness=.6).outputs[0])
+    o = obj(s, 'smooth', prim('cube', size=1.2), (-1.8, 0, .7), mat=m, col=co); d = o.modifiers.new('sub', 'SUBSURF'); d.levels = 0; d.render_levels = 3
+    o = obj(s, 'unseen', prim('monkey', size=.7), (0, 0, .7), mat=h, col=co); o.hide_viewport = True                   # hidden in the viewport, rendered
+    o = obj(s, 'gone', prim('cube', size=1), (0, -1.5, .5), mat=h, col=co); o.hide_render = True                       # shown in the viewport, not rendered
+    o = obj(s, 'row', prim('cube', size=.35), (1.3, 0, .3), mat=m, col=co); d = o.modifiers.new('row', 'ARRAY'); d.count = 4; d.show_viewport = False
+    o = obj(s, 'furry', prim('uv_sphere', segments=16, ring_count=8, radius=.35), (1.9, 0, 1.3), mat=h, col=co); p = o.modifiers.new('fur', 'PARTICLE_SYSTEM').particle_system.settings; p.type = 'HAIR'; p.count = 300; p.hair_length = .25; p.child_type = 'SIMPLE'; p.child_percent = 0; p.rendered_child_count = 6
+    for i, (x, a) in enumerate(((0, 0), (.6, .5))): e = bpy.data.objects.new(f'copy{i}', None); e.instance_type = 'COLLECTION'; e.instance_collection = co; e.location = (x, i*2.6, 0); e.rotation_euler = (0, 0, a); s.collection.objects.link(e)
+    return [1]
+def no_uv():
+    """Normal maps on meshes without a UV map: Cycles makes tangents up from the Generated coordinates. Also a deforming one, and a map name that does not exist."""
+    s = reset(384, 256); cam(s, (0, -6.5, 2.6), (0, 0, .7), 40); floor(s); n = 128; Y, X = np.mgrid[0:n, 0:n]/n; a = .5*np.cos(X*2*np.pi*8); b = .5*np.sin(Y*2*np.pi*8); im = png('ripples', np.stack([.5+.5*a, .5+.5*b, np.sqrt(np.clip(1-a*a-b*b, 0, 1))*.5+.5], -1), 'Non-Color')
+    def mat(name, uv='', **k): q = M(name); t = q.n('TexImage', {'Vector': q.n('TexCoord').outputs['Object']}, projection='BOX', projection_blend=.2); t.image = im; q.nt.nodes; return q.end(q.pbr(Roughness=.3, Normal=q.n('NormalMap', {'Color': t.outputs[0]}, uv_map=uv).outputs[0], **k).outputs[0])
+    A = mat('plain', Base_Color=(.5, .2, .1, 1)); B = mat('named', 'nowhere', Base_Color=(.1, .3, .5, 1)); g = prim('monkey', size=1.5); shade(g, True); h = prim('cube', size=1); v = np.empty(24, 'f'); h.vertices.foreach_get('co', v); v = v.reshape(8, 3)+(.6, -.3, .2); h.vertices.foreach_set('co', v.ravel().astype('f')); h.update()
+    obj(s, 'head', g, (-1.9, 0, .9), (0, 0, .4), mat=A); obj(s, 'offset cube', h, (-.9, .3, .4), (0, 0, .5), (1, .7, 1.2), mat=A); obj(s, 'slab', prim('cube', size=1), (0, -1.6, .2), (0, 0, .2), (3, .8, .3), mat=B)
+    t = prim('torus', major_radius=.6, minor_radius=.25); shade(t, True); o = obj(s, 'bent', t, (1.9, 0, .8), (1.2, 0, 0), mat=A); d = o.modifiers.new('bend', 'SIMPLE_DEFORM'); d.deform_method = 'BEND'
+    for f, a in ((1, .2), (3, 1.4)): d.angle = a; d.keyframe_insert('angle', frame=f)
+    for o in s.objects:
+        if o.type == 'MESH' and o.name in ('head', 'offset cube', 'slab', 'bent'):
+            while o.data.uv_layers: o.data.uv_layers.remove(o.data.uv_layers[0])
+    return [1, 3]
+def covers():
+    """Lamps and sky behind what only some rays see: layered cards with a patterned alpha, and a ceiling that casts no shadow under two suns and a lamp. What a reflected ray cannot reach is weighted by how Cycles picks its lights."""
+    s = reset(384, 256, elev=.5); cyc(s, blur_glossy=0., sample_clamp_indirect=0., transparent_max_bounces=8); cam(s, (0, -7, 2.2), (0, 0, 1.), 38); floor(s); [setattr(k, 'sun_disc', False) if k.type == 'TEX_SKY' else setattr(k.inputs['Strength'], 'default_value', .3) for k in s.world.node_tree.nodes if k.type in ('TEX_SKY', 'BACKGROUND')]; n = 128; Y, X = np.mgrid[0:n, 0:n]/n; im = png('cover_alpha', np.repeat((.15+.8*(.5+.5*np.sin(X*25)*np.sin(Y*25)))[..., None], 3, 2), 'Non-Color')
+    q = M('card'); t = q.n('TexImage', {'Vector': q.n('UVMap', uv_map='UVMap').outputs[0]}); t.image = im; card = q.end(q.pbr(Base_Color=(.4, .35, .3, 1), Roughness=.6, Metallic=.4, Alpha=t.outputs[0]).outputs[0]); pl = prim('plane', size=2.4, calc_uvs=True)
+    for i in range(3): obj(s, f'card{i}', pl, (-2., .5+.12*i, 1.25), (math.pi/2, 0, .1*i), mat=card)
+    q = M('wall'); w = q.end(q.pbr(Base_Color=(.5, .5, .5, 1), Roughness=.8).outputs[0]); obj(s, 'wall', prim('plane', size=3), (-2., 1.1, 1.5), (math.pi/2, 0, 0), mat=w)
+    for i, r in enumerate((.2, .35, .6)): q = M(f'ball{i}'); ball(s, f'ball{i}', (.4+1.3*i, 0, .55), q.end(q.pbr(Base_Color=(.05, .05, .06, 1), Roughness=r).outputs[0]), .55, 48)
+    q = M('ceiling'); o = obj(s, 'ceiling', prim('plane', size=16), (3.6, 0, 4.), mat=q.end(q.pbr(Base_Color=(.2, .25, .35, 1), Roughness=1.).outputs[0])); o.visible_shadow = False
+    lamp(s, 'sun a', 'SUN', (0, 0, 9), (.5, .35, 0), (1, .8, .6), 8.4, angle=.12); lamp(s, 'sun b', 'SUN', (0, 0, 9), (-.4, .2, 0), (.6, .7, 1), 3., angle=.2)
+    lamp(s, 'point', 'POINT', (-2.6, -1.6, 2.2), (0, 0, 0), (1, .5, .3), 360., shadow_soft_size=.25); lamp(s, 'spot', 'SPOT', (1.5, -2.5, 3.), (.7, 0, 0), (.5, 1, .7), 720., shadow_soft_size=.15); return [1]
+def simplify():
+    """Simplify: subdivisions, child particles and image sizes with a limit, objects outside of the picture or far away left out (also from shadows and reflections)."""
+    s = reset(320, 240, elev=.6); c = cam(s, (0, -6, 1.8), (0, 0, .8), 40); floor(s); n = 300; Y, X = np.mgrid[0:n*2//3, 0:n]; a = np.stack([.1+.8*((X//3+Y//3) % 2), .5+.4*np.sin(X/2.), .2+.6*Y/Y.max(), .25+.75*(X//20 % 2)], -1)
+    r = s.render; r.use_simplify = True; r.simplify_subdivision_render = 1; r.simplify_child_particles_render = .3; cyc(s, texture_limit_render='128', use_camera_cull=True, camera_cull_margin=.05, use_distance_cull=True, distance_cull_margin=9.)
+    for i, (nm, im) in enumerate((('straight', png('limit_alpha', a, 'sRGB')), ('data', png('limit_data', a[..., :3], 'Non-Color')))):
+        q = M(nm); t = q.n('TexImage', {'Vector': q.n('UVMap', uv_map='UVMap').outputs[0]}, interpolation='Closest' if i else 'Linear'); t.image = im; b = q.pbr(Base_Color=t.outputs[0], Roughness=.6); i or q.nt.links.new(t.outputs[1], b.inputs['Alpha']); me = prim('plane', size=1.5, calc_uvs=True); obj(s, nm, me, (i*1.7-.8, .4, .9), (1.3, 0, 0), mat=q.end(b.outputs[0])).cycles.use_camera_cull = True
+    q = M('mirror'); mm = q.end(q.pbr(Base_Color=(.9, .9, .9, 1), Metallic=1., Roughness=.05).outputs[0]); obj(s, 'mirror', prim('plane', size=3), (0, 2.6, 1.5), (math.pi/2, 0, 0), mat=mm)
+    q = M('glow'); gl = q.end(q.n('Emission', {'Color': (1, .5, .2, 1), 'Strength': 2.}).outputs[0]); q = M('red'); rd = q.end(q.pbr(Base_Color=(.6, .1, .08, 1), Roughness=.5).outputs[0]); cube = prim('cube', size=.8)
+    for nm, at, m, k in (('behind', (.6, -8.5, 1.6), rd, 1), ('behind kept', (-1., -8.5, 1.6), rd, 0), ('left', (-4.2, .4, 1.), gl, 1), ('edge', (2.75, -.2, .5), rd, 1), ('far', (2., 9., 1.), rd, 2), ('far kept', (-2.6, 9., 1.4), rd, 0), ('both', (2.9, 5., 1.6), rd, 3)):
+        o = obj(s, nm, cube.copy(), at, (0, 0, .4), mat=m); o.cycles.use_camera_cull = bool(k & 1); o.cycles.use_distance_cull = bool(k & 2)
+    o = obj(s, 'subdivided', prim('cube', size=.8), (-2.1, -.5, .45), mat=rd); m = o.modifiers.new('s', 'SUBSURF'); m.levels = m.render_levels = 4
+    fur(s, 'fur', prim('uv_sphere', radius=.22, segments=32, ring_count=16), (.1, -1.2, .35), (rd,), 150, 20, .25)
+    from mathutils import Euler
+    c.keyframe_insert('rotation_euler', frame=1); e = c.rotation_euler; c.rotation_euler = Euler((e.x, e.y, e.z+.35)); c.keyframe_insert('rotation_euler', frame=2); return [1, 2]
 OPEN_ENDS = ('hair_thick', 'hair_plain_thick')      # on the CPU, Cycles shows the inside of a cut thick strand; on the GPU it does not, and neither does Hayate
-S = dict(hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+S = dict(covers=covers, collections=collections, no_uv=no_uv, sequences=sequences, animated=animated, simplify=simplify, hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

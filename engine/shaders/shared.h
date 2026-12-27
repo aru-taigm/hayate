@@ -234,7 +234,7 @@ struct FrameCB {
   float cam_near, cam_far, focus, aperture;
   float blade_rot, blade_ratio; uint blades, cam_steps;
   uint max_bounce, max_diffuse, max_glossy, max_transmission;
-  uint max_transparent; float clamp_direct, clamp_indirect; uint light_flags;   // 1 env, 2 sun, 4 horizon strip, 8 lamps, 16 MIS weights of the map as in Cycles, 32 the world depends on the kind of ray
+  uint max_transparent; float clamp_direct, clamp_indirect; uint light_flags;   // 1 env, 2 sun, 4 horizon strip, 8 lamps, 16 MIS weights of the map as in Cycles, 32 the world depends on the kind of ray, 64 Cycles picks lamps without its light tree
   float3 sun_dir; float sun_radius;
   float3 sun_bottom; float sun_limb;
   float3 sun_top; float sun_horizon;

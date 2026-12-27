@@ -10,7 +10,7 @@ struct Options {
   std::string pkg, mat, out, aov; int f0 = 1, f1 = 1, spp = 64, w = 0, h = 0, seed = 0, spf_offset = -1, omm_level = 5, batch_ms = 120, slots = 0, max_iter = 1 << 20; float widen = -1; int cache_mb = 512; bool share = true; float serial = -1; float cache_q1 = .7f, cache_q2 = .04f, cache_p1 = .5f, cache_p2 = .02f; bool cache_moving = true; bool crop = false, stats = false, stats_mat = false, debug = false, warp = false, omm = true, consume = false, clay = false, no_cutout = false, zip = true, aov_on = false, rtpso = false;
   float cl = 0, cr = 1, cb = 0, ct = 1; bool dn_overlap = false; int amin = 0, amax = 0; std::string denoise = "none", oidn_dir; std::vector<std::string> dn_set; int window = -1; double wait = 600;
 };
-struct Material { std::string name, file; std::vector<std::string> attrs, uvs, tangents; u32 flags = 0; bool emissive = false, thin = false, uses_ao = false, uses_bevel = false, sss = false, sss_exit = false, volume = false, volume_by_ray = false, vary = false, vary_own = false, vary_exact = false, vary_generated = false, used = false, cut_static = true; int cache_words = 0; float cost = 0; u32 vary_flags = 0; std::vector<int> grids; std::vector<int> values; std::vector<std::string> cut_streams; std::vector<int> cut_images; int nclosures = 0; };
+struct Material { std::string name, file; std::vector<std::string> attrs, uvs, tangents; u32 flags = 0; bool emissive = false, thin = false, uses_ao = false, uses_bevel = false, sss = false, sss_exit = false, volume = false, volume_by_ray = false, vary = false, vary_own = false, vary_exact = false, vary_generated = false, used = false, cut_static = true; int cache_words = 0; float cost = 0; u32 vary_flags = 0; std::vector<int> grids; std::vector<int> values; std::vector<std::string> cut_streams; std::vector<int> cut_images, images; int nclosures = 0; };
 struct Moved { std::vector<float> pos; std::vector<int16_t> nrm; std::map<std::string, std::vector<u8>> streams; std::vector<std::vector<float>> steps; std::vector<std::vector<int16_t>> step_nrm; };   // a mesh after its vertices were displaced, and streams that Blender does not have
 struct Stream { u64 src = 0; u32 off = ST_NONE, kind = 0, bytes = 0; };
 struct Grids { bool object_space = false; std::vector<std::vector<u8>> own; float tex[6]; struct Block { int name; u32 dims[3], bytes; bool color, alpha; float m[12]; DXGI_FORMAT format; const u8 *data; }; std::vector<Block> blocks; };   // of a mesh that stands for a volume; name -1: where it is filled
@@ -28,9 +28,11 @@ struct FrameData {
   const u8 *instattr = nullptr;   // float4 [instances][Scene::ninstattr]
   struct Mover { u32 inst, steps; const float *tfm; }; std::vector<Mover> movers;   // instances whose transform changes while the shutter is open
   std::vector<Dyn> dyn; std::vector<float> values; std::vector<LampRec> lamps; double t_load = 0;
+  bool swaps() const { return j.has("images") || j.has("world"); }   // brings pictures or a sky of its own
 };
 void motion_inputs(D3D12_RAYTRACING_GEOMETRY_DESC &g, D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in, u32 n, D3D12_GPU_VIRTUAL_ADDRESS at);
 double inst_record(const u8 *q, InstRec &r); void frame_camera(FrameCB &c, const Camera &cam);
+struct Image { Com<ID3D12Resource> tex; UINT map = 0; u32 flags = 0; int used = 0; };
 struct Scene {
   Options &o; Json j; std::vector<Material> mats; struct Group { std::string file; std::vector<int> mats; bool shared = false, cached = false, emissive = false, bevel = false, rt = false; int table = 0; }; std::vector<Group> groups; std::vector<Mesh> meshes; std::map<std::string, std::vector<float>> fixed_rgb; struct Value { std::string key; float def; }; std::vector<Value> values;
   std::vector<Buffer> geo, blas_heaps; std::vector<Com<ID3D12Resource>> textures; Buffer img_info, env_cdf, bind, stream, matflag, mesh_buf, sobol, filter; Com<ID3D12Resource> env_tex, env_hor; std::vector<Com<ID3D12Resource>> sky_tex; Buffer skies; std::vector<MeshRec> mesh_rec;
@@ -40,7 +42,9 @@ struct Scene {
   Buffer dyn_scratch, tlas_scratch, tlas, tlas_noomm, local_tlas, local_desc; u64 tlas_size = 0; u32 max_inst = 0; std::vector<u32> local_list; u64 local_rs = 0, local_ss = 0;
   std::vector<std::string> common_defs(bool frame = true); bool motion = false, has_sss = false, has_volume = false, has_vary = false; Buffer box_blas; std::vector<D3D12_RAYTRACING_INSTANCE_DESC> local_de; void build_motion(); const u32 *index_of(u32 mesh); bool has_hair = false; void hair_boxes(u32 mesh, const std::vector<const float *> &keys, float *o, float *bounds); void build_hair();
   explicit Scene(Options &op) : o(op) {}
-  void load(); void load_materials(); void scan_cutout(Material &m, size_t i); void load_meshes(); void upload_geometry(); void load_images(); void load_world(); void tables(); void build_blas(bool cut_pass); void bake_omm(std::vector<u32> &ms); void build_local();
+  void load(); void load_materials(); void scan_cutout(Material &m, size_t i); void load_meshes(); void upload_geometry(); void load_images(); Image make_image(const Json &x, const u8 *p); void load_world(const Json &w); void env_rule(); void frame_images(const FrameData &d); void frame_world(const FrameData &d);
+  std::vector<u8> img_need; std::vector<u32> img_flags; std::map<std::string, Image> frame_tex; int swapped = 0; bool world_base = true;   // image sequences: the pictures of the last frames
+  void tables(); void build_blas(bool cut_pass); void bake_omm(std::vector<u32> &ms); void build_local();
   std::unique_ptr<FrameData> load_frame(int f); void displace_static(); void displace_frame(FrameData &d); std::unique_ptr<Moved> move_mesh(u32 mi, const float *pos, const int16_t *nrm, const float *dnrm, const std::function<const u8 *(const std::string &)> &stream, const FrameData &d); std::vector<Com<ID3D12PipelineState>> p_disp; bool moves = false;
   std::map<std::string, std::unique_ptr<MappedFile>> files; const u8 *file(const std::string &n, u64 off, u64 size);
   D3D12_RAYTRACING_GEOMETRY_DESC geometry(Mesh &m, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC &t, D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC &l);

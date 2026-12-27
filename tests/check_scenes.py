@@ -16,7 +16,7 @@ if set(ask)-set(REF): sys.exit(f'no reference for {sorted(set(ask)-set(REF))}: r
 if not names: sys.exit('no references: run tests/scenes/make_scenes.py first')
 
 
-WORST = {'lamps_sky': .011}   # largest tile, for scenes whose subject is a small difference
+WORST = {'lamps_sky': .011, 'covers': .008}   # largest tile, for scenes whose subject is a small difference
 
 def read(p):
     i = oiio.ImageInput.open(p)

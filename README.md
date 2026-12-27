@@ -84,6 +84,8 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - RGB, Vector and Float Curves, Blackbody, Wavelength, Vector Rotate, Vector Transform, Normal, Tangent, Wireframe, Radial Tiling, Particle Info (Index and Random)
 - Attributes of geometry, objects, instancers (Geometry Nodes instances included) and the view layer
 - Adaptive subdivision (steps by pixels or in object space, dicing camera, off-screen scale)
+- Image sequences and movies as textures (also as environment, cutout and displacement), animated node inputs and worlds
+- Simplify: subdivision, child particles, texture size limit, camera and distance culling
 - Displacement and Vector Displacement with all three displacement methods of the material (Bump Only, Displacement Only, Displacement and Bump), also on deforming meshes
 
 ## What does not work yet
@@ -91,10 +93,10 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame.
 - Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
 - A volume of the world that varies in space, VDB level sets, shadow caustics, thin film, the Ashikhmin variants of Glossy and Sheen
-- Shadow catchers, light linking
+- Shadow catchers, holdouts, light linking, transparent film, orthographic and panoramic cameras, material override
 - On hair and point clouds: volumes, displacement other than bump, Principled Hair on points, attributes of the emitter other than UV maps and colours; point clouds with uneven scale
 - Gabor Texture, IES Texture, the other outputs of Particle Info
-- Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, animated worlds, UDIM and video textures
+- Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, UDIM textures, packed movies, animated node settings other than inputs (such as the stops of a colour ramp)
 - Viewport rendering
 
 ## Tests
@@ -104,7 +106,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds 42 small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (568 node setups against Cycles) and [export](export/README.md).
+This builds 48 small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (568 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 

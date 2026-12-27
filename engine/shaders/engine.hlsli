@@ -126,6 +126,7 @@ float3 unpack_f11(uint p) { return f16tof32(uint3((p & 0x7ffu) << 4, ((p >> 11) 
 float max3(float3 v) { return max(v.x, max(v.y, v.z)); }
 float sum3(float3 v) { return v.x + v.y + v.z; }
 float avg3(float3 v) { return (v.x + v.y + v.z) * (1.0f / 3.0f); }
+float ray_end(float w) { return w < 0.0f ? HY_FLT_MAX : w; }      // see lamp_tag()
 float power_heuristic(float a, float b) { a *= a; b *= b; return a > 0.0f ? a / (a + b) : 0.0f; }
 
 /* ---- geometry ---- */
@@ -312,6 +313,7 @@ float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
 #else
 #define HY_VALUE_SLOT H_VALUES
 #endif
+float3 hy_value3(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[HY_VALUE_SLOT]; return v[index].xyz; }
 float hy_value(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[HY_VALUE_SLOT]; return v[index].x; }
 float3x4 hy_world_to_camera() { return m34(F.w2c); }
 

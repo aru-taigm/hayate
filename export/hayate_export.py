@@ -4,7 +4,7 @@
 """Hayate exporter: any open Blender scene -> package (docs/DESIGN.md, Contract 1).
   blender -b file.blend -P hayate_export.py -- --out PKG --frames 1-10,20 [--hook module.py] [--ahead K] [--dynamic a,b] ...
 Usage and all options: README.md. Never saves the .blend."""
-import bpy, sys, os, json, time, ctypes, hashlib, argparse, importlib.util, traceback, math, threading
+import bpy, sys, os, re, json, time, ctypes, hashlib, argparse, importlib.util, traceback, math, threading
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import volume_grids as VG
@@ -76,10 +76,23 @@ FOLD = {'VALUE', 'MATH', 'VECT_MATH', 'COMBXYZ', 'SEPXYZ', 'GAMMA', 'MIX', 'MIX_
 class Tree:
     """Flattens a node tree (groups, reroutes, muted nodes) into the package form and keeps the animatable sockets."""
     def __init__(o, nt, outputs, name, img=None):
-        o.name = name; o.nodes = {}; o.links = []; o.live = []; o.img = img; o.cache = {}
+        o.name = name; o.nodes = {}; o.links = []; o.live = []; o.img = img; o.cache = {}; o.trees = {}; o.fixed = []; o.users = []
         out = outputs(nt); o.active = out
         if out is None: o.tree = dict(nodes=[], links=[]); return
-        o.visit((), out); o.tree = dict(nodes=list(o.nodes.values()), links=o.links)
+        o.visit((), out); o.fixed = o.moving(); o.tree = dict(nodes=list(o.nodes.values()), links=o.links)
+    def moving(o):
+        """Inputs with key frames or drivers become a node ANIM, whose value is in every frame. Returns what else is animated: [tree, path, value], which must keep its value."""
+        P = {}; o.trees[o.active.id_data.as_pointer()] = o.active.id_data
+        for p, nt in o.trees.items(): P[p] = {c.data_path for c in action_curves(nt.animation_data)} if nt.animation_data else set()
+        for j, (k, i, s, v) in enumerate(o.live):
+            q = P.get(s.id_data.as_pointer()); n = o.nodes[k]
+            if not q or s.path_from_id('default_value') not in q or isinstance(v, str) or (n['type'], i) == ('BSDF_HAIR_PRINCIPLED', 'Random') or n['type'] == 'NORMAL': continue
+            if i is None:
+                if n['type'] == 'VALUE' and not k.endswith('/const'): continue                 # these are read from the frame anyway
+                a, = n['out_types']; n.update(type='ANIM', props={}, ins={}, in_types={}, outs={a: v})
+            else:
+                m = f'{k}/{i}/anim'; del n['ins'][i]; o.nodes[m] = dict(name=m, type='ANIM', mute=False, props={}, img=None, group=None, ins={}, in_types={}, outs={'Value': v}, out_types={'Value': n['in_types'][i]}); o.links.append([m, 'Value', k, i]); o.live[j] = (m, None, s, v)
+        return [(o.trees[p], c, plain(o.trees[p].path_resolve(c))) for p, q in P.items() for c in sorted(q) if not c.endswith(('.default_value', '.location', '.width', '.height', '.hide', '.select', '.color', '.label')) and '.image_user.' not in c]
     @staticmethod
     def key(path, n): return '/'.join([g.name for g in path]+[n.name])
     def source(o, path, sock):
@@ -155,9 +168,11 @@ class Tree:
         else: n['outs'] = {'Value': v}; n['out_types'] = {'Value': 'VALUE'}; o_ = 'Value'
         o.nodes[m] = n; o.link(m, o_, {'Vector': 'VECTOR', 'Color': 'RGBA', 'Value': 'VALUE'}[o_], via, k, i); o.live.append((m, None, s, v))
     def make(o, path, n):
+        o.trees[n.id_data.as_pointer()] = n.id_data
         k = o.key(path, n); im = getattr(n, 'image', None) if n.type in ('TEX_IMAGE', 'TEX_ENVIRONMENT') else None
         d = dict(name=k, type=n.type, mute=False, props=props(n, SKIP), img=None, group=None, ins={})
-        if n.type in ('TEX_IMAGE', 'TEX_ENVIRONMENT') and im is not None: d['img'] = dict(name=im.name, size=list(im.size), cs=im.colorspace_settings.name, src=im.source, packed=bool(im.packed_file), alpha=im.alpha_mode, ch=im.channels, flt=im.is_float, index=o.img(im) if o.img else -1)
+        if n.type in ('TEX_IMAGE', 'TEX_ENVIRONMENT') and im is not None: d['img'] = dict(name=im.name, size=list(im.size), cs=im.colorspace_settings.name, src=im.source, packed=bool(im.packed_file), alpha=im.alpha_mode, ch=im.channels, flt=im.is_float, index=o.img(im, n) if o.img else -1)
+        if im is not None and im.source in ('SEQUENCE', 'MOVIE'): o.users.append((im, n.image_user))
         for i in n.inputs:
             if not hasattr(i, 'default_value') or i.type in SKIP_INS: continue
             if not i.is_linked or not i.enabled or all(l.is_muted or not l.is_valid for l in i.links):
@@ -266,7 +281,7 @@ def moves(t, anim):
     todo = [(a, i) for n in N.values() if n['type'] == 'OUTPUT_MATERIAL' for a, i, k in src.get(n['name'], []) if k == 'Displacement']; seen = set()
     while todo:
         a, i = todo.pop(); n = N[a]; ty = n['type']; p = n['props']
-        if (anim and ty in ('VALUE', 'RGB')) or ty in ('CAMERA', 'OBJECT_INFO', 'VECT_TRANSFORM') or (ty in ('DISPLACEMENT', 'VECTOR_DISPLACEMENT') and p.get('space') == 'WORLD') or (ty == 'NEW_GEOMETRY' and i in ('Position', 'Normal', 'True Normal')) or (ty == 'TEX_COORD' and i in ('Camera', 'Window', 'Reflection')) or (ty == 'TEX_COORD' and p.get('object')): return 'LIVE'
+        if (anim and ty in ('VALUE', 'RGB')) or (ty == 'TEX_IMAGE' and n['img'] and n['img']['src'] in ('SEQUENCE', 'MOVIE')) or ty in ('ANIM', 'CAMERA', 'OBJECT_INFO', 'VECT_TRANSFORM') or (ty in ('DISPLACEMENT', 'VECTOR_DISPLACEMENT') and p.get('space') == 'WORLD') or (ty == 'NEW_GEOMETRY' and i in ('Position', 'Normal', 'True Normal')) or (ty == 'TEX_COORD' and i in ('Camera', 'Window', 'Reflection')) or (ty == 'TEX_COORD' and p.get('object')): return 'LIVE'
         if a not in seen: seen.add(a); todo += [(x, y) for x, y, _ in src.get(a, [])]
     return 'FIXED'
 
@@ -279,13 +294,31 @@ def displace_normals(me, mode, tris, corner):
     n = view(normals_ptr(me), 'f4', len(me.loops)*3).reshape(-1, 3); t = view(tris, 'i4', len(me.loop_triangles)*3); ok = corner != 0xffffffff; r = np.zeros((len(corner), 3), 'f4'); r[ok] = n[t[corner[ok]]]; return r.ravel()
 
 class Images:
-    def __init__(o, out): o.out = out; o.known = {}; o.list = []; o.by_id = {}; o.by_key = {}; o.files = {}; os.makedirs(os.path.join(out, 'images'), exist_ok=True); o.time = 0
-    def read(o, im):
+    limit = 0      # Simplify > Texture Limit
+    def __init__(o, out): o.out = out; o.moves = {}; o.known = {}; o.list = []; o.by_id = {}; o.by_key = {}; o.files = {}; os.makedirs(os.path.join(out, 'images'), exist_ok=True); o.time = 0
+    def picture(o, im, n):
+        """An image sequence or a movie: one image per node, because every node has its own frame numbers. Its pixels come again with every frame."""
+        k = (im.as_pointer(), n.as_pointer())
+        if k not in o.by_id:
+            a, f = o.read(im, picture_frame(im, n.image_user, bpy.context.scene.frame_current)); h, w, c = a.shape; p = f'images/moves{len(o.moves)}.bin'; a.tofile(os.path.join(o.out, p)); i = o.by_id[k] = len(o.list); q = dict(name=im.name, file=p, w=w, h=h, channels=c, format=f, colorspace=im.colorspace_settings.name, alpha_mode=im.alpha_mode)
+            o.list.append(dict(q, moves=True)); o.moves[i] = (im, n.image_user, q); o.known[moving_key(im, n)] = i
+        return o.by_id[k]
+    def frame(o, f, out):
+        """The pictures of a frame: records and names of the files."""
+        L = []
+        for i, (im, iu, q) in sorted(o.moves.items()):
+            k = picture_frame(im, iu, f); a, t = o.read(im, k); h, w, c = a.shape; p = f'frames/{f:04d}_{i}.bin'
+            if (c in (2, 4)) != (q['channels'] in (2, 4)): raise Unsupported(f'image {im.name}: frame {k} of the sequence has {c} channels, the first one {q["channels"]}')
+            a.tofile(os.path.join(out, p)); L.append(dict(index=i, file=p, key=f'{im.name}:{k}', w=w, h=h, channels=c, format=t))
+        return L
+    def read(o, im, frame=None):
         import OpenImageIO as oiio
-        if im.source not in ('FILE', 'GENERATED'): raise Unsupported(f'image {im.name}: source {im.source}')
-        if im.source == 'FILE' and not im.is_dirty:
+        if im.source not in ('FILE', 'GENERATED') and frame is None: raise Unsupported(f'image {im.name}: source {im.source}')
+        if im.source == 'MOVIE': return shrink_to(movie_frame(im, frame), Images.limit), 'u8'
+        if im.source == 'FILE' and not im.is_dirty or frame is not None:
             cfg = oiio.ImageSpec(); cfg.attribute('oiio:UnassociatedAlpha', 1); path = bpy.path.abspath(im.filepath_from_user() if hasattr(im, 'filepath_from_user') else im.filepath, library=im.library); inp = tmp = None
-            if im.packed_file:
+            if frame is not None: path = sequence_path(bpy.path.abspath(im.filepath, library=im.library), frame)
+            if im.packed_file and frame is None:
                 data = im.packed_file.data; ext = os.path.splitext(im.filepath_raw or im.filepath or im.name)[1].lower()
                 sig = {b'\x89PNG': '.png', b'\xff\xd8\xff': '.jpg', b'v/1\x01': '.exr', b'II*\0': '.tif', b'MM\0*': '.tif', b'RIFF': '.webp', b'#?RA': '.hdr', b'BM': '.bmp'}; ext = next((e for s, e in sig.items() if data[:len(s)] == s), ext)
                 tmp = os.path.join(o.out, 'images', '_packed'+(ext or '.bin')); open(tmp, 'wb').write(data); inp = oiio.ImageInput.open(tmp, cfg)      # this OIIO build cannot read from memory in python
@@ -296,14 +329,15 @@ class Images:
             s = inp.spec(); b = str(s.format); f = {'uint8': 'u8', 'uint16': 'u16'}.get(b, 'f32'); a = inp.read_image({'u8': 'uint8', 'u16': 'uint16', 'f32': 'float'}[f])
             if a is None: raise Unsupported(f'image {im.name}: {inp.geterror()}')
             inp.close(); tmp and os.remove(tmp); a = np.asarray(a).reshape(s.height, s.width, s.nchannels)
-            if list(im.size) != [s.width, s.height]: raise Unsupported(f'image {im.name}: size {list(im.size)} != file {s.width}x{s.height}')
+            if frame is None and list(im.size) != [s.width, s.height]: raise Unsupported(f'image {im.name}: size {list(im.size)} != file {s.width}x{s.height}')
             if s.nchannels > 4: raise Unsupported(f'image {im.name}: {s.nchannels} channels')
             a = a[::-1]
         else:
             w, h = im.size; a = np.empty(w*h*im.channels, 'f'); im.pixels.foreach_get(a); a = a.reshape(h, w, im.channels); f = 'f32'
             if not im.is_float: a = np.rint(a*255).astype(np.uint8); f = 'u8'
-        return np.ascontiguousarray(a), f
-    def add(o, im):
+        return shrink_to(a, Images.limit), f
+    def add(o, im, n=None):
+        if im.source in ('SEQUENCE', 'MOVIE'): return o.picture(im, n)
         k = im.as_pointer()
         if k in o.by_id: return o.by_id[k]
         t = time.time(); a, f = o.read(im); h, w, c = a.shape; dig = hashlib.blake2b(a, digest_size=16).hexdigest()+f'{w}x{h}x{c}{f}'; key = (dig, im.colorspace_settings.name, im.alpha_mode)
@@ -313,16 +347,62 @@ class Images:
         o.known[f'{im.name}|{im.library.filepath if im.library else ""}'] = [o.by_key[key], image_mark(im), [im.colorspace_settings.name, im.alpha_mode]]; o.by_id[k] = o.by_key[key]; o.time += time.time()-t; return o.by_id[k]
 
 
+def shrink_to(a, limit):
+    k = max(a.shape[:2]); n = 1
+    while limit and k/n > limit: n *= 2
+    return np.ascontiguousarray(shrink(a, n) if n > 1 else a)
+def moving_key(im, n): return f'{im.name}|{im.library.filepath if im.library else ""}|{n.id_data.name}|{n.name}'
+def picture_frame(im, u, f):
+    """BKE_image_user_frame_get(): which picture of a sequence is shown in frame f of the scene."""
+    n = u.frame_duration
+    if n == 0: return 0
+    k = f-u.frame_start+1
+    if u.use_cyclic: k = k % n or n
+    return min(max(k, 0), n)+u.frame_offset
+def sequence_path(p, k):
+    """The last number in the name of the file is replaced by the frame."""
+    d, b = os.path.split(p); m = re.match(r'^(.*?)(\d+)(\D*)$', b)
+    return os.path.join(d, f'{m[1]}{k:0{len(m[2])}d}{m[3]}') if m else p
+def movie_frame(im, k):
+    """Frame k (from 1) of a movie as bytes, rendered by the sequencer without any colour management."""
+    import OpenImageIO as oiio
+    if im.packed_file: raise Unsupported(f'image {im.name}: packed movie')
+    p = bpy.path.abspath(im.filepath, library=im.library)
+    if not os.path.exists(p): raise Unsupported(f'image {im.name}: file not found {p}')
+    s = bpy.data.scenes.get('__hayate_movie__')
+    if s is None:
+        s = bpy.data.scenes.new('__hayate_movie__'); r = s.render; r.resolution_percentage = 100; r.use_file_extension = False; r.use_compositing = False; r.dither_intensity = 0; i = r.image_settings
+        if hasattr(i, 'media_type'): i.media_type = 'IMAGE'
+        i.file_format = 'PNG'; i.color_mode = 'RGB'; i.color_depth = '8'; s.display_settings.display_device = 'sRGB'; s.view_settings.view_transform = 'Raw'; s.view_settings.look = 'None'; s.view_settings.exposure = 0; s.view_settings.gamma = 1; s.sequencer_colorspace_settings.name = 'Non-Color'
+    E = s.sequence_editor_create(); q = E.strips.get(im.name[:50])
+    if q is None or q.filepath != p: q = E.strips.new_movie(im.name[:50], p, 1, 1); q.colorspace_settings.name = 'Non-Color'; q.use_float = False
+    for x in E.strips: x.mute = x != q
+    e = q.elements[0]; r = s.render; r.resolution_x, r.resolution_y = e.orig_width, e.orig_height; f = s.frame_current = bpy.context.scene.frame_current; q.frame_start = f+1-min(max(k, 1), q.frame_duration)      # the sequencer looks at the frame of the active scene
+    r.filepath = t = os.path.join(o_tmp(), '_movie.png'); bpy.ops.render.render(scene=s.name, write_still=True)
+    i = oiio.ImageInput.open(t); z = i.spec(); a = np.asarray(i.read_image('uint8')).reshape(z.height, z.width, z.nchannels)[::-1, :, :3].copy(); i.close(); os.remove(t); return a
+def o_tmp(): return bpy.app.tempdir
+def shrink(a, n):
+    """An image n times smaller, util_image_resize_pixels(): the mean of n x n pixels, whatever their encoding is."""
+    h, w = a.shape[:2]; H, W = max(h//n, 1), max(w//n, 1); s = a[:H*n, :W*n]; h, w = s.shape[:2]
+    s = np.add.reduceat(np.add.reduceat(s, np.arange(H)*n, 0, dtype='f8'), np.arange(W)*n, 1)/(np.minimum(n, h)*np.minimum(n, w))
+    return s.astype(a.dtype) if a.dtype.kind == 'f' else np.floor(s+.5).astype(a.dtype)
+
 def image_mark(im):
     """Changes when the pixels of an image may have changed."""
+    return [*image_file(im), Images.limit]
+def image_file(im):
     if im.packed_file: return ['packed', im.packed_file.size, hashlib.blake2b(im.packed_file.data, digest_size=8).hexdigest()]
     if im.source != 'FILE' or im.is_dirty: a = np.empty(len(im.pixels), 'f'); im.pixels.foreach_get(a); return ['pixels', hashlib.blake2b(a, digest_size=8).hexdigest()]
     q = bpy.path.abspath(im.filepath, library=im.library); st = os.stat(q) if os.path.exists(q) else None; return ['file', q, st.st_size if st else 0, st.st_mtime_ns if st else 0]
 
-class KnownImages:
+class KnownImages(Images):
     """Images of a package that is already on the disk."""
-    def __init__(o, d, l): o.known = o.d = d; o.list = l; o.time = 0
-    def add(o, im):
+    def __init__(o, d, l, out): o.known = o.d = d; o.list = l; o.time = 0; o.out = out; o.moves = {}
+    def add(o, im, n=None):
+        if im.source in ('SEQUENCE', 'MOVIE'):
+            i = o.d.get(moving_key(im, n)); q = None if i is None else {k: v for k, v in o.list[i].items() if k != 'moves'}
+            if i is None or [q['colorspace'], q['alpha_mode']] != [im.colorspace_settings.name, im.alpha_mode]: raise Stale(f'image {im.name}')
+            o.moves[i] = (im, n.image_user, q); return i
         k = o.d.get(f'{im.name}|{im.library.filepath if im.library else ""}')
         if k is None or k[1] != image_mark(im) or k[2] != [im.colorspace_settings.name, im.alpha_mode]: raise Stale(f'image {im.name}')
         return k[0]
@@ -356,6 +436,15 @@ def view(p, dt, n):
     """numpy view on Blender memory (valid only until Blender changes the data)."""
     dt = np.dtype(dt); return np.frombuffer((ctypes.c_char*(n*dt.itemsize)).from_address(p), dt) if n else np.empty(0, dt)
 
+def sphere_uv(p, cv, first):
+    """The texture coordinates that Cycles makes up for the tangents of a mesh without any UV map: the directions of the vertices from the origin of the object, for every corner.
+    A face across the seam of the sphere is unwrapped from its first corner. cv: vertex of every corner, first: first corner of its face."""
+    x, y, z = p = np.asarray(p, 'f').reshape(-1, 3).T; l = np.sqrt((p*p).sum(0)); u = np.where((x == 0) & (y == 0), 0, np.arctan2(y, x)/(2*np.pi)%1)[cv]
+    v = np.where(l > 0, 1-np.arccos(np.clip(z/np.where(l > 0, l, 1), -1, 1))/np.pi, 0)[cv]; return np.ascontiguousarray(np.stack([u-np.round(u-u[first]), v], 1).astype('f'))
+def corner_info(me):
+    s = np.empty(len(me.polygons), 'i4'); n = s.copy(); me.polygons.foreach_get('loop_start', s); me.polygons.foreach_get('loop_total', n); return np.array(view(ptr(me.loops), 'i4', len(me.loops))), np.repeat(s, n)
+def ball_tangents(m, src, pos, out):
+    uv = sphere_uv(pos, *m.corners); h = D.hy_tan_new(src, m.nt, cp(uv)); D.hy_tan_eval(h, src, cp(out)); D.hy_tan_free(h)
 def uv_name(me, n):
     """Render UV map for an empty name, else the name when it exists."""
     if n: return n if n in me.uv_layers else None
@@ -432,14 +521,17 @@ class Exporter:
         walk(vl.layer_collection)
         import hayate_dice as DI; o.DI = DI; o.adapt = {}; o.where = {}; o.diced = {}; o.diced_tris = 0
         o.flex = set()                                                       # visibility may be animated: always evaluated, scan() leaves out what hide_render hides
-        for ob in s.objects:
+        for c in bpy.data.collections:
+            if c.hide_viewport != c.hide_render: c.hide_viewport = c.hide_render; n += 1
+        here = {x.session_uid for x in vl.objects}; O = list(bpy.data.objects)      # not only those of the scene: a collection that is only instanced is not in it
+        for ob in O:
             if ob.animation_data:
                 o.flex.add(ob.session_uid)
                 for c in action_curves(ob.animation_data):
                     if c.data_path == 'hide_viewport' and not c.mute: c.mute = True; n += 1
                 if ob.hide_viewport: ob.hide_viewport = False; n += 1
             elif ob.hide_viewport != ob.hide_render: ob.hide_viewport = ob.hide_render; n += 1
-            if ob.hide_get(): ob.hide_set(False); n += 1
+            if ob.session_uid in here and ob.hide_get(): ob.hide_set(False); n += 1
             if ob.show_instancer_for_viewport != ob.show_instancer_for_render: ob.show_instancer_for_viewport = ob.show_instancer_for_render; n += 1
             for m in ob.modifiers:
                 if m.show_viewport != m.show_render: m.show_viewport = m.show_render; n += 1
@@ -447,10 +539,19 @@ class Exporter:
                     if hasattr(m, r) and getattr(m, v) != getattr(m, r): setattr(m, v, getattr(m, r)); n += 1
             m = o.DI.wanted(ob)
             if m: o.adapt[ob.session_uid] = o.DI.prepare(s, ob, m); n += 1
-        for p in {q.settings for ob in s.objects for q in ob.particle_systems}:                 # number of particles and children as in a render
+        for p in {q.settings for ob in O for q in ob.particle_systems}:                 # number of particles and children as in a render
             for v, r in (('display_step', p.render_step), ('display_percentage', 100), ('child_percent', p.rendered_child_count), ('display_method', 'RENDER')):
                 if getattr(p, v) != r and (v != 'display_method' or p.display_method == 'NONE'): setattr(p, v, r); n += 1
-        if s.render.use_simplify: raise Unsupported('Simplify is on')
+        o.culls = None; Images.limit = 0
+        if s.render.use_simplify:                                            # what it does in a render; Blender itself only does the number of subdivisions and child particles
+            q = s.render; c = s.cycles; q.simplify_subdivision, q.simplify_child_particles, q.simplify_volumes, q.use_simplify_normals = q.simplify_subdivision_render, q.simplify_child_particles_render, 1, False; n += 1
+            if o.adapt:                                                      # Cycles does not limit adaptive subdivision: the limit goes into the other modifiers instead
+                for ob in O:
+                    for m in ob.modifiers:
+                        if m.type in ('SUBSURF', 'MULTIRES') and ob.session_uid not in o.adapt: m.levels = min(m.levels, q.simplify_subdivision_render)
+                q.simplify_subdivision = q.simplify_subdivision_render = 6
+            Images.limit = 0 if c.texture_limit_render == 'OFF' else int(c.texture_limit_render)
+            if c.use_camera_cull or c.use_distance_cull and c.distance_cull_margin: o.culls = (c.camera_cull_margin if c.use_camera_cull else None, c.distance_cull_margin if c.use_distance_cull and c.distance_cull_margin else None)
         if vl.material_override: raise Unsupported('view layer material override')
         if n: log('visibility: matched', n, 'viewport settings to the render settings')
         o.nobj = len(s.objects)
@@ -458,7 +559,6 @@ class Exporter:
         s = o.s; bad = []
         if s.render.film_transparent: bad.append('Film > Transparent')
         if s.cycles.film_transparent_glass: bad.append('transparent glass')
-        if s.cycles.use_camera_cull or s.cycles.use_distance_cull: bad.append('culling')
         if s.cycles.rolling_shutter_type != 'NONE': bad.append('rolling shutter')
         if s.cycles.use_fast_gi: bad.append('fast GI')
         if s.render.motion_blur_position != 'CENTER': bad.append('shutter position '+s.render.motion_blur_position)
@@ -504,7 +604,7 @@ class Exporter:
         for ob, m, inst in o.lamp_list:
             E = ob.evaluated_get(o.dg); L = E.data; c = L.cycles; n = ob.name
             if c.is_portal: raise Unsupported(f'lamp {n}: portal')
-            if c.is_caustics_light and all(any(getattr(x.cycles, k) for x in o.s.objects if x.type == 'MESH') for k in ('is_caustics_caster', 'is_caustics_receiver')): raise Unsupported(f'lamp {n}: shadow caustics')
+            if c.is_caustics_light and all(any(getattr(x.cycles, k) for x in bpy.data.objects if x.type == 'MESH') for k in ('is_caustics_caster', 'is_caustics_receiver')): raise Unsupported(f'lamp {n}: shadow caustics')
             ll = E.light_linking
             if ll.receiver_collection or ll.blocker_collection: raise Unsupported(f'lamp {n}: light linking')
             color = np.array(L.color[:3], 'f8')
@@ -581,7 +681,7 @@ class Exporter:
     who = {}; motion = False; inst_attrs = []; vols = {}; volbox = {}; flows = False
     def scan(o, hidden=False):
         """Instances of the current frame -> record array, mesh datablock per package mesh. hidden: also what is hidden now but animated (may appear later)."""
-        st = o.object_state(); F = None if hidden else o.scan_fast(st)
+        st = o.object_state(); F = None if hidden or o.culls else o.scan_fast(st); box = []; o.box = box
         if F: return F
         if o.cache_state != (st[1], st[4], st[6], st[7]): o.obcache.clear(); o.cache_state = (st[1], st[4], st[6], st[7])           # an object got other data or other materials
         o.quick = None; no = len(o.objmat); cache = o.obcache; dupli = False; first = {}
@@ -609,16 +709,29 @@ class Exporter:
             if g not in live: live[g] = o.live(g, ob); first[g] = (ob.original, c[2])
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
             if n == len(M): M = np.concatenate([M, np.empty_like(M)])
-            M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); hid.append(c[5]); col.append(ob.color[:]); keys.append(k); n += 1
+            M[n] = np.asarray(i.matrix_world)[:3]; o.culls and box.append((np.array([c[:] for c in ob.bound_box], 'f8')@M[n, :, :3].T+M[n, :, 3], ob.original.cycles)); mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); hid.append(c[5]); col.append(ob.color[:]); keys.append(k); n += 1
         for i in o.dg.object_instances:
             ob = i.object; ty = ob.type
             for hair in ((False,) if i.show_self else ())+((True,) if i.show_particles and ty == 'MESH' and len(ob.particle_systems) and HC.systems(ob) else ()): one(i, ob, ty, hair)
         for u in o.adapt:
             if u not in o.where and (x := [M[j].copy() for j, g in enumerate(mi) if g[0] == 'ad' and g[1] == u]): o.where[u] = x
         o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['pad'][:, 0] = par; R['pad'][:, 1] = hid; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
-        if not dupli and not hidden:
+        if not dupli and not hidden and not o.culls:
             w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
         return R, mi, keys, live
+    def culled(o, cam, c):
+        """BlenderObjectCulling::test(): the instances that Simplify leaves out, by their boxes in the picture and their distance."""
+        m = np.array(cam.matrix_world, 'f8'); m[:, :3] /= np.linalg.norm(m[:3, :3], axis=0); far, near = cam.data.clip_end, cam.data.clip_start; vp = c['viewplane']; margin, dist = o.culls; W = np.linalg.inv(m); out = np.zeros(len(o.box), bool)
+        for j, (P, q) in enumerate(o.box):
+            byc = margin is not None and q.use_camera_cull; byd = dist is not None and q.use_distance_cull
+            if not (byc or byd): continue
+            hit = []
+            if byc:
+                v = P@W[:3, :3].T+W[:3, 3]; z = -v[:, 2]; d = np.where(np.abs(z) > 1e-30, z, 1e-30); x, y = (v[:, 0]/d-vp[0])/(vp[1]-vp[0]), (v[:, 1]/d-vp[2])/(vp[3]-vp[2]); cz = far*(z-near)/(far-near); b = cz < 0; x, y = np.where(b, 1-x, x), np.where(b, 1-y, y)
+                hit.append(bool((cz < -margin).all() or x.min() >= 1+margin or y.min() >= 1+margin or x.max() <= -margin or y.max() <= -margin))
+            if byd: e = m[:3, 3]; hit.append(bool(((e-np.clip(e, P.min(0), P.max(0)))**2).sum() > dist*dist))
+            out[j] = all(hit)
+        return out
     def live(o, g, ob):
         """What must be known about a geometry after the instance iterator is gone (its objects are temporary): mesh or curve object, name, original, material slots."""
         mesh = ob.type == 'MESH'; me = ob.data if mesh else None; L = dict(me=me, name=ob.name, org=ob.original, ob=None if mesh else ob.original.evaluated_get(o.dg))
@@ -760,12 +873,13 @@ class Exporter:
             kind, nm = q.split(':', 1)
             if kind in ('uv', 'tan'):
                 u = uv_name(me, nm)
-                if u is None: o.missing(name, q); continue
-                a = me.uv_layers[u]; up = ptr(a.uv); m.src.append((u, 8)) if (u, 8) not in m.src else None
+                if u is None and kind == 'tan' and not nm and not len(me.uv_layers): m.corners = corner_info(me); ball = sphere_uv(np.array(view(ptr(me.vertices), 'f', len(me.vertices)*3)), *m.corners); up = cp(ball)       # no UV map at all
+                elif u is None: o.missing(name, q); continue
+                else: a = me.uv_layers[u]; up = ptr(a.uv); m.src.append((u, 8)) if (u, 8) not in m.src else None
                 if kind == 'uv': v = np.empty(nt*6, 'f'); D.hy_gather_corner(up, 8, 8, tris, nt, cp(v)); o.put(m, q, v, 'f32x2', 'CORNER')
                 else:
                     if m.disp: v = np.empty(nt*6, 'f'); D.hy_gather_corner(up, 8, 8, tris, nt, cp(v)); o.put(m, 'uvt:'+nm, v, 'f32x2', 'CORNER')
-                    m.tans.append((nm, u)); h = D.hy_tan_new(src, nt, up); v = np.empty(nt*12, 'i2'); D.hy_tan_eval(h, src, cp(v)); D.hy_tan_free(h); v = TAN(me, u, tris, nt) if TAN else v; o.put(m, q, v, 'snorm16x4', 'CORNER')
+                    m.tans.append((nm, u)); h = D.hy_tan_new(src, nt, up); v = np.empty(nt*12, 'i2'); D.hy_tan_eval(h, src, cp(v)); D.hy_tan_free(h); v = TAN(me, u, tris, nt) if TAN and u else v; o.put(m, q, v, 'snorm16x4', 'CORNER')
                 continue
             an = color_name(me, nm) if nm == '' else nm; a = me.attributes.get(an) if an else None
             if a is None: o.missing(name, q); continue
@@ -823,7 +937,7 @@ class Exporter:
         try: J = json.load(open(os.path.join(o.out, 'scene.json'), encoding='utf-8')); Q = json.load(open(os.path.join(o.out, 'export_state.json'), encoding='utf-8')); need = max(s['offset'] for m in J['meshes'] for s in m['streams'].values())
         except (OSError, ValueError, KeyError) as e: raise Stale(f'no complete package ({e})')
         if Q.get('version') != VERSION or os.path.getsize(os.path.join(o.out, 'geometry.bin')) < need: raise Stale('geometry.bin')
-        o.images = KnownImages(Q['images'], J['images']); o.mats_out = J['materials']; o.check_scene(); o.make_camera_scene(); o.motion_check(frames[0]); o.set_frame(frames[0]); R, mi, keys, live = o.scan(hidden=True); names = {}; B = {m['name']: m for m in Q['meshes']}; JM = {m['name']: m for m in J['materials']}
+        o.images = KnownImages(Q['images'], J['images'], o.out); o.mats_out = J['materials']; o.check_scene(); o.make_camera_scene(); o.motion_check(frames[0]); o.set_frame(frames[0]); R, mi, keys, live = o.scan(hidden=True); names = {}; B = {m['name']: m for m in Q['meshes']}; JM = {m['name']: m for m in J['materials']}
         if list(o.term) != Q['term']: raise Stale('shadow terminator offsets')
         for g in dict.fromkeys(mi):
             nm = live[g]['me'].name if g[0] == 'me' else live[g]['name']; names[nm] = names.get(nm, 0)+1; q = B.pop(nm, None)
@@ -834,7 +948,7 @@ class Exporter:
             if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.texspace = j.get('texspace'); m.dynamic = j['dynamic']; m.grids = j.get('grids'); o.meshes.append(m)
         if B: raise Stale(f'missing meshes {sorted(B)[:5]}')
         o.meshes.sort(key=lambda m: m.index)
-        def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] != 'VALUE'} for n in m['tree']['nodes']], m['tree']['links']
+        def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] not in ('VALUE', 'ANIM')} for n in m['tree']['nodes']], m['tree']['links']
         for m in o.mats:
             if m['name'] not in JM or js(strip(m)) != js(strip(JM[m['name']])): raise Stale(f'material {m["name"]}')
         o.motion = J.get('motion', False)
@@ -842,6 +956,7 @@ class Exporter:
         if js(o.render_dict()) != J['render']: raise Stale('render settings')
         w = o.s.world; o.world_tree = Tree(w.node_tree, out_world, 'world', None) if w else None
         if js(o.world_tree.tree if w else dict(nodes=[], links=[])) != J['world']['tree']: raise Stale('world')
+        o.world_at = J['world'].get('state'); o.world_volume = J['world'].get('volume')
         for m in o.compare(live):
             if not m.dynamic: raise Stale(f'shape of {m.name}')
         o.world = J['world']; o.setup_dynamic(); log(f'attached to the package in {time.time()-t0:.1f}s, {len(o.meshes)} meshes checked')
@@ -927,20 +1042,21 @@ class Exporter:
         if m.disp: s = m.streams['dvtx']; m.dcorner = np.fromfile(os.path.join(o.out, 'geometry.bin'), 'u4', m.nv, offset=s['offset'])
         if m.tans:
             src = normal_src(me, cp(m.tris), cp(m.tri_face), m.mode)
-            for nm, u in m.tans: m.tan[nm] = D.hy_tan_new(src, m.nt, ptr(me.uv_layers[u].uv))
+            if not all(u for _, u in m.tans): m.corners = corner_info(me)
+            for nm, u in m.tans: m.tan[nm] = D.hy_tan_new(src, m.nt, ptr(me.uv_layers[u].uv)) if u else None
         tmp and tmp.to_mesh_clear()
     def render_dict(o):
         s = o.s; r = s.render; c = s.cycles; k = r.resolution_percentage/100
-        return dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
+        return dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, light_tree=bool(c.use_light_tree), filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
-        ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
+        ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in bpy.data.objects if x.type != 'LIGHT')
         J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(texspace=m.texspace) if m.texspace else {}), **(dict(kind=m.kind, quads=m.quads) if m.kind else {}), **(dict(move=m.mode) if m.disp else {}), **(dict(grids=m.grids) if m.grids else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world
     def export_world(o):
-        import hayate_world as W; t = time.time(); w = o.s.world; r = W.export(o, w); log(f'world {time.time()-t:.1f}s', {k: v for k, v in (r.get('check') or {}).items()}); return r
+        import hayate_world as W; t = time.time(); w = o.s.world; r = W.export(o, w); o.world_at = r['state'] = o.world_state(o.s.frame_current); o.world_volume = r.get('volume'); log(f'world {time.time()-t:.1f}s', {k: v for k, v in (r.get('check') or {}).items()}); return r
 
     # ------------------------------------------------ camera
     def make_camera_scene(o):
@@ -1117,13 +1233,22 @@ class Exporter:
             for k, i, s, v0 in t.live:
                 v = s.default_value; v = v if isinstance(v, (float, int, str)) else list(v)
                 if i is None: V[f'{m["name"]}/{k}'] = v
-                elif v != v0: chg.append(f'{m["name"]}/{k}.{i}: {v0} -> {v}')
-        if chg: raise Unsupported(f'frame {f}: {len(chg)} material inputs are animated, only Value/RGB nodes can be: {chg[:6]}')
-        if o.world_tree:
-            for k, i, s, v0 in o.world_tree.live:
-                v = s.default_value; v = v if isinstance(v, (float, int, str)) else list(v)
-                if v != v0: raise Unsupported(f'frame {f}: the world is animated ({k})')
+                elif v != v0 and (m['name'] != '*world volume' or k in {n['name'] for n in m['tree']['nodes']}): chg.append(f'{m["name"]}/{k}.{i}: {v0} -> {v}')
+            here = {n['name'] for n in m['tree']['nodes']} if m['name'] == '*world volume' else None      # the rest of that tree is the sky, which is baked again
+            for nt, c, v0 in t.fixed:
+                if here is not None and not any(c.startswith(f'nodes["{x}"]') for x in here): continue
+                if plain(nt.path_resolve(c)) != v0: raise Unsupported(f'frame {f}: material {m["name"]}: the node setting {c} is animated')
+        if chg: raise Unsupported(f'frame {f}: {len(chg)} material inputs are animated without key frames or drivers: {chg[:6]}')
         return V
+    def world_state(o, f):
+        """Everything in the world's nodes that can differ from frame to frame."""
+        t = o.world_tree
+        return None if t is None else [[plain(s.default_value) for _, _, s, _ in t.live], [plain(nt.path_resolve(c)) for nt, c, _ in t.fixed], [picture_frame(im, u, f) for im, u in t.users]]
+    def frame_world(o, f):
+        """The sky of a frame when it is not the one of the package."""
+        import hayate_world as W
+        if json.dumps(o.world_state(f)) == json.dumps(o.world_at): return None
+        t = o.tick('world', time.perf_counter()); r = W.again(o, o.s.world, f'frames/{f:04d}_'); o.dg = bpy.context.evaluated_depsgraph_get(); o.tick('world', t); return r
     def frame(o, f):
         """Export one frame. The caller guarantees that the scene was at f-1 (or prepares it for the first frame of a run)."""
         T0 = time.perf_counter(); o.T = {}; r = o.s.render
@@ -1131,7 +1256,7 @@ class Exporter:
         else:
             T1 = T0
             if o.prev_frame != f-1: o.prev = None
-        o.set_frame(f); t = time.perf_counter(); sh = r.motion_blur_shutter if r.use_motion_blur else 0.0; S = o.camera_samples(f, sh) if sh > 0 else None; cam = o.camera(f, S, sh); t = o.tick('camera', t)
+        o.set_frame(f); sky = o.frame_world(f); t = time.perf_counter(); sh = r.motion_blur_shutter if r.use_motion_blur else 0.0; S = o.camera_samples(f, sh) if sh > 0 else None; cam = o.camera(f, S, sh); t = o.tick('camera', t)
         R, mi, keys, live = o.scan(); t = o.tick('instances', t)
         for g in live:
             if g not in o.key2mesh: raise Unsupported(f'{live[g]["name"]}: its geometry appears at frame {f} but was not there in the static export')
@@ -1139,7 +1264,9 @@ class Exporter:
         if o.prev and o.prev['keys'] == keys: R['prev'] = o.prev['tfm']
         elif o.prev: d = dict(zip(o.prev['keys'], o.prev['tfm'])); R['prev'] = np.array([d.get(k, m) for k, m in zip(keys, R['tfm'])], 'f').reshape(-1, 12)
         else: R['prev'] = R['tfm']
-        o.prev = dict(keys=keys, tfm=R['tfm'].copy()); o.prev_frame = f; full = R; R = R[ok]; t = o.tick('instances', t)
+        o.prev = dict(keys=keys, tfm=R['tfm'].copy()); o.prev_frame = f; full = R
+        if o.culls: ok &= ~o.culled(o.s.camera.evaluated_get(o.dg), cam)
+        R = R[ok]; t = o.tick('instances', t)
         late = [m for m in o.compare(live) if not m.dynamic]; t = time.perf_counter()
         lamps = o.lamp_records() if o.has_lamps else []
         if late: raise LateDynamic([m.name for m in late])
@@ -1154,7 +1281,7 @@ class Exporter:
             jobs.append(('hy_normals', src, m.nt, cp(nb))); t = o.tick('copy', t); e = dict(mesh=m.index); L = [('pos', pb), ('nrm', nb)]
             if m.disp: L.append(('dnrm', displace_normals(me, m.mode, m.tris.ctypes.data, m.dcorner)))
             if m.tan and not o.a.static_tangents:
-                for k, h in m.tan.items(): jobs.append(('hy_tan_eval', h, src, cp(B['tan', k]))); L.append((('tan', k), B['tan', k]))
+                for k, h in m.tan.items(): jobs.append(('hy_tan_eval', h, src, cp(B['tan', k])) if h else (ball_tangents, m, src, pb, B['tan', k])); L.append((('tan', k), B['tan', k]))
             if m.grids is not None:
                 def add_grid(a):
                     nonlocal off
@@ -1181,6 +1308,10 @@ class Exporter:
         work = time.perf_counter(); o.join_writer(); o.tick('wait_for_worker', work); o.T.update(zip(('(worker) normals', '(worker) write'), o.work_time)); w0 = time.perf_counter(); o.wait_ring(f); wait = time.perf_counter()-w0
         J = dict(frame=f, bin=f'{f:04d}.bin', cam=cam, instances=dict(offset=0, count=len(R), stride=INST.itemsize), dynamic=out, values=V)
         if o.has_lamps: J['lamps'] = lamps
+        if o.images.moves: t = time.perf_counter(); J['images'] = o.images.frame(f, o.out); o.tick('pictures', t)
+        if sky: J['world'] = sky
+        own = [x['file'] for x in J.get('images', ())]+[y['file'] for m in ([sky]+sky.get('maps', []) if sky else ()) for k in ('env', 'env_horizon') for y in [m.get(k)] if y]
+        if own: J['files'] = own
         if moving: J['motion'] = moving
         if o.inst_attrs: J['instance_attrs'] = off; bufs.append(o.instance_attributes(keys)[ok])
         o.writer = threading.Thread(target=o.write_frame, args=(f, bufs, J, jobs)); o.writer.start(); o.written.append(f); o.flip ^= 1
@@ -1189,7 +1320,7 @@ class Exporter:
         """Normals, tangents and the file. Runs in a thread while the next frame is evaluated: only touches its own buffers."""
         try:
             t = time.perf_counter()
-            for n, *x in jobs: getattr(D, n)(*x)
+            for n, *x in jobs: (getattr(D, n) if isinstance(n, str) else n)(*x)
             o.work_time = [time.perf_counter()-t]; t = time.perf_counter(); p = os.path.join(o.out, 'frames', f'{f:04d}'); fl = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0) | (getattr(os, 'O_SHORT_LIVED', 0) if o.a.temp_frames else 0)      # short lived: Windows keeps it in memory and does not hurry to write it to the disk
             with open(os.open(p+'.bin', fl), 'wb', buffering=0) as h:
                 for a in bufs: mv = memoryview(a.view('u1').reshape(-1)); h.write(mv); g = -len(mv) % 16; g and h.write(b'\0'*g)

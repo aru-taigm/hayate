@@ -14,9 +14,7 @@ std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::strin
 
 void Scene::load() {
   double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); if (j.has("instance_attrs")) ninstattr = (u32)j["instance_attrs"].size(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
-  load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
-  // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; volumes that depend on the kind of ray; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
-  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; for (size_t i = 0; i < mats.size(); i++) differ |= mats[i].volume_by_ray && (mats[i].used || i == cb.world_volume); for (auto &m : meshes) differ |= m.kind && m.semi;      /* shadows of curves are grey, paths through them are coloured */ cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
+  load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(j["world"]); tables(); env_rule();
   displace_static(); double t1 = now();
   if (has_hair) build_hair(); build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
   for (auto &m : meshes) if (m.kind && !m.dynamic) m.boxes = {};
@@ -24,12 +22,16 @@ void Scene::load() {
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
   LOG("[vram] geometry %.0f MB, textures %.0f MB, BLAS %.0f MB, OMM %.0f MB; process uses %.0f MB of %.0f MB budget", mem_geo / 1e6, mem_tex / 1e6, mem_blas / 1e6, mem_omm / 1e6, u / 1e6, b / 1e6); files.clear();
 }
+void Scene::env_rule() {
+  // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; volumes that depend on the kind of ray; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
+  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; for (size_t i = 0; i < mats.size(); i++) differ |= mats[i].volume_by_ray && (mats[i].used || i == cb.world_volume); for (auto &m : meshes) differ |= m.kind && m.semi;      /* shadows of curves are grey, paths through them are coloured */ cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
+}
 // Which inputs does hy_cutout_<i> read?  A micromap can only hold functions of the triangle's own attributes.
 void Scene::scan_cutout(Material &m, size_t i) {
   static std::string t; if (t.empty()) t = read_text(mat_dir + "/cutout.hlsli"); size_t a = t.find(fmt("bool hy_cutout_%zu(ShadeCtx c)", i)); if (a == t.npos) fail("cutout.hlsli has no function for material %s", m.name.c_str()); size_t e = t.find("\n}", a); std::string b = t.substr(a, e - a);
   m.cut_static = true; for (size_t p = b.find('{'); p < b.size(); p++) { auto id = [](char c) { return isalnum((u8)c) || c == '_'; };
     if (b.compare(p, 2, "c.") == 0 && !id(b[p - 1])) { size_t q = p + 2; while (q < b.size() && id(b[q])) q++; std::string n = b.substr(p + 2, q - p - 2); if (n == "island") m.cut_streams.push_back("island"); else if (n != "bary") m.cut_static = false; }
-    if (b.compare(p, 3, "hy_") == 0 && !id(b[p - 1])) { size_t q = p; while (q < b.size() && id(b[q])) q++; std::string n = b.substr(p, q - p); if (b[q] != '(') continue; size_t k; if (n == "hy_inst_attr" || n == "hy_value" || n == "hy_normal_os" || n == "hy_world_to_camera") m.cut_static = false; if (n == "hy_tex") m.cut_images.push_back(atoi(&b[q + 1])); if (n == "hy_uv" || n.rfind("hy_attr", 0) == 0) { k = atoi(b.c_str() + b.find(',', q) + 1); auto &v = n == "hy_uv" ? m.uvs : m.attrs; if (k >= v.size()) fail("cutout of %s reads stream %zu", m.name.c_str(), k); if (std::find(m.cut_streams.begin(), m.cut_streams.end(), v[k]) == m.cut_streams.end()) m.cut_streams.push_back(v[k]); } } }
+    if (b.compare(p, 3, "hy_") == 0 && !id(b[p - 1])) { size_t q = p; while (q < b.size() && id(b[q])) q++; std::string n = b.substr(p, q - p); if (b[q] != '(') continue; size_t k; if (n == "hy_inst_attr" || n == "hy_value" || n == "hy_value3" || n == "hy_normal_os" || n == "hy_world_to_camera") m.cut_static = false; if (n == "hy_tex") { int k = atoi(&b[q + 1]); m.cut_images.push_back(k); if (j["images"][k].has("moves")) m.cut_static = false; } if (n == "hy_uv" || n.rfind("hy_attr", 0) == 0) { k = atoi(b.c_str() + b.find(',', q) + 1); auto &v = n == "hy_uv" ? m.uvs : m.attrs; if (k >= v.size()) fail("cutout of %s reads stream %zu", m.name.c_str(), k); if (std::find(m.cut_streams.begin(), m.cut_streams.end(), v[k]) == m.cut_streams.end()) m.cut_streams.push_back(v[k]); } } }
 }
 void Scene::load_materials() {
   auto &jm = j["materials"]; mats.resize(jm.size()); for (size_t i = 0; i < jm.size(); i++) mats[i].name = jm[i]["name"].str();
@@ -40,6 +42,7 @@ void Scene::load_materials() {
   for (auto &x : a.a) {
     size_t i = x["index"].u(); if (i >= mats.size()) fail("materials_meta.json: index out of range"); Material &m = mats[i]; if (x["name"].str() != m.name) fail("material %zu: meta says '%s', scene says '%s'", i, x["name"].str().c_str(), m.name.c_str());
     m.file = x["file"].str(); m.attrs = names(x["attrs"], ""); m.uvs = names(x["uvs"], "uv:"); m.tangents = names(x["tangents"], "tan:"); m.emissive = x["emissive"].boolean(); m.uses_ao = x["uses_ao"].boolean(); if (x.has("uses_hair") && x["uses_hair"].boolean()) has_hair = true;      /* its shader wants the fields of curves, also on triangles */ m.thin = x["thin"].boolean(); m.uses_bevel = x["uses_bevel"].boolean(); m.sss = x.has("subsurface") && x["subsurface"].boolean(); m.nclosures = x["max_closures"].i(); u32 f = 0; if (x.has("volume") && x["volume"].t == Json::Obj) { m.volume = true; m.volume_by_ray = x["volume"]["by_ray"].boolean(); f |= MF_VOLUME; if (x["volume"]["varies"].boolean()) { m.vary = true; m.vary_own = x["volume"]["own"].boolean(); m.vary_generated = x["volume"]["generated"].boolean(); if (x["volume"].has("grids")) for (auto &g : x["volume"]["grids"].a) m.grids.push_back(g.i()); m.vary_exact = x["volume"].has("exact") && x["volume"]["exact"].boolean(); m.vary_flags = (x["volume"]["phases"].i() ? VG_SCATTERS : 0) | (x["volume"]["emits"].boolean() ? VG_EMITS : 0) | (m.volume_by_ray ? VG_BY_RAY : 0) | (m.vary_exact ? VG_EXACT : 0); f |= MF_VARY; } if (!x["volume"]["surface"].boolean()) f |= MF_NOSURF; } for (auto &v : x["values"].a) m.values.push_back(v["index"].i());
+    for (auto &k : x["images"].a) m.images.push_back(k.i());
     if (x.has("cache") && x["cache"].t == Json::Obj) m.cost = x["cache"]["cost"].f();
     if (o.cache_mb > 0 && x.has("cache") && x["cache"].t == Json::Obj) { m.cache_words = x["cache"]["words"].i(); if (m.cache_words > 6) m.cache_words = 0; if (m.cache_words) f |= MF_CACHE; }
     auto &c = x["cutout"]; std::string k = c["kind"].str(); if (k == "binary") f |= MF_CUTOUT; else if (k == "non_binary") f |= MF_SEMI; else if (k != "none" && k != "always_opaque") fail("material %s: unknown cutout kind '%s'", m.name.c_str(), k.c_str());
@@ -125,14 +128,11 @@ static int channel_rule(const u8 *p, u64 n, int b, int k) {
   auto at = [&](u64 i, int c) { return b == 1 ? (u32)p[i * 3 + c] : (u32)((const u16 *)p)[i * 3 + c]; }; auto all = [&](auto f) { for (u64 i = 0; i < n; i++) if (!f(i)) return false; return true; }; u32 one = b == 1 ? 255 : 65535;
   if (all([&](u64 i) { return at(i, k) == 0; })) return -1; if (all([&](u64 i) { return at(i, k) == one; })) return -2; for (int j = 0; j < k; j++) if (all([&](u64 i) { return at(i, k) == at(i, j); })) return j; return k;
 }
-void Scene::load_images() {
-  auto &ji = j["images"]; std::vector<u32> info(std::max<size_t>(ji.size(), 1), 0); if (ji.size() > H_IMAGES_MAX) fail("too many images (%zu)", ji.size());
-  std::vector<u8> need(ji.size(), o.clay ? 0 : 1); if (!o.clay) { Json q = parse_json(mat_dir + "/materials_meta.json"); std::fill(need.begin(), need.end(), 0); for (auto &x : q["materials"].a) if (mats[x["index"].u()].used) for (auto &k : x["images"].a) { if (k.u() >= need.size()) fail("material %s uses image %u of %zu", x["name"].str().c_str(), k.u(), need.size()); need[k.u()] = 1; } }
-  for (size_t i = 0; i < ji.size(); i++) {
-    if (!need[i]) continue; auto &x = ji[i]; u32 w = x["w"].u(), h = x["h"].u(), c = x["channels"].u(); std::string f = x["format"].str(), cs = x["colorspace"].str(), am = x.gets("alpha_mode", "STRAIGHT"), nm = x["name"].str(); u32 fl = 0;
+Image Scene::make_image(const Json &x, const u8 *p) {
+  u32 w = x["w"].u(), h = x["h"].u(), c = x["channels"].u(); std::string f = x["format"].str(), cs = x["colorspace"].str(), am = x.gets("alpha_mode", "STRAIGHT"), nm = x["name"].str(); u32 fl = 0;
     if (cs == "sRGB") fl |= 1; else if (cs != "Non-Color" && cs != "Linear Rec.709" && cs != "Linear") fail("image %s: colour space '%s' is not supported", nm.c_str(), cs.c_str());
     u32 b = f == "u8" ? 1 : f == "u16" ? 2 : f == "f32" ? 4 : 0; if (!b) fail("image %s: format '%s' is not supported", nm.c_str(), f.c_str()); if (c < 1 || c > 4) fail("image %s: %u channels", nm.c_str(), c); if (w > 16384 || h > 16384) fail("image %s: %ux%u is larger than a D3D12 texture can be", nm.c_str(), w, h);
-    bool alpha = c == 2 || c == 4, premul = alpha && am == "STRAIGHT" && cs != "Non-Color", drop = alpha && am == "NONE"; if (alpha && (am == "STRAIGHT" || am == "PREMUL") && cs != "Non-Color") fl |= 2; u32 tc = c == 3 ? 4 : c; const u8 *p = file(x["file"].str(), 0, u64(w) * h * c * b);
+    bool alpha = c == 2 || c == 4, premul = alpha && am == "STRAIGHT" && cs != "Non-Color", drop = alpha && am == "NONE"; if (alpha && (am == "STRAIGHT" || am == "PREMUL") && cs != "Non-Color") fl |= 2; u32 tc = c == 3 ? 4 : c; if (!p) p = file(x["file"].str(), 0, u64(w) * h * c * b);
     // RGB images with constant (0 or 1) or equal channels, e.g. packed roughness + height, need only one or two stored channels: same values, half the memory
     int from[2] = {0, 0}, sw[3]; bool packed = false;
     if (c == 3 && b < 4) { int own = 0; for (int k = 0; k < 3; k++) { int r = channel_rule(p, u64(w) * h, b, k); sw[k] = r < 0 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0 - 1 - r : r == k ? own : sw[r]; if (r == k) { if (own < 2) from[own] = k; own++; } } if (own <= 2) packed = true, tc = std::max(own, 1); }
@@ -145,12 +145,31 @@ void Scene::load_images() {
         else if (b == 2) { const u16 *a = (const u16 *)s + q * c; u16 *e = (u16 *)d + q * tc; for (u32 k = 0; k < c; k++) e[k] = a[k]; if (c == 3) e[3] = 65535; if (premul) for (u32 k = 0; k + 1 < c; k++) e[k] = u16((u32(a[k]) * a[c - 1]) / 65535); if (drop) e[c - 1] = 65535; }
         else { const float *a = (const float *)s + q * c; float *e = (float *)d + q * tc; for (u32 k = 0; k < c; k++) e[k] = a[k]; if (c == 3) e[3] = 1; if (premul) for (u32 k = 0; k + 1 < c; k++) e[k] = a[k] * a[c - 1]; if (drop) e[c - 1] = 1; } } });
     UINT map = packed ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(sw[0], sw[1], sw[2], D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) : tc == 1 ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) : tc == 2 ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, 1) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    tex_srv(H_IMAGES + (u32)i, t.Get(), map); textures.push_back(t); info[i] = fl;
-  }
+  Image r; r.tex = t; r.map = map; r.flags = fl; return r;
+}
+void Scene::load_images() {
+  auto &ji = j["images"]; std::vector<u32> info(std::max<size_t>(ji.size(), 1), 0); if (ji.size() > H_IMAGES_MAX) fail("too many images (%zu)", ji.size());
+  std::vector<u8> need(ji.size(), o.clay ? 0 : 1); if (!o.clay) { Json q = parse_json(mat_dir + "/materials_meta.json"); std::fill(need.begin(), need.end(), 0); for (auto &x : q["materials"].a) if (mats[x["index"].u()].used) for (auto &k : x["images"].a) { if (k.u() >= need.size()) fail("material %s uses image %u of %zu", x["name"].str().c_str(), k.u(), need.size()); need[k.u()] = 1; } }
+  for (size_t i = 0; i < ji.size(); i++) if (need[i]) { Image q = make_image(ji[i], nullptr); tex_srv(H_IMAGES + (u32)i, q.tex.Get(), q.map); textures.push_back(q.tex); info[i] = q.flags; }
+  img_need = need; img_flags = info;
   img_info = G.buffer(info.size() * 4, L"image info", false); G.put(img_info, 0, info.data(), info.size() * 4); G.srv_struct(H_NULL, img_info, 4); G.put_flush();
 }
-void Scene::load_world() {
-  auto &w = j["world"]; auto &r = j["render"]; cb.light_flags = 0; std::vector<float> cdf; u32 cw = 512, ch = 256;
+// Pictures of image sequences in this frame. The GPU must be idle. Those of the last calls are kept: a frame that is displaced ahead of its turn needs its own ones for a moment.
+void Scene::frame_images(const FrameData &d) {
+  if (!d.j.has("images")) return; swapped++;
+  for (auto &x : d.j["images"].a) {
+    u32 i = x["index"].u(); if (i >= img_need.size()) fail("frame %d: image %u of %zu", d.frame, i, img_need.size()); if (!img_need[i]) continue; std::string f = x["file"].str(), k = std::to_string(i) + ":" + f; auto &q = frame_tex[k];
+    if (!q.tex) { Json y = j["images"][i]; for (auto &e : y.o) if (e.first == "w" || e.first == "h" || e.first == "channels" || e.first == "format") e.second = x[e.first]; MappedFile m(o.pkg + "/" + f); u32 b = y["format"].str() == "u8" ? 1 : y["format"].str() == "u16" ? 2 : 4; if (m.size < u64(y["w"].u()) * y["h"].u() * y["channels"].u() * b) fail("frame %d: %s is too short", d.frame, f.c_str()); u64 z = mem_tex; q = make_image(y, m.p); mem_tex = z; }
+    q.used = swapped; tex_srv(H_IMAGES + i, q.tex.Get(), q.map); img_flags[i] = q.flags;
+  }
+  G.put(img_info, 0, img_flags.data(), img_flags.size() * 4); G.put_flush(); for (auto it = frame_tex.begin(); it != frame_tex.end();) it = it->second.used + 3 < swapped ? frame_tex.erase(it) : std::next(it);
+}
+// The sky of this frame, or the one of the package again. The GPU must be idle.
+void Scene::frame_world(const FrameData &d) {
+  bool own = d.j.has("world"); if (!own && world_base) return; u64 z = mem_tex; sky_tex.clear(); load_world(own ? d.j["world"] : j["world"]); env_rule(); G.put_flush(); files.clear(); mem_tex = z; world_base = !own;
+}
+void Scene::load_world(const Json &w) {
+  auto &r = j["render"]; cb.light_flags = 0; std::vector<float> cdf; u32 cw = 512, ch = 256;
   if (w.has("env")) {
     auto &e = w["env"]; u32 W = e["w"].u(), H = e["h"].u(); const float *p = (const float *)file(e["file"].str(), 0, u64(W) * H * 12); cw = std::min(cw, W); ch = std::min(ch, H); cb.env_tex_w = W; cb.env_tex_h = H;
     auto up = [&](const float *q, u32 a, u32 b, Com<ID3D12Resource> &t, u32 slot) { t = make_tex(a, b, DXGI_FORMAT_R16G16B16A16_FLOAT, mem_tex); G.put_texture(t.Get(), 0, a, b, 8, [=](u32 y, u8 *d) { const float *s = q + u64(y) * a * 3; u16 *o_ = (u16 *)d; for (u32 x = 0; x < a; x++) { alignas(16) float v[4] = {std::min(s[x * 3], 65504.f), std::min(s[x * 3 + 1], 65504.f), std::min(s[x * 3 + 2], 65504.f), 1}; _mm_storel_epi64((__m128i *)(o_ + x * 4), _mm_cvtps_ph(_mm_load_ps(v), 0)); } }); tex_srv(slot, t.Get()); };
@@ -175,6 +194,7 @@ void Scene::load_world() {
     parallel(ch, 4, [&](i64 a, i64 b) { for (i64 y = a; y < b; y++) for (u32 x = 0; x < cw; x++) { u32 x0 = u32(u64(x) * W / cw), x1 = std::max(x0 + 1, u32(u64(x + 1) * W / cw)), y0 = u32(u64(y) * H / ch), y1 = std::max(y0 + 1, u32(u64(y + 1) * H / ch)); double s = 0; for (u32 v = y0; v < y1; v++) for (u32 u = x0; u < x1; u++) { const float *q = p + (u64(v) * W + u) * 3; s += (double)q[0] + q[1] + q[2]; } c[y * cw + x] = s / ((x1 - x0) * (y1 - y0)) * sin(3.14159265358979 * (y + .5) / ch); } });
     for (double v : c) { if (!std::isfinite(v) || v < 0) fail("the environment map has negative or non finite values"); tot += v; } cb.env_energy = float(tot / (3. * cw * ch) * 3.14159265358979 * 3.14159265358979 / 2);   // average radiance times pi
     if (w.has("sun")) { const Json &e = w["sun"]["irradiance_normal"]; cb.env_energy += float((e[0].f() + e[1].f() + e[2].f()) / 3); }      // Cycles counts the sun of the sky texture as part of the map
+    cb.env_energy *= (float)w.get("estimate", 1.);      // of the shader, see hayate_world.py
     if (tot > 0) { double floor_ = 0.02 * tot / c.size(); for (u32 y = 0; y < ch; y++) for (u32 x = 0; x < cw; x++) c[y * cw + x] += floor_ * sin(3.14159265358979 * (y + .5) / ch);
       cdf.assign((ch + 1) + size_t(ch) * (cw + 1), 0); double T = 0; for (double v : c) T += v; double m = 0; for (u32 y = 0; y < ch; y++) { double row = 0, a = 0; for (u32 x = 0; x < cw; x++) row += c[y * cw + x]; cdf[y] = float(m / T); m += row; float *q = &cdf[(ch + 1) + size_t(y) * (cw + 1)]; for (u32 x = 0; x < cw; x++) { q[x] = float(a / row); a += c[y * cw + x]; } q[cw] = 1; } cdf[ch] = 1; cb.light_flags |= 1; }
   }
@@ -188,6 +208,7 @@ void Scene::load_world() {
   cb.world_volume = ST_NONE; if (w.has("volume") && !o.clay) { cb.world_volume = w["volume"].u(); if (cb.world_volume >= mats.size() || !mats[cb.world_volume].volume) fail("the volume of the world is not a material with a volume"); if (mats[cb.world_volume].vary) fail("the volume of the world varies in space"); has_volume = true; }
   rayvis = r.has("ray_visibility") && r["ray_visibility"].boolean();
   auto &b = r["bounces"]; /* Cycles adds one: 0 bounces still has direct light */ cb.max_bounce = b["total"].u() + 1; cb.max_diffuse = b["diffuse"].u() + 1; cb.max_glossy = b["glossy"].u() + 1; cb.max_transmission = b["transmission"].u() + 1; cb.max_transparent = b["transparent"].u() + 1; cb.max_volume = b.has("volume") ? b["volume"].u() + 1 : 1; if (cb.max_bounce > 200 || cb.max_transparent > 200) fail("more than 200 bounces are not supported");
+  if (!r.get("light_tree", true)) cb.light_flags |= 64;
   cb.clamp_direct = r["clamp_direct"].f() * 3; cb.clamp_indirect = r["clamp_indirect"].f() * 3; float th = (float)r.get("light_sampling_threshold", .01); cb.light_threshold_inv = th > 0 ? 1 / th : 0; cb.widen_scale = o.widen >= 0 ? o.widen : std::clamp((float)r.get("blur_glossy", 0), 0.f, 1.f); if (r.get("shadow_terminator_shading_offset", 0) != 0) fail("shadow terminator shading offset is not supported");
   if (r.has("cycles")) { auto &c = r["cycles"]; if (c.get("min_light_bounces", 0) != 0 || c.get("min_transparent_bounces", 0) != 0) fail("min bounces other than 0 are not supported"); }
   // Sobol byte tables (dims 0-3) with reversed bits, and the pixel filter

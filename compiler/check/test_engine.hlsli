@@ -71,6 +71,7 @@ float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation)
   if (g_const(16u + image).x > 0.0f) r.rgb = hy_srgb_to_linear(r.rgb);
   return r;
 }
+float3 hy_value3(uint index) { return 0.0f; }
 float hy_value(uint index) { return 0.0f; }
 float3x4 hy_world_to_camera() { return float3x4(g_const(6), g_const(7), g_const(8)); }
 float hy_ao(inout ShadeCtx c, float3 N, float max_dist, uint samples, bool only_local, bool inside) { return 1.0f; }

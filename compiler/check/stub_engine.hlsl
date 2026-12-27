@@ -31,6 +31,7 @@ float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation)
   r.rgb = hy_srgb_to_linear(r.rgb);
   return r;
 }
+float3 hy_value3(uint index) { return t_values[index]; }
 float hy_value(uint index) { return t_values[index]; }
 float3x4 hy_world_to_camera() { return float3x4(t_ctx[20], t_ctx[21], t_ctx[22]); }
 float hy_ao(inout ShadeCtx c, float3 N, float max_dist, uint samples, bool only_local, bool inside) { return asfloat(t_geo.Load(1024u + (uint)(dot(N, c.P) * max_dist) * 4u)); }

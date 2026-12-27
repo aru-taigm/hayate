@@ -25,6 +25,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
 #endif
   RayDesc d; d.Origin = r0.xyz; d.TMin = r0.w; d.Direction = r1.xyz; d.TMax = r1.w;
+#if HY_LAMPS
+  const float tag = r1.w; r1.w = d.TMax = ray_end(r1.w);
+#endif
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
   uint mask = 0xff;
   [branch] if (F.flags & FF_RAYVIS) { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; mask = (pr[slot].b1 >> 8) & 255u; }
@@ -58,7 +61,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   // lamps do not block: what lies on this segment is added, also for paths that end at the next surface
   if (F.nlamp) {
     RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH]; PathRec p = path[slot]; uint fl = p.b1 >> 16;
-    float3 L = lamps_on_segment(r0.xyz, r1.xyz, r0.w, rq.CommittedStatus() != COMMITTED_NOTHING ? rq.CommittedRayT() : r1.w, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0);
+    float3 L = lamps_on_segment(r0.xyz, r1.xyz, r0.w, rq.CommittedStatus() != COMMITTED_NOTHING ? rq.CommittedRayT() : r1.w, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0, tag);
     if (any(L != 0.0f)) film_add(slot, p.sample - 1, film_clamp(p.thr * L, int(p.b0 & 255u) - 1));
   }
 #endif

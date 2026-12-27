@@ -295,6 +295,13 @@ class Mat:
         if i not in self.values: self.values.append(i)
         return self.mk('f', 'hy_value(%du)' % i, cost=2), 'f'
 
+    def n_ANIM(self, n, p, s, var):
+        """An input with key frames (made by the exporter): its value is in the table of the frame."""
+        ty = n['out_types'][s]; v = n['outs'][s]; T = self.opt['values']; i = next((i for i, x in enumerate(T) if x['material'] == self.name and x['node'] == n['name']), None)
+        if i is None: i = len(T); T.append(dict(material=self.name, node=n['name'], socket=s, default=float(v[0] if isinstance(v, (list, tuple)) else v)))
+        if i not in self.values: self.values.append(i)
+        return (self.mk('v', 'hy_value3(%du)' % i, cost=2), 'c' if ty == 'RGBA' else 'v') if isinstance(v, (list, tuple)) else (self.mk('f', 'hy_value(%du)' % i, cost=2), 'f')
+
     def n_RGB(self, n, p, s, var):
         if 'outs' not in n: self.bad(n, 'no output value in the package')
         if not n['name'].endswith('/const'): self.slot(self.rgb, n['name'])
@@ -640,7 +647,7 @@ class Mat:
             T = self.opt.get('image_names')
             if T is None: self.bad(n, 'image has no index in the package')
             i = self.slot(T, im['name'])
-        if im.get('src') not in ('FILE', 'GENERATED', None): self.bad(n, f'image source {im["src"]}')
+        if im.get('src') not in ('FILE', 'GENERATED', 'SEQUENCE', 'MOVIE', None): self.bad(n, f'image source {im["src"]}')
         it = {'Linear': 1, 'Closest': 0, 'Cubic': 2, 'Smart': 2}.get(p['interpolation'])
         ex = {'REPEAT': 0, 'EXTEND': 1, 'CLIP': 2, 'MIRROR': 3}.get(p['extension'])
         if it is None: self.bad(n, f'interpolation {p["interpolation"]}')

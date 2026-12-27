@@ -106,14 +106,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_VARY
   g_O = O; g_D = D; vt_seed(slot, g_sample, g_dim ^ g_seed);
 #endif
-  g_t1 = vx_find(O, D, g_t0, hit ? h.t : ray[slot * 2 + 1].w, vis); const bool more = vx_more, inside = vx_n > 0 || g_st.e[0] != VS_NONE;
+  g_t1 = vx_find(O, D, g_t0, hit ? h.t : ray_end(ray[slot * 2 + 1].w), vis); const bool more = vx_more, inside = vx_n > 0 || g_st.e[0] != VS_NONE;
 #if ENTRY == 0
   if (inside) { vol_queue(slot); return; }
 #endif
 
   // Lamps do not block; those on a part that comes later are found then
   if (F.nlamp) {
-    float3 L = lamps_on_segment(O, D, g_t0, g_t1, vis, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0);
+    float3 L = lamps_on_segment(O, D, g_t0, g_t1, vis, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0, ray[slot * 2 + 1].w);
     if (any(L != 0.0f)) film_add(slot, k, film_clamp(p.thr * L, int(bounce) - 1));
   }
 

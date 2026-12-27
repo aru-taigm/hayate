@@ -217,6 +217,7 @@ void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d);
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation);
 /* Per frame value of a Value node, index in materials_meta.json "values". */
 float hy_value(uint index);
+float3 hy_value3(uint index);
 /* World -> camera (Cycles convention: +Z is the viewing direction), shutter centre. */
 float3x4 hy_world_to_camera();
 /* svm/ao.h svm_ao(): returns the unoccluded fraction in [0, 1]. N = world shading normal. */

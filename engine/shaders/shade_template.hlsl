@@ -163,6 +163,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 
   float3 wi, f; float pdf, rough; uint label;
+#if HY_LAMPS
+  float tag = HY_FLT_MAX;
+#else
+  const float tag = HY_FLT_MAX;
+#endif
   if (fl & PF_TERM_AFTER_TR) {      // no closures any more, only straight on
     if (!(max3(s.transparency) > 0.0f)) { key[slot] = KEY_DEAD; return; }
     f = s.transparency; pdf = 1.0f; label = HY_LABEL_TRANSMIT | HY_LABEL_TRANSPARENT; wi = r1.xyz; rough = 0;
@@ -172,10 +177,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Next event estimation: one candidate for the sun and one for the environment, one of them gets the shadow ray
 #if HY_LAMPS
     // How often Cycles would pick the map here and not a lamp. Only the MIS weights below that depend on Cycles' own sampling need it.
-    float pick_ = 1.0f;
+    float pick_ = 1.0f; uint pick8 = 256u; bool through = false; [unroll] for (uint j = 0; j < HY_SLOTS; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT || hy_cl_hair_transmits(hy_cl_types[j])) && any(s.cl[j].weight != 0.0f);
+    tag = F.light_flags & 16u ? lamp_tag(c.N, through) : HY_FLT_MAX;
     if (F.nlamp && (F.light_flags & 1u)) {
-      bool through = false; [unroll] for (uint j = 0; j < HY_SLOTS; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT || hy_cl_hair_transmits(hy_cl_types[j])) && any(s.cl[j].weight != 0.0f);
-      pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { uint q8 = uint(pick_ * 255.0f + 0.5f); pick_ = q8 / 255.0f; p.goal = (p.goal & 0xffffffu) | (q8 << 24); }
+      pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { pick8 = uint(pick_ * 255.0f + 0.5f); pick_ = pick8 / 255.0f; }
     }
     float share = F.env_share * pick_, emis = F.env_mis * (F.light_flags & 16u ? pick_ : 1.0f);
 #else
@@ -209,7 +214,11 @@ void main(uint3 id : SV_DispatchThreadID) {
           [unroll] for (uint j = 0; j < HY_SLOTS; j++) if (hy_cl_is_hair(hy_cl_types[j]) ? !(l.flags & (hy_cl_types[j] == HY_CL_HAIR_TRANSMIT ? LF_TRANSMIT : LF_GLOSSY)) : hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & (!hy_cl_transmits(hy_cl_types[j]) ? LF_GLOSSY : hy_cl_base(hy_cl_types[j]) == HY_CL_GGX_GLASS ? LF_GLOSSY | LF_TRANSMIT : LF_TRANSMIT))) se.cl[j].weight = 0;
 #endif
           bsdf_eval(se, c, Dl, g, q, rs);
-          pl *= prob; if (any(g > 0.0f)) Ll = g * E * ((lamp_mis(l) ? power_heuristic(pl, q) : 1.0f) / pl);
+          if (any(g > 0.0f)) {      // lone: as for the map above
+            bool lone = mesh_kind() == 0 && dot(c.N, Dl) * dot(c.Ng, Dl) < 0.0f; float3 Nt; bool tt; const bool as_cycles = lamp_untag(tag, Nt, tt);
+            float pc = !lamp_mis(l) ? 0.0f : as_cycles ? pl * tree_pick(i, c.P, Nt, tt) : lone ? pl * tree_pick(i, c.P, c.N, through) : pl * prob; pl *= prob;
+            Ll = g * E * ((lamp_mis(l) ? power_heuristic(pc, q) : 1.0f) / pl);
+          }
           lamp_shadow = (l.flags & LF_SHADOW) != 0;
         }
       }
@@ -249,6 +258,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 #endif
     if (!bsdf_sample(s, c, rng3(DIM_BSDF), wi, f, pdf, label, rough) || !(pdf > 0.0f) || !(max3(f) > 0.0f)) { key[slot] = KEY_DEAD; return; }
+#if HY_LAMPS && HY_SLOTS > 0
+    if (pick8 < 256u && !(label & HY_LABEL_TRANSPARENT)) p.goal = (p.goal & 0xffffffu) | (pick8 << 24);      // belongs to mis_pdf: a ray that only passes through keeps the one of the last scattering
+#endif
   }
   p.thr *= f / pdf;
   if (!all(isfinite(p.thr))) { RWStructuredBuffer<uint> n = ResourceDescriptorHeap[U_COUNT]; InterlockedAdd(n[CNT_BAD], 1u); key[slot] = KEY_DEAD; return; }
@@ -282,7 +294,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (label & HY_LABEL_SINGULAR) fl |= PF_SINGULAR | PF_MIS_SKIP;
     p.mis_pdf = pdf; p.min_pdf = min(p.min_pdf, pdf);
     wi = normalize(wi);
-    ray[slot * 2] = float4(ray_offset(c.P, dot(c.Ng, wi) < 0.0f ? -c.Ng : c.Ng), 0.0f); ray[slot * 2 + 1] = float4(wi, HY_FLT_MAX);
+    ray[slot * 2] = float4(ray_offset(c.P, dot(c.Ng, wi) < 0.0f ? -c.Ng : c.Ng), 0.0f); ray[slot * 2 + 1] = float4(wi, tag);
     p.dP = c.dP; p.dD = max(p.dD, F.widen_scale * sqrt(rough));
   }
   p.b0 = b | (db << 8) | (gb << 16) | (tb << 24); p.b1 = trb | (vis << 8) | (fl << 16);

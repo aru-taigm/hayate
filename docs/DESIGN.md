@@ -118,6 +118,10 @@ Compiled only with `HY_LAMPS=1` (package has lamps), so other scenes keep their 
 - A shader with more than about 32 KB of static table data reads wrong values on the test GPU (NVIDIA; WARP is right). Ramps and curves beyond `TABLE_LIMIT` are refused.
 - Vector Displacement in tangent space on a mesh without UVs does not reproduce Cycles' fallback tangent.
 
+- The light tree takes the world for `average radiance * pi * estimate`, where the estimate is colour times strength of the Background node (1 for what is linked, mixed shaders are mixed, or added if the factor is linked). The strength is already in the radiance, so it counts twice: a sky with strength .03 is picked 33 times too rarely. This only changes noise, except where MIS weights are visible (see Glass). `estimate()` in `hayate_world.py` repeats it.
+- Tangents of a mesh without any UV map (Normal Map node) come from sphere coordinates of the evaluated vertices around the origin of the object: `u = atan2(y, x) / 2 pi`, `v = 1 - acos(z / |p|) / pi`, faces unwrapped across the seam relative to their first corner. A UV map name that does not exist switches the normal map off. Test scene: `no_uv`.
+- In one real scene Cycles lost light where a glossy floor reflected an area lamp inside a huge box of thin fog onto a wall outside it: the wall was 40 % darker than without the box, also with density 0, and as bright as without it when MIS of that lamp was off. Hayate gives the same with and without the box.
+
 ## Closures
 - The layers of the Principled BSDF (sheen, then coat) also attenuate emission, so emission of a coated or sheened material depends on the view direction.
 - Features are compiled in only where a material uses them (`HY_SHEEN`, `HY_ANISOTROPIC`); Beckmann is a bit of the closure type.
@@ -130,15 +134,16 @@ Compiled only into materials that need it (`HY_GLASS`). Three closure types: `HY
 - Cycles' eval also returns values for pairs of directions that no facet can refract into each other. Only light sampling finds them, so `hy_lone` weights them with `env_share`, as with bumped flat faces.
 - Objects hidden from some rays are masked with the instance mask (`FF_RAYVIS`; scenes without such objects trace as before).
 - Where a shadow ray and a scattered ray see different things (such objects; clear thin glass without caustics), the two estimates disagree and the picture depends on their weights. `env_mis` then gives the environment map the share it has in Cycles.
+- With lamps this also holds for them (`light_flags & 16`): a scattered ray carries the normal it left from in place of its endless length (`lamp_tag()`), so that a lamp it hits can be weighted with `tree_pick()`, how often Cycles' light tree picks this lamp there. Next event estimation uses the same number for the weight, not for its own choice. The share of the environment (`goal`, upper 8 bits) belongs to the last scattering: passing through a transparent surface must not change it. Test scene: `covers`.
 
 ## Known differences
 - Inside a glass object that is hidden from shadow rays, brightness depends on how lights are chosen, in Cycles too: in the test file switching the light tree off changed it by -5 %, switching off MIS of the lamps by +11 %. Hayate came out at +4.5 %.
 - Clamping of indirect light cuts bright paths at a slightly different level: +.3 % on sunlit water, nothing without clamping.
 - Lamps: chosen differently from Cycles' light tree, so the noise differs (same mean). A lamp hit does not count as a transparent bounce. From inside a sphere lamp all directions are sampled, not the hemisphere around the normal. Lamps do not appear in the denoiser features. Lamps that move inside the shutter are drawn where they are at its centre, as in Cycles.
 - A bias of +.1 to +.4 % in mean colour remains in dark foliage. Its cause is unknown. It is below the noise of a normal render.
-- Where the shading normal differs from the face (smooth faces, bump), some light directions are in front of the normal but behind the face. No BSDF sample finds them, so Cycles counts them only with the MIS weight of its own light sampling, and the picture depends on those probabilities. `env_share` repeats them for the world (sky with sun: one sample in five goes to the map; one colour: never). With lamps, `env_pick()` (lamps.hlsli) computes how often Cycles' light tree ends at the world: only the root (all lamps but suns as one node) and the leaf with suns and world matter for that. Glowing meshes are not counted; a strong one next to such faces changed them by up to 1 % in a test.
+- Where the shading normal differs from the face (smooth faces, bump), some light directions are in front of the normal but behind the face. No BSDF sample finds them, so Cycles counts them only with the MIS weight of its own light sampling, and the picture depends on those probabilities. `env_share` repeats them for the world (sky with sun: one sample in five goes to the map; one colour: never). With lamps, `tree_pick()` (lamps.hlsli) computes how often Cycles' light tree ends at the world or at a lamp: the root (all lamps but suns as one node) and the leaf with suns and world as in Cycles, the lamps below the root as one leaf. Glowing meshes are not counted; a strong one next to such faces changed them by up to 1 % in a test. In a real scene the wall next to small lamps inside glowing covers that are hidden from shadow rays came out up to 30 % brighter than in Cycles; there Cycles itself changes by a similar amount when its light tree is switched off.
 - Two surfaces in exactly the same place: which one a ray hits is up to rounding, in Cycles too. In one real scene a wall had a second, invisible copy for shadows; Cycles darkened it in patches, Hayate did not.
-- Seeds: the noise pattern follows the frame number (`--seed` of the engine shifts it). The scene's own seed is not used.
+- Seeds: the noise pattern follows the frame number (`--seed` of the engine shifts it). The scene's own seed is not used. Without volumes and with `--no-cache` two renders of a frame are equal bit by bit. With volumes some pixels get other noise each time (same mean); the cause is not known yet.
 
 ## Displacement that moves vertices
 - The offset is evaluated by a compute shader (`displace.hlsl`) once per vertex, at the first triangle corner that uses it. After it, normals follow the rules of Cycles (`engine/src/mesh.cpp`): vertex normals are the sum of the unit normals of the moved triangles; corner normals (sharp edges, custom normals) get the change of the vertex normal added.
@@ -205,6 +210,19 @@ Findings about Cycles:
 - The same happens with a volume in an object, and it can be much more: in a scene with a haze box and a rectangle lamp of 6 km that passes through it, Cycles is 10 % darker with MIS of the lamp than without, and in a real scene with many lamps a wall lost a third of its light. Hayate gives the same with and without MIS, and that agrees with Cycles without MIS.
 - Lamps with MIS switched off are visible to the camera only if some other lamp with an extent has MIS.
 - The light tree counts the sun of a sky texture as part of the world's energy.
+
+## Things that change from frame to frame
+- Node inputs: an unlinked input with key frames or a driver becomes a node of type `ANIM` in the tree; its value is read from `values` of the frame, like Value and RGB nodes (`hy_value`, `hy_value3`). All other inputs stay constants in the shader. An animated setting that is not an input (a menu, a colour ramp stop) is refused.
+- Pictures: an image whose texels change has `"moves": true` in scene.json. A frame that needs another picture lists it in `images`: `{index,file,key,w,h,channels,format}`. `key` names the source (file and frame), the engine keeps the picture until the key changes, and the material cache includes it.
+- Sky: a frame whose world differs from the exported one has `world` (as in scene.json, without tree and volume); the pictures are baked again. A frame without it uses the one of scene.json.
+- `files` of a frame lists the files that belong to it alone; the engine deletes them with `--consume`.
+- Movies are decoded by Blender's sequencer in a scene of its own (Raw view, Non-Color, 8 bit), because the Python interface does not give the frames of a movie. The sequencer uses the frame number of the active scene, not of the rendered one, so the strip is moved instead.
+
+Findings about Cycles:
+- Simplify's texture limit halves a picture until it fits, as the mean of the stored (not linearised) pixels. It applies to the sky texture too, which shows at the horizon.
+- Simplify's subdivision limit is ignored for objects with adaptive subdivision.
+- Camera culling tests the corners of the object's bounding box, distance culling its nearest point. With both switched on, an object must fail both. Culled objects are missing from shadows and reflections too.
+- The settings of an object that only exists in an instanced collection are those for rendering, as for any other object.
 
 ## Hair and point clouds
 

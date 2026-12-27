@@ -40,7 +40,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   else if (F.light_flags & 1u) L += env_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D) * F.env_mis * pick));
   if (!(F.light_flags & 32u) && in_sun(D)) L += sun_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
 #if HY_LAMPS
-  if (F.nlamp) L += lamps_in_sky(ray[slot * 2].xyz, D, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, skip);
+  if (F.nlamp) L += lamps_in_sky(ray[slot * 2].xyz, D, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, skip, ray[slot * 2 + 1].w);
 #endif
   float3 c = film_clamp(p.thr * L, int(p.b0 & 255u) - 1);
   film_add(slot, p.sample - 1, c);

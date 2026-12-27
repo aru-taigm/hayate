@@ -17,8 +17,9 @@ def read_exr(p):
 class Stage:
     """Empty scene with one camera; renders the world with the CPU."""
     def __init__(o, world, tmp):
-        o.s = bpy.data.scenes.new('__hayate_world__'); o.s.world = world; o.cd = bpy.data.cameras.new('__hayate_world__'); o.c = bpy.data.objects.new('__hayate_world__', o.cd); o.s.collection.objects.link(o.c); o.s.camera = o.c; o.tmp = tmp; o.obs = []
+        f = bpy.context.scene.frame_current; o.s = bpy.data.scenes.new('__hayate_world__'); o.s.frame_current = f; o.s.world = world; o.cd = bpy.data.cameras.new('__hayate_world__'); o.c = bpy.data.objects.new('__hayate_world__', o.cd); o.s.collection.objects.link(o.c); o.s.camera = o.c; o.tmp = tmp; o.obs = []
         s = o.s; s.render.engine = 'CYCLES'; c = s.cycles; c.device = 'CPU'; c.samples = 1; c.use_adaptive_sampling = False; c.use_denoising = False; c.pixel_filter_type = 'BLACKMAN_HARRIS'; c.filter_width = .01; c.sample_clamp_direct = c.sample_clamp_indirect = 0; c.film_exposure = 1; c.use_auto_tile = False
+        if H.Images.limit: s.render.use_simplify = True; c.texture_limit_render = str(H.Images.limit)      # it also holds for the sky texture
         r = s.render; r.resolution_percentage = 100; r.use_motion_blur = False; r.film_transparent = False; r.use_compositing = False; r.use_sequencer = False; r.use_file_extension = False; i = r.image_settings
         if hasattr(i, 'media_type'): i.media_type = 'IMAGE'
         i.file_format = 'OPEN_EXR'; i.color_mode = 'RGB'; i.color_depth = '32'; i.exr_codec = 'NONE'; o.cd.clip_start = 1e-3; o.cd.clip_end = 1e6
@@ -103,6 +104,20 @@ def export(ex, w):
     finally: bpy.data.worlds.remove(z)
     ex.world_tree = t; r['tree'] = t.tree; r['volume'] = volume_material(ex, w, t); return r
 
+def again(ex, w, prefix):
+    """The sky of another frame: the same as export() without the volume, which is a material. prefix: of the files."""
+    t = ex.world_tree; z = w; out = H.out_world(w.node_tree); ex.world_prefix = prefix
+    try:
+        if out.inputs['Volume'].is_linked:
+            z = w.copy()
+            for l in list(H.out_world(z.node_tree).inputs['Volume'].links): z.node_tree.links.remove(l)
+        r = export_surface(ex, z)
+    finally:
+        ex.world_tree = t; ex.world_prefix = ''
+        if z is not w: bpy.data.worlds.remove(z)
+    if ex.world_volume is not None: r['volume'] = ex.world_volume
+    return {k: v for k, v in r.items() if k not in ('tree', 'check')}
+
 def export_surface(ex, w):
     if w is None or not w.node_tree: return bake(ex, w, None, '')
     t = H.Tree(w.node_tree, H.out_world, 'world', None); used = ray_kinds(t.tree, {n['name']: n['type'] for n in t.tree['nodes']}); hide = not w.cycles_visibility.camera
@@ -111,6 +126,29 @@ def export_surface(ex, w):
     for i, k in enumerate(first[1:], 1): r['maps'].append(dict(env=None, sun=None) if k is None else {a: b for a, b in bake(ex, w, KINDS[keys.index(k)], f'_{i}').items() if a in ('env', 'env_horizon', 'sun', 'check')})
     r['rays'] = [first.index(k) for k in keys]; return r
 
+def estimate(tree):
+    """How strong Cycles takes the shader of the world to be before it looks at it (output_estimate_emission()): colour times strength, 1 for what is linked. Its light tree multiplies the average radiance, which holds the strength already, with this."""
+    N = {n['name']: n for n in tree['nodes']}; L = {(l[2], l[3]): l[0] for l in tree['links']}
+    OP = dict(ADD=np.add, SUBTRACT=np.subtract, MULTIPLY=np.multiply, DIVIDE=lambda a, b: np.where(b == 0, 0, a/np.where(b == 0, 1, b)), POWER=lambda a, b: np.abs(a)**b)
+    def const(k):                                                               # Blender works out nodes that only have constants before Cycles sees them
+        n = N[k]
+        if n['type'] in ('VALUE', 'RGB', 'ANIM'): return next(iter(n['outs'].values()), None)
+        if n['type'] != 'MATH' or n['props'].get('operation') not in OP: return None
+        a, b = (const(L[k, x]) if (k, x) in L else n['ins'].get(x) for x in ('Value', 'Value_001'))
+        if a is None or b is None: return None
+        r = OP[n['props']['operation']](*(np.mean(x[:3]) if isinstance(x, (list, tuple)) else x for x in (a, b))); return float(np.clip(r, 0, 1) if n['props'].get('use_clamp') else r)
+    def value(n, k):
+        s = L.get((n['name'], k)); v = n['ins'].get(k) if s is None else const(s)
+        return np.array(v[:3], 'd') if isinstance(v, (list, tuple)) else np.full(3, 1. if v is None else v, 'd')
+    def shader(k):
+        n = N.get(k); t = n and n['type']
+        if t in ('BACKGROUND', 'EMISSION'): return value(n, 'Color')*value(n, 'Strength')
+        if t in ('ADD_SHADER', 'MIX_SHADER'):
+            i = [x for x in n['in_types'] if n['in_types'][x] == 'SHADER']; a, b = (shader(L.get((k, x))) for x in i); f = next((x for x in n['in_types'] if x not in i), None)
+            if f is None or (k, f) in L: return a+b
+            f = min(max(float(value(n, f)[0]), 0.), 1.); return a*(1-f)+b*f
+        return np.zeros(3) if n is None else np.ones(3)
+    return float(shader(next((l[0] for l in tree['links'] if N[l[2]]['type'] == 'OUTPUT_WORLD' and l[3] == 'Surface'), None)).mean())
 def bake(ex, w, kind, tag):
     """One map: the world as the given kind of ray sees it."""
     ex.world_tree = None
@@ -127,11 +165,11 @@ def bake(ex, w, kind, tag):
         if sky:
             if any(l.is_valid for l in sky[0].inputs[0].links): raise H.Unsupported('world: the Sky vector is linked')
             sun, _ = measure_sun(st, sky[0]); sky[0].sun_disc = False
-        N = ex.a.env_width; env = st.pano(N, N//2); env.astype('<f4').tofile(os.path.join(ex.out, f'env{tag}.bin')); r = dict(tree=t.tree, env=dict(file=f'env{tag}.bin', w=N, h=N//2), sun=sun)
+        pre = getattr(ex, 'world_prefix', ''); N = ex.a.env_width; env = st.pano(N, N//2); env.astype('<f4').tofile(os.path.join(ex.out, f'{pre}env{tag}.bin')); r = dict(tree=t.tree, env=dict(file=f'{pre}env{tag}.bin', w=N, h=N//2), sun=sun)
         if any(n['type'] == 'TEX_SKY' for n in t.tree['nodes']):                 # the sky changes fast next to the horizon
-            la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, f'env_horizon{tag}.bin')); r['env_horizon'] = dict(file=f'env_horizon{tag}.bin', w=4096, h=512, elev_min=-la, elev_max=la)
-        r['sampled'] = getattr(w.cycles, 'sampling_method', 'AUTOMATIC') != 'NONE'
-        if not ex.a.no_world_check: r['check'] = check(st, env, sun, sky[0] if sky else None)
+            la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, f'{pre}env_horizon{tag}.bin')); r['env_horizon'] = dict(file=f'{pre}env_horizon{tag}.bin', w=4096, h=512, elev_min=-la, elev_max=la)
+        r['estimate'] = estimate(t.tree); r['sampled'] = getattr(w.cycles, 'sampling_method', 'AUTOMATIC') != 'NONE'
+        if not ex.a.no_world_check and not pre: r['check'] = check(st, env, sun, sky[0] if sky else None)
     finally:
         st.close(); bpy.data.worlds.remove(W); [bpy.data.node_groups.remove(g) for g in {x.as_pointer(): x for x in groups.values()}.values()]
     return r

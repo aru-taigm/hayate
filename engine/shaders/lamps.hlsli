@@ -197,41 +197,6 @@ void lamp_eval(LampRec l, float3 O, float3 D, float t, out float3 E, out float p
   else { float c = -dot(n, D); pdf = 1.0f / (r2 * HY_PI) * (c > 0.0f ? t * t / c : 0.0f); }
   if (type == LAMP_SPOT && (!(l.flags & LF_SPHERE) || d2 > r2)) E *= spot_attenuation(l, -D);
 }
-/* What the lamps add to a ray segment, weighted against next event estimation. */
-float3 lamps_on_segment(float3 O, float3 D, float tmin, float tmax, uint vis, bool reflect_, float mis_pdf, bool skip) {
-  float3 sum = 0; float wsum = -1.0f;
-  for (uint i = 0; i < F.nlamp; i++) {
-    LampRec l = lamp_get(i);
-    if (!((vis & HY_VIS_CAMERA) ? true : lamp_mis(l)) || !lamp_visible(l.flags, vis, reflect_)) continue;
-    float t; if (!lamp_intersect(l, O, D, tmin, tmax, t)) continue;
-    float3 E; float pdf; lamp_eval(l, O, D, t, E, pdf);
-    if (!(max3(E) > 0.0f)) continue;
-    if (!skip) {
-      if (wsum < 0.0f) wsum = lamp_weight_sum(O);
-      pdf *= wsum > 0.0f ? lamp_weight(l, O) / wsum : 0.0f;
-      E *= power_heuristic(mis_pdf, pdf);
-    }
-#ifdef HY_LAMP_ATTEN
-    E *= HY_LAMP_ATTEN(t);
-#endif
-    sum += E;
-  }
-  return sum;
-}
-// Sun lamps behind everything.
-float3 lamps_in_sky(float3 O, float3 D, uint vis, bool reflect_, float mis_pdf, bool skip) {
-  float3 sum = 0; float wsum = -1.0f;
-  for (uint i = 0; i < F.nlamp; i++) {
-    LampRec l = lamp_get(i);
-    if (lamp_type(l) != LAMP_SUN || !(l.radius > 0.0f) || !((vis & HY_VIS_CAMERA) ? true : lamp_mis(l)) || !lamp_visible(l.flags, vis, reflect_)) continue;
-    if (2.0f * asin_p(min(0.5f * length(D + l.dir), 1.0f)) > l.radius) continue;
-    float w = 1.0f;
-    if (!skip) { if (wsum < 0.0f) wsum = lamp_weight_sum(O); w = power_heuristic(mis_pdf, (wsum > 0.0f ? l.weight / wsum : 0.0f) / (HY_2PI * l.p0)); }
-    sum += l.strength * w;
-  }
-  return sum;
-}
-
 /* Cycles picks one light from a tree. At its root the lamps are one branch, suns and the map the other, where they are leaves side by side.
  * Ported from kernel/light/tree.h, light_tree_importance(): largest and smallest possible contribution. */
 float2 tree_importance(float3 N, bool through, float3 to, float cu, float3 axis, float to_, float te, float dmax, float dmin, float energy) {
@@ -263,22 +228,77 @@ float2 lamp_importance(LampRec l, float3 P, float3 N, bool through) {
   float a = max(acos(clamp(-dot(l.dir, to), -1.0f, 1.0f)) - acos(clamp(cu, -1.0f, 1.0f)), 0.0f), x = saturate((cos(a) - cos(l.p2)) * l.p1);
   return tree_importance(N, through, to, cu, l.dir, 0.0f, l.p2, dmax, dmin, e * x * x * (3.0f - 2.0f * x));
 }
-// Probability that light_tree_sample() ends at the map. through: some closure transmits light.
-float env_pick(float3 P, float3 N, bool through) {
-  float2 lo = 0; float far_ = F.env_energy, smax = F.env_energy, smin = 0; uint n = 1;
+// Probability that light_tree_sample() ends at the map (which < 0) or at a lamp. through: some closure transmits light.
+// The branch of the lamps at a place is taken for one node that holds all of them; Cycles splits larger numbers further.
+float tree_pick(int which, float3 P, float3 N, bool through) {
+  if (F.light_flags & 64u) return 1.0f / float(F.nlamp + (F.light_flags & 1u));      // no light tree: all alike
+  float2 lo = 0, own = float2(F.env_energy, 0.0f), all_ = 0; float far_ = F.env_energy, smax = F.env_energy, smin = 0; uint n = F.env_energy > 0.0f ? 1 : 0, nl = 0; bool local = false;
   for (uint i = 0; i < F.nlamp; i++) {
-    LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (!sun && F.lt_count != 1) continue;
-    float2 w = lamp_importance(l, P, N, through);
-    if (sun) { far_ += l.weight; smax += w.x; smin += w.y; n += w.x > 0.0f; } else lo = w;
+    LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (int(i) == which) local = !sun;
+  }
+  for (uint i = 0; i < F.nlamp; i++) {
+    LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (!sun && F.lt_count != 1 && !local) continue;
+    float2 w = lamp_importance(l, P, N, through); if (int(i) == which) own = w;
+    if (sun) { far_ += l.weight; smax += w.x; smin += w.y; n += w.x > 0.0f; } else { lo = w; all_ += w; nl += w.x > 0.0f; }
   }
   if (F.lt_count > 1) {   // light_tree_node_importance()
-    float3 mid = 0.5f * (F.lt_min + F.lt_max), e = F.lt_max - mid, to = mid - P; float r2 = dot(e, e), d2 = dot(to, to), d = sqrt(d2);
+    lo = 0; float3 mid = 0.5f * (F.lt_min + F.lt_max), e = F.lt_max - mid, to = mid - P; float r2 = dot(e, e), d2 = dot(to, to), d = sqrt(d2);
     if (through || dot(N, to) + dot(abs(N), abs(e)) > 0.0f) { float cu = d2 <= r2 ? -1.0f : sqrt(max(1.0f - r2 / d2, 0.0f)), m = max(0.5f * sqrt(r2), d); lo = tree_importance(N, through, to / max(d, 1e-12f), cu, F.lt_axis, F.lt_o, F.lt_e, m, m, F.lt_energy); }
   }
-  if (!(F.env_energy > 0.0f)) return 0.0f;
-  float left = 0.5f * (lo.x / (lo.x + far_) + (lo.y > 0.0f ? 1.0f : 0.5f * (lo.x > 0.0f ? 1.0f : 0.0f)));
-  return (1.0f - left) * 0.5f * (F.env_energy / smax + (smin > 0.0f ? 0.0f : 1.0f / n));
+  if (!(own.x > 0.0f)) return 0.0f;
+  float left = 0.5f * (lo.x / max(lo.x + far_, 1e-30f) + (lo.y > 0.0f || !(far_ > 0.0f) ? 1.0f : 0.5f * (lo.x > 0.0f ? 1.0f : 0.0f)));
+  if (local) return left * 0.5f * (own.x / all_.x + (all_.y > 0.0f ? own.y / all_.y : 1.0f / nl));
+  return (1.0f - left) * 0.5f * (own.x / smax + (smin > 0.0f ? own.y / smin : 1.0f / n));
 }
+float env_pick(float3 P, float3 N, bool through) { return tree_pick(-1, P, N, through); }
+/* If objects are hidden from shadow rays only, a scattered ray may be stopped where the shadow ray is not. Then the picture depends on the MIS weights,
+ * so on how Cycles picks its lights (light_flags & 16). The ray carries what tree_pick() needs, the normal it left from, in place of its endless length: a negative whole number. */
+float lamp_tag(float3 N, bool through) {
+  float2 e = N.xy / (abs(N.x) + abs(N.y) + abs(N.z)); if (N.z < 0.0f) e = (1.0f - abs(e.yx)) * float2(e.x >= 0.0f ? 1.0f : -1.0f, e.y >= 0.0f ? 1.0f : -1.0f);
+  uint2 k = uint2((e * 0.5f + 0.5f) * 2047.0f + 0.5f); return -1.0f - float(k.x | (k.y << 11) | (through ? 1u << 22 : 0u));
+}
+bool lamp_untag(float tag, out float3 N, out bool through) {
+  N = 0; through = false; if (!(tag < 0.0f) || !(F.light_flags & 16u)) return false;
+  uint k = uint(-1.0f - tag); N = oct_decode(float2(k & 2047u, (k >> 11) & 2047u) / 2047.0f * 2.0f - 1.0f); through = (k >> 22) != 0; return true;
+}
+/* What the lamps add to a ray segment, weighted against next event estimation. */
+float3 lamps_on_segment(float3 O, float3 D, float tmin, float tmax, uint vis, bool reflect_, float mis_pdf, bool skip, float tag) {
+  float3 sum = 0, N; float wsum = -1.0f; bool through; const bool cycles = lamp_untag(tag, N, through);
+  for (uint i = 0; i < F.nlamp; i++) {
+    LampRec l = lamp_get(i);
+    if (!((vis & HY_VIS_CAMERA) ? true : lamp_mis(l)) || !lamp_visible(l.flags, vis, reflect_)) continue;
+    float t; if (!lamp_intersect(l, O, D, tmin, tmax, t)) continue;
+    float3 E; float pdf; lamp_eval(l, O, D, t, E, pdf);
+    if (!(max3(E) > 0.0f)) continue;
+    if (!skip) {
+      if (cycles) pdf *= lamp_weight(l, O) > 0.0f ? tree_pick(int(i), O, N, through) : 0.0f;
+      else { if (wsum < 0.0f) wsum = lamp_weight_sum(O); pdf *= wsum > 0.0f ? lamp_weight(l, O) / wsum : 0.0f; }
+      E *= power_heuristic(mis_pdf, pdf);
+    }
+#ifdef HY_LAMP_ATTEN
+    E *= HY_LAMP_ATTEN(t);
+#endif
+    sum += E;
+  }
+  return sum;
+}
+// Sun lamps behind everything.
+float3 lamps_in_sky(float3 O, float3 D, uint vis, bool reflect_, float mis_pdf, bool skip, float tag) {
+  float3 sum = 0, N; float wsum = -1.0f; bool through; const bool cycles = lamp_untag(tag, N, through);
+  for (uint i = 0; i < F.nlamp; i++) {
+    LampRec l = lamp_get(i);
+    if (lamp_type(l) != LAMP_SUN || !(l.radius > 0.0f) || !((vis & HY_VIS_CAMERA) ? true : lamp_mis(l)) || !lamp_visible(l.flags, vis, reflect_)) continue;
+    if (2.0f * asin_p(min(0.5f * length(D + l.dir), 1.0f)) > l.radius) continue;
+    float w = 1.0f;
+    if (!skip) {
+      if (cycles) w = l.weight > 0.0f ? tree_pick(int(i), O, N, through) : 0.0f; else { if (wsum < 0.0f) wsum = lamp_weight_sum(O); w = wsum > 0.0f ? l.weight / wsum : 0.0f; }
+      w = power_heuristic(mis_pdf, w / (HY_2PI * l.p0));
+    }
+    sum += l.strength * w;
+  }
+  return sum;
+}
+
 #if HY_VOLUME
 // compute_v(): the direction from co to the segment that is closest to the axis of the light
 float3 tree_v(float3 co, float3 P, float3 D, float3 axis, float t) {
