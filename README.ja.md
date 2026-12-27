@@ -45,7 +45,7 @@ Cycles の 2048 サンプルの絵を正解としたときの誤差です（6コ
 ## ビルド
 
 ```bat
-git clone <このリポジトリ>
+git clone https://github.com/aru-taigm/hayate.git
 cd hayate
 build.bat
 ```

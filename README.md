@@ -45,7 +45,7 @@ Hayate is not better everywhere: on frames 345, 740 and 1000 its relative square
 ## Build
 
 ```bat
-git clone <this repository>
+git clone https://github.com/aru-taigm/hayate.git
 cd hayate
 build.bat
 ```
