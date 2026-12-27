@@ -97,7 +97,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds eleven small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (551 node setups against Cycles) and [export](export/README.md).
+This builds twelve small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (551 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 

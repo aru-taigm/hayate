@@ -896,7 +896,7 @@ class Mat:
         if not self.linked(n, s): return self.N()
         return self.mk('v', 'hy_safe_normalize_fallback({0}, c.N)', self.inp(n, s, 'v', None), cost=6, reads=('N',))
 
-    def tangent(self, n):
+    def closure_tangent(self, n):
         """The Tangent input of a closure, the default tangent of Cycles when unlinked."""
         if self.linked(n, 'Tangent'): return self.inp(n, 'Tangent', 'v', None)
         g = self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(None), cost=20, reads=('attr',))
@@ -906,7 +906,7 @@ class Mat:
         """Returns the roughness for the setup function and the statement text and arguments that make the closure anisotropic."""
         self.flags.add('aniso')
         al = self.mk('d', 'hy_%s_alpha({0}, {1})' % kind, rough, self.inp(n, aniso, 'f', None), cost=15)
-        return self.mk('f', 'hy_mean_rough({0})', al, cost=6), [al, self.tangent(n), axis, self.inp(n, rotation, 'f', None)]
+        return self.mk('f', 'hy_mean_rough({0})', al, cost=6), [al, self.closure_tangent(n), axis, self.inp(n, rotation, 'f', None)]
 
     def schlick_s(self, eta, rough, N):
         """ggx_gen_schlick_ior_s at the angle of the incoming ray."""

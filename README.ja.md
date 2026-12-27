@@ -97,7 +97,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-小さい場面を11個作り、Cycles と Hayate で描いて比べます。ほかに、`compiler/check`（ノードの組み合わせ 551 通りを Cycles と比較）と [export](export/README.md) のテストがあります。
+小さい場面を12個作り、Cycles と Hayate で描いて比べます。ほかに、`compiler/check`（ノードの組み合わせ 551 通りを Cycles と比較）と [export](export/README.md) のテストがあります。
 
 ## しくみ
 

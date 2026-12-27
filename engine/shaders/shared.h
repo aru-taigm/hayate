@@ -186,7 +186,7 @@ struct FrameCB {
   float sun_one_minus_cos, sun_pdf; uint env_w, env_h;    // CDF size
   uint env_tex_w, env_tex_h, frame, flags;
   float light_threshold_inv, widen_scale; uint has_semi, filter_n;
-  float hor_min, hor_max; uint nlamp, pad1;             // elevation range of the horizon strip
+  float hor_min, hor_max; uint nlamp; float env_share;  // elevation range of the horizon strip; how often Cycles samples the map when it samples the world
   float4 w2c[3];                                    // world -> camera, +Z forward, shutter centre
   float4 cam_pos;
   uint cache_buckets; float cache_p1, cache_p2, cache_q1;   // refresh probability (camera hits, later hits), cell size in pixels

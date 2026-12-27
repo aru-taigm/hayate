@@ -142,6 +142,11 @@ float3 oct_decode(float2 e) {
 }
 float2 sn2(uint v) { return max(float2(int2(v << 16, v) >> 16) / 32767.0f, -1.0f); }
 float3 load_nrm(uint corner) { return oct_decode(sn2(GEO.Load(g_mesh.nrm + corner * 4u))); }
+bool tri_flat(uint prim) { return GEO.Load(g_mesh.nrm + (prim * 3u + 1u) * 4u) == 0x80008000u; }   // not shaded smooth: the exporter marks the second corner
+float3 tri_normal_os(uint prim, float2 b) {   // interpolated, not normalised
+  uint e = prim * 3u; if (tri_flat(prim)) return load_nrm(e);
+  return load_nrm(e) * (1.0f - b.x - b.y) + load_nrm(e + 1u) * b.x + load_nrm(e + 2u) * b.y;
+}
 void tri_verts(uint base, out float3 a, out float3 b, out float3 c) {
   a = asfloat(GEO.Load3(base + g_vi.x * 12u)); b = asfloat(GEO.Load3(base + g_vi.y * 12u)); c = asfloat(GEO.Load3(base + g_vi.z * 12u));
 }
@@ -211,8 +216,7 @@ float4 hy_tangent(ShadeCtx c, uint slot) {
   return float4(oct_decode(a.xy) * w + oct_decode(b.xy) * c.bary.x + oct_decode(d.xy) * c.bary.y, a.z * w + b.z * c.bary.x + d.z * c.bary.y);
 }
 float3 hy_normal_os(ShadeCtx c) {
-  uint3 e = g_prim * 3u + uint3(0, 1, 2);
-  return load_nrm(e.x) * (1.0f - c.bary.x - c.bary.y) + load_nrm(e.y) * c.bary.x + load_nrm(e.z) * c.bary.y;
+  return tri_normal_os(g_prim, c.bary);
 }
 void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d) { tri_verts(g_mesh.pos, a, b, d); }
 float3 srgb_to_linear(float3 c) { return select(c < 0.04045f, max(c, 0.0f) * (1.0f / 12.92f), pow((c + 0.055f) * (1.0f / 1.055f), 2.4f)); }

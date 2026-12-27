@@ -362,6 +362,7 @@ class Exporter:
                 if ob.hide_viewport: ob.hide_viewport = False; n += 1
             elif ob.hide_viewport != ob.hide_render: ob.hide_viewport = ob.hide_render; n += 1
             if ob.hide_get(): ob.hide_set(False); n += 1
+            if ob.show_instancer_for_viewport != ob.show_instancer_for_render: ob.show_instancer_for_viewport = ob.show_instancer_for_render; n += 1
             for m in ob.modifiers:
                 if m.show_viewport != m.show_render: m.show_viewport = m.show_render; n += 1
                 for v, r in (('levels', 'render_levels'),):
@@ -503,6 +504,7 @@ class Exporter:
             ob = i.object; ty = ob.type
             if ty in NOT_DRAWN: continue
             inst = i.is_instance; dupli |= inst; k = ob.original.session_uid
+            if not inst and ob.parent and ob.parent.instance_type in ('VERTS', 'FACES'): dupli = True; continue      # the original of such copies is not in a render
             if inst:
                 if (ob.hide_render or i.parent.hide_render) and not hidden: continue
                 k = (k, i.parent.original.session_uid, tuple(i.persistent_id))

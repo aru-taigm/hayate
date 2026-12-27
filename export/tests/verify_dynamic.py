@@ -82,4 +82,4 @@ s = scene(); m = bpy.data.objects['still'].modifiers.new('b', 'BUILD'); m.frame_
 s = scene(); s.render.use_motion_blur = True; refused('objects that move inside the shutter', 'move inside the shutter', ['--out', OUT+'/r6', '--frames', '2-4', *base])
 s = scene(); s.render.use_motion_blur = True; [x.animation_data_clear() for x in s.objects]; [x.shape_key_clear() for x in s.objects if x.name in ('early', 'late')]; o = bpy.data.objects['moving']; [(setattr(o.location, 'z', v), o.keyframe_insert('location', frame=f)) for f, v in ((4, 0), (8, 2))]
 refused('objects that start to move inside the shutter later', "'moving'] at frame 5", ['--out', OUT+'/r8', '--frames', '1-8', *base])
-s = scene(); l = bpy.data.objects.new('l', bpy.data.lights.new('l', 'POINT')); s.collection.objects.link(l); refused('lamp', '', ['--out', OUT+'/r7', '--frames', '2', *base])
+s = scene(); s.render.film_transparent = True; refused('transparent film', 'Transparent', ['--out', OUT+'/r7', '--frames', '2', *base])

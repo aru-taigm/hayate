@@ -119,6 +119,9 @@ void Scene::load_world() {
     auto up = [&](const float *q, u32 a, u32 b, Com<ID3D12Resource> &t, u32 slot) { t = make_tex(a, b, DXGI_FORMAT_R16G16B16A16_FLOAT, mem_tex); G.put_texture(t.Get(), 0, a, b, 8, [=](u32 y, u8 *d) { const float *s = q + u64(y) * a * 3; u16 *o_ = (u16 *)d; for (u32 x = 0; x < a; x++) { alignas(16) float v[4] = {std::min(s[x * 3], 65504.f), std::min(s[x * 3 + 1], 65504.f), std::min(s[x * 3 + 2], 65504.f), 1}; _mm_storel_epi64((__m128i *)(o_ + x * 4), _mm_cvtps_ph(_mm_load_ps(v), 0)); } }); tex_srv(slot, t.Get()); };
     up(p, W, H, env_tex, H_ENV);
     if (w.has("env_horizon")) { auto &z = w["env_horizon"]; u32 a = z["w"].u(), b = z["h"].u(); up((const float *)file(z["file"].str(), 0, u64(a) * b * 12), a, b, env_hor, H_ENVHOR); cb.hor_min = z["elev_min"].f(); cb.hor_max = z["elev_max"].f(); cb.light_flags |= 4; }
+    // Cycles does not sample a world of one colour; next to a sun disc in the sky the map gets one sample in five
+    bool plain = true; for (u64 i = 3, n = u64(W) * H * 3; plain && i < n; i++) plain = fabsf(p[i] - p[i % 3]) <= 1e-5f * fabsf(p[i % 3]);
+    cb.env_share = plain || !w.get("sampled", true) ? 0.f : w.has("sun") ? .2f : 1.f;
     // importance map: mean luminance per cell times the solid angle
     std::vector<double> c(size_t(cw) * ch, 0); double tot = 0;
     parallel(ch, 4, [&](i64 a, i64 b) { for (i64 y = a; y < b; y++) for (u32 x = 0; x < cw; x++) { u32 x0 = u32(u64(x) * W / cw), x1 = std::max(x0 + 1, u32(u64(x + 1) * W / cw)), y0 = u32(u64(y) * H / ch), y1 = std::max(y0 + 1, u32(u64(y + 1) * H / ch)); double s = 0; for (u32 v = y0; v < y1; v++) for (u32 u = x0; u < x1; u++) { const float *q = p + (u64(v) * W + u) * 3; s += (double)q[0] + q[1] + q[2]; } c[y * cw + x] = s / ((x1 - x0) * (y1 - y0)) * sin(3.14159265358979 * (y + .5) / ch); } });

@@ -87,7 +87,9 @@ def picture(P, k):
         def get(k):
             s = P.st(me, k)
             if s is None: return None
-            q, dom = s; q = oct(q) if k == 'nrm' else np.c_[oct(q[:, :2]), np.sign(q[:, 2])] if k[:4] == 'tan:' else q.astype('f8')
+            q, dom = s
+            if k == 'nrm': q = q.copy(); fl = (q[1::3] == -32768).all(1); q[1::3][fl] = q[::3][fl]   # the mark of a flat triangle
+            q = oct(q) if k == 'nrm' else np.c_[oct(q[:, :2]), np.sign(q[:, 2])] if k[:4] == 'tan:' else q.astype('f8')
             if dom == 'TRI': return q[pr]
             return sum(W3[:, j:j+1]*(q[idx[pr, j]] if dom == 'POINT' else q[pr*3+j]) for j in range(3))
         rd = D[z[:, 0], z[:, 1]]; tn = nrm(np.cross(e1, e2)@NM.T); ng = np.where(((tn*rd).sum(-1) > 0)[:, None], -tn, tn); back = (tn*rd).sum(-1) > 0; no = get('nrm'); N = nrm(no@NM.T); N[back] *= -1

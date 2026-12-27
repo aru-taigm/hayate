@@ -146,6 +146,16 @@ def lamps_many():
             if i % 16 == 15: bb = nt.nodes.new('ShaderNodeBlackbody'); bb.inputs[0].default_value = 8000; nt.links.new(bb.outputs[0], em.inputs['Color'])
             else: em.inputs['Color'].default_value = (.2, 1, .8, 1)
     return [1]
+def behind():
+    """Flat faces whose bump from displacement tilts the normal far enough to see light from behind the face, and an emitter that is itself hidden."""
+    s = reset(192, 192); cam(s, (0, -40, 0), (0, 0, 0), 100)
+    for j in range(9):
+        a, b = ((-1.7, 0), (-.6, 0), (0, -.6), (0, 0), (.6, 0), (1.7, 0), (0, .6), (0, 1.7), (-1, 1))[j]; q = M(f'd{j}'); co = q.n('TexCoord').outputs['Object']
+        h = q.n('VectorMath', {0: co, 1: (-a, -b, 0)}, operation='DOT_PRODUCT').outputs['Value']; q.nt.links.new(q.n('Displacement', {'Height': h, 'Midlevel': 0., 'Scale': 1.}).outputs[0], q.out.inputs['Displacement']); q.m.displacement_method = 'BUMP'
+        obj(s, f't{j}', prim('plane', size=4.4), ((j % 3-1)*4.4, 0, (j//3-1)*4.4), (math.pi/2, 0, 0), mat=q.end(q.n('BsdfDiffuse', {'Color': (.8, .8, .8, 1)}).outputs[0]))
+    q = M('bit'); m = q.end(q.n('BsdfDiffuse', {'Color': (.5, .1, .05, 1)}).outputs[0]); e = obj(s, 'emitter', prim('plane', size=9), (0, -3, 0), (math.pi/2, 0, 0), mat=m); e.instance_type = 'VERTS'; e.show_instancer_for_render = False
+    o = obj(s, 'bit', prim('cube', size=.8), mat=m); o.parent = e
+    return [1]
 def bigfloor():
     """Two triangles of 800 m and, further right, of 8 km, slightly tilted and off the origin: rays that start on them must not hit them again."""
     s = reset(320, 160); g = M('floor'); f = g.end(g.pbr(Base_Color=(.18, .17, .16, 1), Roughness=.6).outputs[0]); cam(s, (0, -9, 2.2), (0, 0, .7), 24)
@@ -212,7 +222,7 @@ def nodes_bump():
     em.modifiers.new('p', 'PARTICLE_SYSTEM'); ps = em.particle_systems[0].settings; ps.count = 16; ps.frame_start = ps.frame_end = 1; ps.lifetime = 100; ps.emit_from = 'VERT'; ps.use_emit_random = False
     ps.physics_type = 'NO'; ps.render_type = 'OBJECT'; ps.instance_object = bit; ps.particle_size = .16; em.show_instancer_for_render = em.show_instancer_for_viewport = False
     return [2]
-S = dict(nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+S = dict(behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
