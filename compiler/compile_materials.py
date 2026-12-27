@@ -705,6 +705,10 @@ class Mat:
                     N, r, col = self.norm(n), i('Roughness', 'f'), i('Color', 'v')
                     if self.isv(r, 0): body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('DIFFUSE'), (self.mul(col, w), N))]
                     else: body = [Stmt('hy_setup_oren_nayar(s.cl[%d], c, {0}, {1}, {2}, {3});' % self.new_slot('OREN_NAYAR'), (self.mul(col, w), N, r, col), 40)]
+            elif t == 'BSDF_METALLIC':
+                if not self.zero_in(n, 'Thin Film Thickness'): self.bad(n, 'Thin Film Thickness is not 0')
+                if p['distribution'] not in ('GGX', 'MULTI_GGX', 'BECKMANN'): self.bad(n, f'distribution {p["distribution"]}')
+                if what == 'surface': body = self.metallic(n, p, w)
             elif t == 'BSDF_SHEEN':
                 if p['distribution'] != 'MICROFIBER': self.bad(n, f'distribution {p["distribution"]}')
                 if what == 'surface':
@@ -713,12 +717,12 @@ class Mat:
             elif t == 'BSDF_TRANSLUCENT':
                 if what == 'surface': body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('TRANSLUCENT'), (self.mul(i('Color', 'v'), w), self.validN(self.norm(n))))]
             elif t in ('BSDF_GLOSSY', 'BSDF_ANISOTROPIC'):
-                if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
+                if p['distribution'] not in ('GGX', 'MULTI_GGX', 'BECKMANN'): self.bad(n, f'distribution {p["distribution"]}')
                 if what == 'surface':
                     col = i('Color', 'v')
                     wcol = self.mul(col, w)
                     N, rough, more, aniso = self.validN(self.norm(n)), self.sat(i('Roughness', 'f')), '', []
-                    k = self.new_slot('GGX_PLAIN')
+                    k = self.new_slot('GGX_PLAIN' + ('_BECKMANN' if p['distribution'] == 'BECKMANN' else ''))
                     if not self.zero_in(n, 'Anisotropy'):
                         rough, aniso = self.anisotropy(n, 'glossy', rough, 'Anisotropy', 'Rotation', N)
                         more = '\n  hy_set_aniso(s.cl[%d], {4}, {5}, {6}, {7});' % k
@@ -789,6 +793,18 @@ class Mat:
         return self.mk('v', 'hy_under_coat(c, {0}, {1}, {2}, {3}, {4}, {5}, {6})', lw, coat, rough, eta, al, tint, N, cost=90, reads=('Ng', 'I'))
 
     def validN(self, N): return self.mk('v', 'hy_maybe_valid_N(c, {0})', N, cost=30, reads=('Ng', 'I'))
+
+    def metallic(self, n, p, w):
+        i = lambda k, ty: self.inp(n, k, ty, None)
+        conductor = p['fresnel_type'] == 'PHYSICAL_CONDUCTOR'
+        k = self.new_slot(('GGX_CONDUCTOR' if conductor else 'GGX_F82') + ('_BECKMANN' if p['distribution'] == 'BECKMANN' else ''))
+        a, b = (self.maxv(i('IOR', 'v'), 0), self.maxv(i('Extinction', 'v'), 0)) if conductor else (self.sat(i('Base Color', 'v')), self.sat(i('Edge Tint', 'v')))
+        N, rough, more, aniso = self.norm(n), self.sat(i('Roughness', 'f')), '', []
+        if not self.zero_in(n, 'Anisotropy'):
+            rough, aniso = self.anisotropy(n, 'aniso', rough, 'Anisotropy', 'Rotation', N)
+            more = '\n  hy_set_aniso(s.cl[%d], {5}, {6}, {7}, {8});' % k
+        text = 'if (hy_reflective_caustics(c)) {{\n  hy_setup_%s(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);%s\n}}'
+        return [Stmt(text % ('conductor' if conductor else 'f82', k, str(p['distribution'] == 'MULTI_GGX').lower(), more), (self.splat(w), self.validN(N), rough, a, b, *aniso), 90)]
 
     def principled(self, n, p, w, what, tr, em):
         for k in ('Subsurface Weight', 'Transmission Weight', 'Thin Film Thickness'):

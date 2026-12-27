@@ -83,6 +83,16 @@ case('aniso metal', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=1., 
 case('aniso metal rotated', lambda b: PR(b, Base_Color=base, Roughness=.35, Metallic=1., Anisotropic=1., Anisotropic_Rotation=.2, Specular_Tint=(.9, .3, .6, 1)))
 case('aniso dielectric coat', lambda b: PR(b, Base_Color=base, Roughness=.3, Anisotropic=.9, Anisotropic_Rotation=.35, Coat_Weight=.5, Coat_Roughness=.3))
 case('aniso linked tangent', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=.6, Anisotropic=b.xyz(0), Anisotropic_Rotation=b.xyz(1), Tangent=b.o(b.n('ShaderNodeVectorMath', {0: b.P(1), 1: (0, 0, 1)}, operation='CROSS_PRODUCT'))))
+MT = lambda b, f, d='MULTI_GGX', **k: b.o(b.n('ShaderNodeBsdfMetallic', k, fresnel_type=f, distribution=d))
+for f in ('F82', 'PHYSICAL_CONDUCTOR'):
+    q = dict({'Base Color': base, 'Edge Tint': (.9, .6, .4, 1)}) if f == 'F82' else dict(IOR=(.3, .9, 1.4), Extinction=(3.0, 2.4, 1.9))
+    for r in (.2, .6):
+        case(f'metallic {f} {r}', lambda b, f=f, q=q, r=r: MT(b, f, Roughness=r, **q))
+    case(f'metallic {f} aniso', lambda b, f=f, q=q: MT(b, f, Roughness=.4, Anisotropy=.7, Rotation=.15, **q))
+    case(f'metallic {f} beckmann bump', lambda b, f=f, q=q: MT(b, f, 'BECKMANN', Roughness=.45, Normal=nz(b, .3), **q))
+for r in (.15, .5, .9):
+    case(f'metallic glossy beckmann {r}', lambda b, r=r: GL(b, 'BECKMANN', Roughness=r))
+case('metallic glossy beckmann aniso', lambda b: GL(b, 'BECKMANN', Roughness=.5, Anisotropy=.6))
 if os.environ.get('BSDF_TEST'): C = [c for c in C if os.environ['BSDF_TEST'] in c[0]]
 
 s, ob, cam = scene(); ob.scale = (1, 1, 1); vl = s.view_layers[0]; vl.cycles.denoising_store_passes = True; s.cycles.light_sampling_threshold = 0; s.cycles.caustics_reflective = True; s.cycles.blur_glossy = 0.; s.cycles.sample_clamp_indirect = 0

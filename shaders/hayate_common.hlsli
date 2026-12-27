@@ -53,6 +53,12 @@
 #define HY_CL_GGX          5u  /* GGX reflection, generalized Schlick with exponent < 0 (Principled specular) */
 #define HY_CL_GGX_F82      6u  /* GGX reflection, F82 tint (Principled metallic, Metallic BSDF) */
 #define HY_CL_GGX_PLAIN    7u  /* GGX reflection, no Fresnel (Glossy BSDF) */
+#define HY_CL_GGX_CONDUCTOR 8u /* GGX reflection, complex IOR (Metallic BSDF, physical conductor) */
+/* The microfacet types above with the Beckmann distribution instead of GGX. */
+#define HY_CL_BECKMANN     16u
+#define HY_CL_GGX_F82_BECKMANN       (HY_CL_GGX_F82 | HY_CL_BECKMANN)
+#define HY_CL_GGX_PLAIN_BECKMANN     (HY_CL_GGX_PLAIN | HY_CL_BECKMANN)
+#define HY_CL_GGX_CONDUCTOR_BECKMANN (HY_CL_GGX_CONDUCTOR | HY_CL_BECKMANN)
 
 /* ---- Per material settings -------------------------------------------- */
 /* The generated material file defines these before including closures.hlsli:

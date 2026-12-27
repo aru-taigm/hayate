@@ -23,7 +23,9 @@
 static const uint hy_cl_types[HY_MAX_CLOSURES] = {HY_CL_TYPES};
 #endif
 
-bool hy_cl_is_ggx(uint type) { return type >= HY_CL_GGX; }
+bool hy_cl_is_ggx(uint type) { return type >= HY_CL_GGX; } /* any microfacet lobe */
+bool hy_cl_is_beckmann(uint type) { return (type & HY_CL_BECKMANN) != 0u; }
+uint hy_cl_base(uint type) { return type & (HY_CL_BECKMANN - 1u); }
 /* Sheen lies in this range, as in Cycles (bump shadowing, lamp visibility). */
 bool hy_cl_is_diffuse(uint type) { return type >= HY_CL_DIFFUSE && type <= HY_CL_TRANSLUCENT; }
 
@@ -312,7 +314,17 @@ float hy_ggx_lambda(float alpha2, float cos_N)
 {
   return 0.5f * (sqrt(1.0f + alpha2 * max(1.0f / hy_sqr(cos_N) - 1.0f, 0.0f)) - 1.0f);
 }
-float hy_ggx_lambda_tan(float sqr_alpha_tan_n) { return 0.5f * (sqrt(1.0f + sqr_alpha_tan_n) - 1.0f); }
+float hy_microfacet_lambda(uint type, float sqr_alpha_tan_n)
+{
+  if (!hy_cl_is_beckmann(type)) {
+    return 0.5f * (sqrt(1.0f + sqr_alpha_tan_n) - 1.0f);
+  }
+  if (sqr_alpha_tan_n < 0.39f) {
+    return 0.0f;
+  }
+  const float a = rsqrt(sqr_alpha_tan_n);
+  return ((0.396f * a - 1.259f) * a + 1.0f) / ((2.181f * a + 3.535f) * a);
+}
 float hy_ggx_D(float alpha2, float cos_NH)
 {
   const float c2 = min(hy_sqr(cos_NH), 1.0f);
@@ -344,8 +356,25 @@ float hy_cl_alpha2(Closure cl)
 float hy_cl_rough(Closure cl) { return sqrt(hy_cl_is_aniso(cl) ? sqrt(hy_cl_alpha2(cl)) : cl.alpha); }
 bool hy_ggx_is_specular(float alpha2) { return alpha2 <= 2e-10f; }
 
+/* fresnel_conductor(): unpolarized reflectance of a complex IOR n + ik, one channel per component. */
+float3 hy_fresnel_conductor(float cosi, float3 n, float3 k)
+{
+  const float3 two_nk = 2.0f * n * k;
+  const float3 t1 = n * n - k * k - (1.0f - cosi * cosi);
+  const float3 t2 = sqrt(t1 * t1 + two_nk * two_nk);
+  const float3 u2 = max(0.5f * (t2 + t1), 0.0f), v2 = max(0.5f * (t2 - t1), 0.0f);
+  const float3 u = sqrt(u2), v = sqrt(v2);
+  const float3 s0 = (cosi - u) * (cosi - u) + v2, s1 = (cosi + u) * (cosi + u) + v2;
+  const float3 t3 = (n * n - k * k) * cosi, t4 = two_nk * cosi;
+  const float3 p0 = (t3 - u) * (t3 - u) + (t4 - v) * (t4 - v), p1 = (t3 + u) * (t3 + u) + (t4 + v) * (t4 + v);
+  return 0.5f * (hy_safe_divide_color(s0, s1) + hy_safe_divide_color(p0, p1));
+}
 float3 hy_microfacet_fresnel(uint type, Closure cl, float cos_theta)
 {
+  type = hy_cl_base(type);
+  if (type == HY_CL_GGX_CONDUCTOR) {
+    return hy_fresnel_conductor(cos_theta, cl.f0, cl.fb);
+  }
   if (type == HY_CL_GGX) {
     const float F0 = hy_F0_from_ior(cl.ior);
     const float s = saturate((hy_fresnel_dielectric(cos_theta, cl.ior) - F0) / (1.0f - F0));
@@ -393,16 +422,113 @@ void hy_microfacet_terms(uint type, Closure cl, float3 H, float3 I, float3 O, fl
     hy_microfacet_frame(cl, X, Y);
     const float2 a = hy_cl_alpha(cl);
     const float3 h = float3(dot(X, H) / a.x, dot(Y, H) / a.y, cos_NH);
-    D = HY_1_PI / (a.x * a.y * hy_sqr(dot(h, h)));
-    lambdaI = hy_ggx_lambda_tan(hy_sqr(a.x * dot(X, I)) / hy_sqr(cos_NI) + hy_sqr(a.y * dot(Y, I)) / hy_sqr(cos_NI));
-    lambdaO = hy_ggx_lambda_tan(hy_sqr(a.x * dot(X, O)) / hy_sqr(cos_NO) + hy_sqr(a.y * dot(Y, O)) / hy_sqr(cos_NO));
+    D = hy_cl_is_beckmann(type) ? exp(-(hy_sqr(h.x) + hy_sqr(h.y)) / hy_sqr(h.z)) / (HY_PI * a.x * a.y * hy_sqr(hy_sqr(h.z))) :
+                                  HY_1_PI / (a.x * a.y * hy_sqr(dot(h, h)));
+    lambdaI = hy_microfacet_lambda(type, (hy_sqr(a.x * dot(X, I)) + hy_sqr(a.y * dot(Y, I))) / hy_sqr(cos_NI));
+    lambdaO = hy_microfacet_lambda(type, (hy_sqr(a.x * dot(X, O)) + hy_sqr(a.y * dot(Y, O))) / hy_sqr(cos_NO));
     return;
   }
 #endif
   const float alpha2 = cl.alpha * cl.alpha;
+  if (hy_cl_is_beckmann(type)) {
+    const float c2 = min(hy_sqr(cos_NH), 1.0f);
+    D = 1.0f / (exp((1.0f - c2) / (c2 * alpha2)) * HY_PI * alpha2 * hy_sqr(c2));
+    lambdaI = hy_microfacet_lambda(type, alpha2 * max(1.0f / hy_sqr(cos_NI) - 1.0f, 0.0f));
+    lambdaO = hy_microfacet_lambda(type, alpha2 * max(1.0f / hy_sqr(cos_NO) - 1.0f, 0.0f));
+    return;
+  }
   D = hy_ggx_D(alpha2, cos_NH);
   lambdaI = hy_ggx_lambda(alpha2, cos_NI);
   lambdaO = hy_ggx_lambda(alpha2, cos_NO);
+}
+
+/* microfacet_beckmann_sample_vndf() with fast_erff() and fast_ierff() of util/math_fast.h. */
+float hy_erf(float x)
+{
+  const float a = abs(x);
+  if (a >= 12.3f) {
+    return sign(x);
+  }
+  float r = 1.0f + a * (0.0705230784f + a * (0.0422820123f + a * (0.0092705272f + a * (0.0001520143f + a * (0.0002765672f + a * 0.0000430638f)))));
+  r *= r;
+  r *= r;
+  r *= r;
+  r *= r;
+  return (x < 0.0f) ? -(1.0f - 1.0f / r) : 1.0f - 1.0f / r;
+}
+float hy_ierf(float x)
+{
+  const float a = min(abs(x), 0.99999994f);
+  float w = -log((1.0f - a) * (1.0f + a));
+  float p;
+  if (w < 5.0f) {
+    w -= 2.5f;
+    p = 2.81022636e-08f;
+    p = p * w + 3.43273939e-07f;
+    p = p * w - 3.5233877e-06f;
+    p = p * w - 4.39150654e-06f;
+    p = p * w + 0.00021858087f;
+    p = p * w - 0.00125372503f;
+    p = p * w - 0.00417768164f;
+    p = p * w + 0.246640727f;
+    p = p * w + 1.50140941f;
+  }
+  else {
+    w = sqrt(w) - 3.0f;
+    p = -0.000200214257f;
+    p = p * w + 0.000100950558f;
+    p = p * w + 0.00134934322f;
+    p = p * w - 0.00367342844f;
+    p = p * w + 0.00573950773f;
+    p = p * w - 0.0076224613f;
+    p = p * w + 0.00943887047f;
+    p = p * w + 1.00167406f;
+    p = p * w + 2.83297682f;
+  }
+  return p * x;
+}
+float3 hy_beckmann_sample_vndf(float3 wi, float2 alpha, float2 u)
+{
+  const float3 wi_ = normalize(float3(alpha.x * wi.x, alpha.y * wi.y, wi.z));
+  float2 slope;
+  float2 phi_i = float2(1.0f, 0.0f);
+  if (wi_.z >= 0.99999f) {
+    float s, co;
+    sincos(HY_2PI * u.y, s, co);
+    slope = sqrt(-log(max(u.x, 1e-20f))) * float2(co, s);
+  }
+  else {
+    const float cos_i = wi_.z;
+    const float sin_i = sqrt(max(1.0f - cos_i * cos_i, 0.0f));
+    const float tan_i = sin_i / cos_i;
+    const float cot_i = 1.0f / tan_i;
+    const float erf_a = hy_erf(cot_i);
+    const float exp_a2 = exp(-cot_i * cot_i);
+    phi_i = wi_.xy / sin_i;
+    const float K = tan_i * 0.56418958354f;
+    const float y_approx = u.x * (1.0f + erf_a + K * (1.0f - erf_a * erf_a));
+    const float y_exact = u.x * (1.0f + erf_a + K * exp_a2);
+    const float b = (K > 0.0f) ? (0.5f - sqrt(K * (K - y_approx + 1.0f) + 0.25f)) / K : y_approx - 1.0f;
+    float inv_erf = hy_ierf(b);
+    float2 begin = float2(-1.0f, -y_exact);
+    float2 end = float2(erf_a, 1.0f + erf_a + K * exp_a2 - y_exact);
+    float2 cur = float2(b, 1.0f + b + K * exp(-hy_sqr(inv_erf)) - y_exact);
+    for (int it = 0; it < 3 && abs(cur.y) > 1e-6f; it++) {
+      if (sign(begin.y) == sign(cur.y)) {
+        begin = cur;
+      }
+      else {
+        end.x = cur.x;
+      }
+      const float newton = cur.x - cur.y / (1.0f - inv_erf * tan_i);
+      cur.x = (newton >= begin.x && newton <= end.x) ? newton : 0.5f * (begin.x + end.x);
+      inv_erf = hy_ierf(cur.x);
+      cur.y = 1.0f + cur.x + K * exp(-hy_sqr(inv_erf)) - y_exact;
+    }
+    slope = float2(inv_erf, hy_ierf(2.0f * u.y - 1.0f));
+  }
+  slope = float2(phi_i.x * slope.x - phi_i.y * slope.y, phi_i.y * slope.x + phi_i.x * slope.y) * alpha;
+  return normalize(float3(-slope.x, -slope.y, 1.0f));
 }
 
 /* ---- Closure setup (svm/closure.h) -------------------------------------------------------------- */
@@ -487,6 +613,25 @@ float hy_principled_eta(float ior, float level)
   }
   const float eta = hy_ior_from_F0(hy_principled_f0(ior, level));
   return (ior < 1.0f) ? 1.0f / eta : eta;
+}
+/* Metallic BSDF, physical conductor. */
+void hy_setup_conductor(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float3 n, float3 k, bool multi)
+{
+  if (hy_bsdf_alloc(cl, weight)) {
+    cl.N = N;
+    cl.alpha = rough * rough;
+    cl.f0 = n;
+    cl.fb = k;
+    cl.sample_weight *= hy_average(hy_fresnel_conductor(dot(c.I, N), n, k));
+    if (multi) {
+      /* Fss from the F82 model fitted to the values at 0 and 82 degrees. */
+      const float3 F0 = hy_fresnel_conductor(1.0f, n, k);
+      const float f = 6.0f / 7.0f;
+      const float f5 = (f * f) * (f * f) * f;
+      const float3 B = (7.0f / (f5 * f)) * (hy_mix(F0, (float3)1.0f, f5) - hy_fresnel_conductor(1.0f / 7.0f, n, k));
+      hy_ggx_preserve_energy(cl, c.I, rough, saturate(hy_mix(F0, (float3)1.0f, 1.0f / 21.0f) - B * (1.0f / 126.0f)));
+    }
+  }
 }
 /* Glossy BSDF. color: already multiplied into the weight, only used for the energy term. */
 void hy_setup_glossy(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float3 color, bool multi)
@@ -819,7 +964,8 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       if (!singular) {
         float3 X, Y;
         hy_microfacet_frame(cl, X, Y);
-        local_H = hy_ggx_sample_vndf(float3(dot(X, c.I), dot(Y, c.I), cos_NI), hy_cl_alpha(cl), u.xy);
+        const float3 local_I = float3(dot(X, c.I), dot(Y, c.I), cos_NI);
+        local_H = hy_cl_is_beckmann(type) ? hy_beckmann_sample_vndf(local_I, hy_cl_alpha(cl), u.xy) : hy_ggx_sample_vndf(local_I, hy_cl_alpha(cl), u.xy);
         H = local_H.x * X + local_H.y * Y + local_H.z * cl.N;
       }
       const float cos_HI = dot(H, c.I);
@@ -918,7 +1064,10 @@ float3 hy_closure_albedo(uint type, Closure cl, ShadeCtx c)
     return hy_mix(cl.f0, (float3)1.0f, HY_SCHLICK_ALBEDO(hy_cl_rough(cl), dot(c.I, cl.N), cl.ior));
   }
 #endif
-  if (type == HY_CL_GGX_F82) {
+  if (hy_cl_base(type) == HY_CL_GGX_CONDUCTOR) {
+    return hy_fresnel_conductor(dot(c.I, cl.N), cl.f0, cl.fb);
+  }
+  if (hy_cl_base(type) == HY_CL_GGX_F82) {
     return hy_mix(cl.f0, (float3)1.0f, hy_schlick_s_f82(hy_cl_rough(cl), dot(c.I, cl.N)));
   }
   return (float3)1.0f;
