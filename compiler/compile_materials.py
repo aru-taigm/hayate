@@ -713,12 +713,17 @@ class Mat:
             elif t == 'BSDF_TRANSLUCENT':
                 if what == 'surface': body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('TRANSLUCENT'), (self.mul(i('Color', 'v'), w), self.validN(self.norm(n))))]
             elif t in ('BSDF_GLOSSY', 'BSDF_ANISOTROPIC'):
-                if not self.zero_in(n, 'Anisotropy'): self.bad(n, 'Anisotropy')
                 if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
                 if what == 'surface':
                     col = i('Color', 'v')
-                    body = [Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_glossy(s.cl[%d], c, {0}, {1}, {2}, {3}, %s);\n}}' % (self.new_slot('GGX_PLAIN'), str(p['distribution'] == 'MULTI_GGX').lower()),
-                                 (self.mul(col, w), self.validN(self.norm(n)), self.sat(i('Roughness', 'f')), col), 60)]
+                    wcol = self.mul(col, w)
+                    N, rough, more, aniso = self.validN(self.norm(n)), self.sat(i('Roughness', 'f')), '', []
+                    k = self.new_slot('GGX_PLAIN')
+                    if not self.zero_in(n, 'Anisotropy'):
+                        rough, aniso = self.anisotropy(n, 'glossy', rough, 'Anisotropy', 'Rotation', N)
+                        more = '\n  hy_set_aniso(s.cl[%d], {4}, {5}, {6}, {7});' % k
+                    body = [Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_glossy(s.cl[%d], c, {0}, {1}, {2}, {3}, %s);%s\n}}' % (k, str(p['distribution'] == 'MULTI_GGX').lower(), more),
+                                 (wcol, N, rough, col, *aniso), 60)]
             elif t == 'BSDF_PRINCIPLED':
                 tr, em, body = self.principled(n, p, w, what, tr, em)
             else: self.bad(n, 'shader node is not supported')
@@ -737,6 +742,18 @@ class Mat:
     def norm(self, n, s='Normal'):
         if not self.linked(n, s): return self.N()
         return self.mk('v', 'hy_safe_normalize_fallback({0}, c.N)', self.inp(n, s, 'v', None), cost=6, reads=('N',))
+
+    def tangent(self, n):
+        """The Tangent input of a closure, the default tangent of Cycles when unlinked."""
+        if self.linked(n, 'Tangent'): return self.inp(n, 'Tangent', 'v', None)
+        g = self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(None), cost=20, reads=('attr',))
+        return self.mk('v', 'hy_default_tangent(c, {0})', g, cost=40, reads=('N',))
+
+    def anisotropy(self, n, kind, rough, aniso, rotation, axis):
+        """Returns the roughness for the setup function and the statement text and arguments that make the closure anisotropic."""
+        self.flags.add('aniso')
+        al = self.mk('d', 'hy_%s_alpha({0}, {1})' % kind, rough, self.inp(n, aniso, 'f', None), cost=15)
+        return self.mk('f', 'hy_mean_rough({0})', al, cost=6), [al, self.tangent(n), axis, self.inp(n, rotation, 'f', None)]
 
     def schlick_s(self, eta, rough, N):
         """ggx_gen_schlick_ior_s at the angle of the incoming ray."""
@@ -774,7 +791,7 @@ class Mat:
     def validN(self, N): return self.mk('v', 'hy_maybe_valid_N(c, {0})', N, cost=30, reads=('Ng', 'I'))
 
     def principled(self, n, p, w, what, tr, em):
-        for k in ('Subsurface Weight', 'Transmission Weight', 'Anisotropic', 'Thin Film Thickness'):
+        for k in ('Subsurface Weight', 'Transmission Weight', 'Thin Film Thickness'):
             if not self.zero_in(n, k): self.bad(n, f'{k} is not 0')
         if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
         i = lambda k, ty: self.inp(n, k, ty, None)
@@ -796,9 +813,15 @@ class Mat:
         tint, level, ior = self.maxv(i('Specular Tint', 'v'), 0), self.maxv(i('Specular IOR Level', 'f'), 0), self.maxv(i('IOR', 'f'), 1e-5)
         N = self.norm(n)
         VN = self.validN(N)
+        aniso = []
+        if not self.zero_in(n, 'Anisotropic'):
+            rough, aniso = self.anisotropy(n, 'aniso', rough, 'Anisotropic', 'Anisotropic Rotation', N)
+        def set_aniso(k, first):
+            return '  hy_set_aniso(s.cl[%d], {%d}, {%d}, {%d}, {%d});\n' % (k, *range(first, first + 4)) if aniso else ''
         if not (metal.v is not None and metal.v <= 1e-5):
-            s = Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_f82(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);\n}}' % (self.new_slot('GGX_F82'), multi),
-                     (self.splat(self.mul(metal, lw)), VN, rough, self.minv(base, 1), self.minv(tint, 1)), 90)
+            k = self.new_slot('GGX_F82')
+            s = Stmt('if (hy_reflective_caustics(c)) {{\n  hy_setup_f82(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, %s);\n%s}}' % (k, multi, set_aniso(k, 5)),
+                     (self.splat(self.mul(metal, lw)), VN, rough, self.minv(base, 1), self.minv(tint, 1), *aniso), 90)
             body.append(s if metal.v is not None else Stmt(cond=self.mk('b', '({0} > 1e-5f)', metal), body=[s]))
             lw, w = self.mul(lw, self.om(metal)) if lw is not w else None, self.mul(w, self.om(metal))
             if lw is None: lw = w
@@ -812,8 +835,9 @@ class Mat:
             else:
                 if float(eta.v) not in self.etas: self.etas.append(float(eta.v))
                 sl = '$S%d({4}, dot(c.I, {3}))' % self.etas.index(float(eta.v))
-            txt += 'if (%shy_reflective_caustics(c)) {{\n  rem = hy_setup_schlick(s.cl[%d], c, rem, {3}, {4}, {5}, {6}, %s, %s);\n}}\n' % ('' if eta.v is not None else '{5} != 1.0f && ', self.new_slot('GGX'), sl, multi)
-            a += [VN, rough, eta, self.splat(self.mul(tint, f0))]
+            k = self.new_slot('GGX')
+            txt += 'if (%shy_reflective_caustics(c)) {{\n  rem = hy_setup_schlick(s.cl[%d], c, rem, {3}, {4}, {5}, {6}, %s, %s);\n%s}}\n' % ('' if eta.v is not None else '{5} != 1.0f && ', k, sl, multi, set_aniso(k, 7))
+            a += [VN, rough, eta, self.splat(self.mul(tint, f0)), *aniso]
         k = len(a)
         if dr.v is not None and dr.v < 1e-5: txt += 'hy_setup_diffuse(s.cl[%d], {2} * rem, {1});\n}}' % self.new_slot('DIFFUSE')
         else:
@@ -1022,6 +1046,7 @@ def compile_one(index, name, tree, opt):
     etas = [e for e in m.etas if e is not None]
     if None in m.etas: d.append('#define HY_NEED_SCHLICK_IOR_3D')
     if 'sheen' in m.flags: d.append('#define HY_SHEEN')
+    if 'aniso' in m.flags: d.append('#define HY_ANISOTROPIC')
     if m.etas:
         if etas:
             d.append('#define HY_SCHLICK_DECL ' + ' '.join('static const float hy_schlick_t%d[256] = {%s}; HY_SCHLICK_SLICE(hy_schlick_c%d, hy_schlick_t%d)' % (

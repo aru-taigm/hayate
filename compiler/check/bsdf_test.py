@@ -87,7 +87,10 @@ def main():
         if '--only' in sys.argv and not any(a in c['name'] for a in sys.argv[sys.argv.index('--only') + 1].split(',')): continue
         V = np.load(os.path.join(d, 'c%02d.npy' % k)); m = V.shape[1]; K = np.zeros((32, 4), F); K[0:3, :3] = K[3:6, :3] = K[6:9, :3] = np.eye(3); L = np.array(c['sun'], F); K[11] = [*L, J['sun_strength']]; K[12, 0] = np.array([n], 'u4').view(F)[0]
         R = np.zeros((m, 38, 4), F); R[:, 0, :3], R[:, 0, 3], R[:, 1, :3], R[:, 2, :3], R[:, 3, :3] = V[0], J['dP'], V[1], V[2], V[3]
-        np.concatenate([K.ravel(), R.ravel()]).tofile(os.path.join(d, 'rec.bin')); src, meta = cm.compile_one(k, c['name'], c['tree'], opt)[:2]; fn = os.path.join(d, 'c%02d' % k)
+        src, meta = cm.compile_one(k, c['name'], c['tree'], opt)[:2]; fn = os.path.join(d, 'c%02d' % k)
+        if meta['attrs'] == ['attr:generated'] and not c['sheet']:        # the ball has radius 1: generated = object position / 2 + .5
+            o2 = np.array(c['w2o'], F); K[3:6] = o2; R[:, 12:15, :3] = (V[0] @ o2[:, :3].T + o2[:, 3])[:, None] * .5 + .5
+        np.concatenate([K.ravel(), R.ravel()]).tofile(os.path.join(d, 'rec.bin'))
         open(fn + '.hlsl', 'w', newline='\n').write(src); dxc(os.path.join(d, 'main.hlsl'), fn + '.dxil', ['HY_MATERIAL_FILE="c%02d.hlsl"' % k])
         run(fn + '.dxil', fn + '.out', m * 120, m, [os.path.join(d, 'rec.bin'), os.path.join(d, 'img.bin')], warp)
         o = np.fromfile(fn + '.out', F).reshape(m, 10, 3).astype(float); lit = np.ones(m, bool) if c['sheet'] else (V[2] @ L > .08) | (V[2] @ L < -.08) & (np.abs(V[5]).sum(1) > 0); e = np.abs(o[:, 0] - V[5])[lit].max(1); ea, en = np.abs(o[:, 1] - V[6]).max(), np.abs(o[:, 2] - V[7]).max()

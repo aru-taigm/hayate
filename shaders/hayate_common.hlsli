@@ -102,6 +102,10 @@ struct Closure {
   float energy_scale;   /* multi-scatter GGX compensation */
   float3 f0;            /* GGX: F0; Oren-Nayar: multiscatter term */
   float3 fb;            /* F82: B term; Oren-Nayar: (a, b, -) */
+#ifdef HY_ANISOTROPIC
+  float3 T;             /* GGX: tangent, any length */
+  float alpha_y;        /* GGX: across the tangent; 0 = isotropic */
+#endif
 };
 
 struct Surface {

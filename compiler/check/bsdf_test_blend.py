@@ -75,6 +75,14 @@ case('sheen metal tint', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic
 case('sheen under coat emission', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1., Sheen_Roughness=.3, Coat_Weight=.6, Coat_Normal=nz(b, .3), **E))
 case('sheen emission bump', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=1., Normal=nz(b, .3), **E))
 case('sheen textured', lambda b: PR(b, Base_Color=base, Roughness=.5, Sheen_Weight=b.xyz(0), Sheen_Roughness=b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(2)}), 'Fac'), Sheen_Tint=b.rgb(1), **E))
+GL = lambda b, d='MULTI_GGX', **k: b.o(b.n('ShaderNodeBsdfAnisotropic', dict({'Color': base}, **k), distribution=d))
+for r, a in ((.3, .8), (.6, -.6), (.9, .9)):
+    case(f'aniso glossy {r} {a}', lambda b, r=r, a=a: GL(b, Roughness=r, Anisotropy=a, Rotation=.1))
+case('aniso glossy ggx bump', lambda b: GL(b, 'GGX', Roughness=.4, Anisotropy=.7, Normal=nz(b, .3)))
+case('aniso metal', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=1., Anisotropic=.8))
+case('aniso metal rotated', lambda b: PR(b, Base_Color=base, Roughness=.35, Metallic=1., Anisotropic=1., Anisotropic_Rotation=.2, Specular_Tint=(.9, .3, .6, 1)))
+case('aniso dielectric coat', lambda b: PR(b, Base_Color=base, Roughness=.3, Anisotropic=.9, Anisotropic_Rotation=.35, Coat_Weight=.5, Coat_Roughness=.3))
+case('aniso linked tangent', lambda b: PR(b, Base_Color=base, Roughness=.4, Metallic=.6, Anisotropic=b.xyz(0), Anisotropic_Rotation=b.xyz(1), Tangent=b.o(b.n('ShaderNodeVectorMath', {0: b.P(1), 1: (0, 0, 1)}, operation='CROSS_PRODUCT'))))
 if os.environ.get('BSDF_TEST'): C = [c for c in C if os.environ['BSDF_TEST'] in c[0]]
 
 s, ob, cam = scene(); ob.scale = (1, 1, 1); vl = s.view_layers[0]; vl.cycles.denoising_store_passes = True; s.cycles.light_sampling_threshold = 0; s.cycles.caustics_reflective = True; s.cycles.blur_glossy = 0.; s.cycles.sample_clamp_indirect = 0
@@ -116,5 +124,5 @@ for k, (name, f, flip) in enumerate(C):
     V = [rgb(D, 'a%03d' % i) for i in range(len(BASE))]; V += [rgb(D, 'Combined'), rgb(D, 'Denoising Albedo'), rgb(D, 'Denoising Normal', 'XYZ') @ np.array(cam.matrix_world.to_3x3() @ __import__('mathutils').Matrix.Diagonal((1, 1, -1))).T, rgb(D, 'Denoising Specular Albedo'), np.repeat(D['ViewLayer.Denoising Roughness.X'][..., None], 3, -1)]; mask = np.abs(V[2]).sum(-1) > .5
     sun.hide_render = True; bg.inputs[1].default_value = 1; s.cycles.max_bounces = 1; D = render(name, SPP); V += [rgb(D, 'Combined'), np.repeat(D['ViewLayer.Combined.A'][..., None], 3, -1)]
     ob = o_
-    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, sun=(L if flip != 'back' else Lb).tolist())); print('case', k, name, flush=True)
+    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, w2o=np.linalg.inv(np.array(ob.matrix_world))[:3].tolist(), sun=(L if flip != 'back' else Lb).tolist())); print('case', k, name, flush=True)
 json.dump(dict(cases=info, sun=L.tolist(), sun_strength=2.0, dP=cam.data.ortho_scale / RES, spp=SPP), open(os.path.join(OUT, 'cases.json'), 'w')); os.remove(os.path.join(OUT, 'tmp.exr')); print('DONE', flush=True)

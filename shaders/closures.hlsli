@@ -222,6 +222,10 @@ void hy_closure_init(out Closure cl)
   cl.energy_scale = 1.0f;
   cl.f0 = 0.0f;
   cl.fb = 0.0f;
+#ifdef HY_ANISOTROPIC
+  cl.T = 0.0f;
+  cl.alpha_y = 0.0f;
+#endif
 }
 /* bsdf_alloc(): false when the closure is dropped. */
 bool hy_bsdf_alloc(inout Closure cl, float3 weight)
@@ -308,12 +312,37 @@ float hy_ggx_lambda(float alpha2, float cos_N)
 {
   return 0.5f * (sqrt(1.0f + alpha2 * max(1.0f / hy_sqr(cos_N) - 1.0f, 0.0f)) - 1.0f);
 }
+float hy_ggx_lambda_tan(float sqr_alpha_tan_n) { return 0.5f * (sqrt(1.0f + sqr_alpha_tan_n) - 1.0f); }
 float hy_ggx_D(float alpha2, float cos_NH)
 {
   const float c2 = min(hy_sqr(cos_NH), 1.0f);
   return alpha2 / (HY_PI * hy_sqr((1.0f - c2) + alpha2 * c2));
 }
-bool hy_ggx_is_specular(float alpha) { return alpha * alpha <= 2e-10f; }
+bool hy_cl_is_aniso(Closure cl)
+{
+#ifdef HY_ANISOTROPIC
+  return cl.alpha_y > 0.0f && cl.alpha_y != cl.alpha;
+#else
+  return false;
+#endif
+}
+float2 hy_cl_alpha(Closure cl)
+{
+#ifdef HY_ANISOTROPIC
+  if (hy_cl_is_aniso(cl)) {
+    return float2(cl.alpha, cl.alpha_y);
+  }
+#endif
+  return float2(cl.alpha, cl.alpha);
+}
+float hy_cl_alpha2(Closure cl)
+{
+  const float2 a = hy_cl_alpha(cl);
+  return a.x * a.y;
+}
+/* The roughness that the albedo tables are read with. */
+float hy_cl_rough(Closure cl) { return sqrt(hy_cl_is_aniso(cl) ? sqrt(hy_cl_alpha2(cl)) : cl.alpha); }
+bool hy_ggx_is_specular(float alpha2) { return alpha2 <= 2e-10f; }
 
 float3 hy_microfacet_fresnel(uint type, Closure cl, float cos_theta)
 {
@@ -327,9 +356,9 @@ float3 hy_microfacet_fresnel(uint type, Closure cl, float cos_theta)
   }
   return (float3)1.0f;
 }
-float3 hy_ggx_sample_vndf(float3 wi, float alpha, float2 u)
+float3 hy_ggx_sample_vndf(float3 wi, float2 alpha, float2 u)
 {
-  const float3 wi_ = normalize(float3(alpha * wi.x, alpha * wi.y, wi.z));
+  const float3 wi_ = normalize(float3(alpha.x * wi.x, alpha.y * wi.y, wi.z));
   const float lensq = wi_.x * wi_.x + wi_.y * wi_.y;
   float3 T1 = float3(1.0f, 0.0f, 0.0f);
   float3 T2 = float3(0.0f, 1.0f, 0.0f);
@@ -340,7 +369,40 @@ float3 hy_ggx_sample_vndf(float3 wi, float alpha, float2 u)
   float2 t = hy_sample_uniform_disk(u);
   t.y = hy_mix(sqrt(max(1.0f - t.x * t.x, 0.0f)), t.y, 0.5f * (1.0f + wi_.z));
   const float3 H_ = t.x * T1 + t.y * T2 + sqrt(max(1.0f - dot(t, t), 0.0f)) * wi_;
-  return normalize(float3(alpha * H_.x, alpha * H_.y, max(0.0f, H_.z)));
+  return normalize(float3(alpha.x * H_.x, alpha.y * H_.y, max(0.0f, H_.z)));
+}
+
+/* The frame in which alpha.x and alpha.y apply. */
+void hy_microfacet_frame(Closure cl, out float3 X, out float3 Y)
+{
+#ifdef HY_ANISOTROPIC
+  if (hy_cl_is_aniso(cl)) {
+    Y = normalize(cross(cl.N, cl.T));
+    X = cross(Y, cl.N);
+    return;
+  }
+#endif
+  hy_make_orthonormals(cl.N, X, Y);
+}
+void hy_microfacet_terms(uint type, Closure cl, float3 H, float3 I, float3 O, float cos_NH, float cos_NI, float cos_NO,
+                         out float D, out float lambdaI, out float lambdaO)
+{
+#ifdef HY_ANISOTROPIC
+  if (hy_cl_is_aniso(cl)) {
+    float3 X, Y;
+    hy_microfacet_frame(cl, X, Y);
+    const float2 a = hy_cl_alpha(cl);
+    const float3 h = float3(dot(X, H) / a.x, dot(Y, H) / a.y, cos_NH);
+    D = HY_1_PI / (a.x * a.y * hy_sqr(dot(h, h)));
+    lambdaI = hy_ggx_lambda_tan(hy_sqr(a.x * dot(X, I)) / hy_sqr(cos_NI) + hy_sqr(a.y * dot(Y, I)) / hy_sqr(cos_NI));
+    lambdaO = hy_ggx_lambda_tan(hy_sqr(a.x * dot(X, O)) / hy_sqr(cos_NO) + hy_sqr(a.y * dot(Y, O)) / hy_sqr(cos_NO));
+    return;
+  }
+#endif
+  const float alpha2 = cl.alpha * cl.alpha;
+  D = hy_ggx_D(alpha2, cos_NH);
+  lambdaI = hy_ggx_lambda(alpha2, cos_NI);
+  lambdaO = hy_ggx_lambda(alpha2, cos_NO);
 }
 
 /* ---- Closure setup (svm/closure.h) -------------------------------------------------------------- */
@@ -557,6 +619,41 @@ float3 hy_sheen_sample(Closure cl, float3 I, float2 u, out float pdf)
 }
 #endif
 
+#ifdef HY_ANISOTROPIC
+/* ---- Anisotropy (svm/closure.h, geom/primitive.h primitive_tangent) ------------------------- */
+
+/* The unlinked Tangent input: around the Z axis of the generated coordinates. */
+float3 hy_default_tangent(ShadeCtx c, float3 generated)
+{
+  const float3 t = float3(0.5f - generated.y, generated.x - 0.5f, 0.0f);
+  const float3 T = hy_safe_normalize_fallback(hy_transform_dir_transposed(c.w2o, t), t);
+  return cross(c.N, hy_safe_normalize_fallback(cross(T, c.N), float3(0.0f, 0.0f, 0.0f)));
+}
+/* alpha of the Principled and Metallic parameterisation, then of the Glossy one. */
+float2 hy_aniso_alpha(float rough, float anisotropy)
+{
+  const float aspect = sqrt(1.0f - saturate(anisotropy) * 0.9f);
+  return saturate(float2(rough * rough / aspect, rough * rough * aspect));
+}
+float2 hy_glossy_alpha(float rough, float anisotropy)
+{
+  const float r = rough * rough;
+  const float a = clamp(anisotropy, -0.99f, 0.99f);
+  if (abs(a) <= 1e-4f) {
+    return float2(r, r);
+  }
+  return saturate((a < 0.0f) ? float2(r / (1.0f + a), r * (1.0f + a)) : float2(r * (1.0f - a), r / (1.0f - a)));
+}
+/* The setup functions take one roughness: the one with the same alpha.x * alpha.y. */
+float hy_mean_rough(float2 alpha) { return sqrt(sqrt(alpha.x * alpha.y)); }
+void hy_set_aniso(inout Closure cl, float2 alpha, float3 T, float3 axis, float rotation)
+{
+  cl.alpha = alpha.x;
+  cl.alpha_y = alpha.y;
+  cl.T = (rotation != 0.0f) ? hy_rotate_around_axis(T, axis, rotation * HY_2PI) : T;
+}
+#endif
+
 /* ---- closure/bsdf.h: evaluation -------------------------------------------------------------------- */
 
 /* bump_shadowing_term() */
@@ -620,16 +717,15 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
   else if (hy_cl_is_ggx(type)) {
     const float cos_NI = dot(cl.N, c.I);
     const float cos_NO = dot(cl.N, wo);
-    if (cos_NI > 0.0f && cos_NO >= 0.0f && !hy_ggx_is_specular(cl.alpha)) {
+    if (cos_NI > 0.0f && cos_NO >= 0.0f && !hy_ggx_is_specular(hy_cl_alpha2(cl))) {
       float3 H = c.I + wo;
       const float len = length(H);
       H = (len != 0.0f) ? H / len : (float3)0.0f;
       const float3 F = hy_microfacet_fresnel(type, cl, dot(H, c.I));
       if (any(F != 0.0f)) {
-        const float alpha2 = cl.alpha * cl.alpha;
-        const float lambdaI = hy_ggx_lambda(alpha2, cos_NI);
-        const float lambdaO = hy_ggx_lambda(alpha2, cos_NO);
-        const float common = hy_ggx_D(alpha2, dot(cl.N, H)) / cos_NI * 0.25f;
+        float D, lambdaI, lambdaO;
+        hy_microfacet_terms(type, cl, H, c.I, wo, dot(cl.N, H), cos_NI, cos_NO, D, lambdaI, lambdaO);
+        const float common = D / cos_NI * 0.25f;
         pdf = common / (1.0f + lambdaI);
         f = F * (common * cl.energy_scale / (1.0f + lambdaO + lambdaI));
       }
@@ -637,7 +733,7 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
   }
   return f * bump;
 }
-float hy_closure_rough_sq(uint type, Closure cl) { return hy_cl_is_ggx(type) ? cl.alpha * cl.alpha : 1.0f; }
+float hy_closure_rough_sq(uint type, Closure cl) { return hy_cl_is_ggx(type) ? hy_cl_alpha2(cl) : 1.0f; }
 
 /* surface_shader_bsdf_eval(): sum of all lobes times cos, one-sample MIS pdf. */
 void bsdf_eval(Surface s, ShadeCtx c, float3 wi, out float3 f_cos, out float pdf, out float avg_rough_sq)
@@ -717,13 +813,13 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       if (cos_NI <= 0.0f) {
         return false;
       }
-      const bool singular = hy_ggx_is_specular(cl.alpha);
+      const bool singular = hy_ggx_is_specular(hy_cl_alpha2(cl));
       float3 H = cl.N;
       float3 local_H = float3(0.0f, 0.0f, 1.0f);
       if (!singular) {
         float3 X, Y;
-        hy_make_orthonormals(cl.N, X, Y);
-        local_H = hy_ggx_sample_vndf(float3(dot(X, c.I), dot(Y, c.I), cos_NI), cl.alpha, u.xy);
+        hy_microfacet_frame(cl, X, Y);
+        local_H = hy_ggx_sample_vndf(float3(dot(X, c.I), dot(Y, c.I), cos_NI), hy_cl_alpha(cl), u.xy);
         H = local_H.x * X + local_H.y * Y + local_H.z * cl.N;
       }
       const float cos_HI = dot(H, c.I);
@@ -739,16 +835,15 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
         label = HY_LABEL_REFLECT | HY_LABEL_SINGULAR;
       }
       else {
-        const float alpha2 = cl.alpha * cl.alpha;
-        const float lambdaO = hy_ggx_lambda(alpha2, cos_NO);
-        const float lambdaI = hy_ggx_lambda(alpha2, cos_NI);
-        const float common = hy_ggx_D(alpha2, local_H.z) / cos_NI * 0.25f;
+        float D, lambdaI, lambdaO;
+        hy_microfacet_terms(type, cl, H, c.I, wi, local_H.z, cos_NI, cos_NO, D, lambdaI, lambdaO);
+        const float common = D / cos_NI * 0.25f;
         p = common / (1.0f + lambdaI);
         f = F * (common * cl.energy_scale / (1.0f + lambdaI + lambdaO));
         label = HY_LABEL_REFLECT | HY_LABEL_GLOSSY;
       }
       bump = hy_bump_shadowing(HY_CL_GGX, c, cl.N, wi, false);
-      sampled_rough = cl.alpha * cl.alpha;
+      sampled_rough = hy_cl_alpha2(cl);
     }
 #ifdef HY_SHEEN
     else if (type == HY_CL_SHEEN) {
@@ -820,11 +915,11 @@ float3 hy_closure_albedo(uint type, Closure cl, ShadeCtx c)
 {
 #ifdef HY_SCHLICK_ALBEDO
   if (type == HY_CL_GGX) {
-    return hy_mix(cl.f0, (float3)1.0f, HY_SCHLICK_ALBEDO(sqrt(cl.alpha), dot(c.I, cl.N), cl.ior));
+    return hy_mix(cl.f0, (float3)1.0f, HY_SCHLICK_ALBEDO(hy_cl_rough(cl), dot(c.I, cl.N), cl.ior));
   }
 #endif
   if (type == HY_CL_GGX_F82) {
-    return hy_mix(cl.f0, (float3)1.0f, hy_schlick_s_f82(sqrt(cl.alpha), dot(c.I, cl.N)));
+    return hy_mix(cl.f0, (float3)1.0f, hy_schlick_s_f82(hy_cl_rough(cl), dot(c.I, cl.N)));
   }
   return (float3)1.0f;
 }
@@ -840,6 +935,11 @@ void hy_surface_finish(inout Surface s, ShadeCtx c)
       [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
         if (hy_cl_is_ggx(hy_cl_types[i])) {
           s.cl[i].alpha = max(blur_roughness, s.cl[i].alpha);
+#ifdef HY_ANISOTROPIC
+          if (s.cl[i].alpha_y > 0.0f) {
+            s.cl[i].alpha_y = max(blur_roughness, s.cl[i].alpha_y);
+          }
+#endif
         }
       }
     }
@@ -852,7 +952,7 @@ void hy_surface_finish(inout Surface s, ShadeCtx c)
         const float3 albedo = s.cl[i].weight * hy_closure_albedo(type, s.cl[i], c);
         const float w = hy_average(albedo);
         s.normal += s.cl[i].N * w;
-        const float rough = hy_cl_is_ggx(type) ? s.cl[i].alpha : 1.0f;
+        const float rough = !hy_cl_is_ggx(type) ? 1.0f : hy_cl_is_aniso(s.cl[i]) ? sqrt(hy_cl_alpha2(s.cl[i])) : s.cl[i].alpha;
         const float dw = hy_smoothstep(0.0f, 0.15f, rough);
         s.albedo += albedo * dw;
         s.specular_albedo += albedo * (1.0f - dw);
