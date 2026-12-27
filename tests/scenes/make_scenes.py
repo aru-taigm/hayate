@@ -91,7 +91,18 @@ def lamps_point():
     lamp(s, 'disk', 'POINT', (-1., 1.5, 1.8), color=(.4, 1, .4), energy=60, shadow_soft_size=.45, use_soft_falloff=True, cam_vis=True)
     lamp(s, 'nomis', 'POINT', (1.2, -1.7, .7), color=(1, .3, .6), energy=20, shadow_soft_size=.15, use_soft_falloff=True, mis=False)
     return [1]
-S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point)
+def aim(at, loc):
+    from mathutils import Vector
+    return (Vector(at)-Vector(loc)).to_track_quat('-Z', 'Y').to_euler()
+def lamps_spot():
+    s = reset(320, 240, sky=False); stage(s)
+    for i, (blend, soft, r, col) in enumerate(((0., False, 0., (1, .4, .2)), (.15, False, .15, (.3, 1, .4)), (1., True, .25, (.4, .5, 1)))):
+        p = (i*2.4-2.4, -1.5, 3.); lamp(s, f'spot{i}', 'SPOT', p, aim((i*1.8-1.8, .6, 0), p), color=col, energy=350, spot_size=math.radians(42), spot_blend=blend, shadow_soft_size=r, use_soft_falloff=soft)
+    p = (0, -.5, 3.4); lamp(s, 'zoomed', 'SPOT', p, aim((0, 3, 1.6), p), energy=250, sc=(1.8, .7, 1.), spot_size=math.radians(35), spot_blend=.4, shadow_soft_size=.1, use_soft_falloff=False)
+    p = (2.6, 1.2, 1.4); lamp(s, 'bulb', 'SPOT', p, aim((1.6, .3, .6), p), color=(1, .9, .5), energy=40, spot_size=math.radians(70), spot_blend=.5, shadow_soft_size=.4, use_soft_falloff=False, cam_vis=True)
+    p = (-2.6, .8, 1.6); lamp(s, 'narrow', 'SPOT', p, aim((-1.6, .3, .6), p), color=(.5, 1, 1), energy=60, spot_size=math.radians(16), spot_blend=.3, shadow_soft_size=.45, use_soft_falloff=False, cam_vis=True)
+    return [1]
+S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
