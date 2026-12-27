@@ -4,7 +4,7 @@
 #pragma once
 #include "util.h"
 #include "../shaders/shared.h"
-using hy::MeshRec; using hy::InstRec; using hy::DispVertex; using hy::PathRec; using hy::HitRec; using hy::ShadowRec; using hy::AovRec; using hy::FrameCB; using hy::LampRec; using hy::SkyRec; using hy::SssRec; using hy::VolRec;
+using hy::MeshRec; using hy::InstRec; using hy::DispVertex; using hy::PathRec; using hy::HitRec; using hy::ShadowRec; using hy::AovRec; using hy::FrameCB; using hy::LampRec; using hy::SkyRec; using hy::SssRec; using hy::VolRec; using hy::VGrid;
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>

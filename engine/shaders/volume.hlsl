@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Hayate authors
 // SPDX-License-Identifier: Apache-2.0
 // What happens to a path on the way to the hit that trace.hlsl found: absorption, emission, light scattered towards it, scattering.
-// The volumes are homogeneous between two boundaries, so everything but the scattered light is exact.
+// Where the volumes are the same everywhere between two boundaries, everything but the scattered light is exact; for those that vary in space see vol.hlsli.
 /* Rules for bounces, termination and phase functions follow Cycles kernel/integrator/shade_volume.h
  * SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0 */
 #include "engine.hlsli"
@@ -16,16 +16,55 @@ float3 lamp_through(float t);
 
 static VStack g_st; static VRay g_vr; static float g_t0, g_t1;     // the segment and the volumes at its start
 struct Part { float t0, t1; float3 T; VStack s; };                 // a piece with constant coefficients, T: transmittance up to it
+#if HY_VARY
+#define VOL_EVENTS 5.0f        // points looked at in a thin volume, on average
+static float3 g_O, g_D;
+// Transmittance to t (random), with the extinction that the grids give there and the optical depth up to it (vt_mean, vt_tau), and the volumes there
+float3 vol_to(float t, out VStack s) {
+  s = g_st; float3 T = 1.0f; float t0 = g_t0; vt_tau = 0.0f; vt_mean = 0.0f;
+  for (uint i = 0; i <= vx_n; i++) {
+    const float t1 = min(i < vx_n ? vx_t[i] : g_t1, t);
+    if (t1 > t0 && s.e[0] != VS_NONE) { vol_open(s, g_vr, g_O, g_D); T *= vol_track(s, g_vr, g_O, g_D, t0, t1); }
+    if (i == vx_n || vx_t[i] > t) break;
+    vs_cross(s, vx_e[i]); t0 = max(t0, t1);
+  }
+  return T;
+}
+float3 lamp_through(float t) { VStack s; return vol_to(t, s); }
+// What the grids say about the segment: length where something varies, optical depth, length weighted with the light that gets there, where light can be scattered
+struct Scan { float len, tau, reach, ta, tb; bool vary; };
+Scan vol_scan() {
+  Scan r; r.len = r.tau = r.reach = r.tb = 0.0f; r.ta = -1.0f; r.vary = false; VStack s = g_st; float t0 = g_t0;
+  for (uint i = 0; i <= vx_n; i++) {
+    const float t1 = i < vx_n ? vx_t[i] : g_t1;
+    if (t1 > t0 && s.e[0] != VS_NONE) {
+      vol_open(s, g_vr, g_O, g_D); const float even = avg3(vg_even.sigma_t); const bool es = any(vg_even.sigma_s > 0.0f); float t = t0; if (vg_n) r.vary = true;
+      for (uint k = 0; k < 4096u && t < t1; k++) {
+        VCell c; c.c = 0; c.b = 0; c.t1 = t1; if (vg_n) c = vol_cell(t, t1);
+        const float d = vol_span(t, c.t1), m = even + avg3(c.c);
+        if (c.b > 0.0f) r.len += d;
+        if (es || (c.b > 0.0f && (vg_flags & VG_SCATTERS))) { if (r.ta < 0.0f) r.ta = t; r.tb = c.t1; r.reach += exp(-r.tau) * vol_length(m.xxx, d).x; }
+        r.tau += m * d; t = c.t1;
+      }
+    }
+    if (i < vx_n) vs_cross(s, vx_e[i]);
+    t0 = max(t0, t1);
+  }
+  return r;
+}
+#endif
 Part part_at(float t) {
   Part p; p.s = g_st; p.T = 1.0f; p.t0 = g_t0; p.t1 = g_t1;
   for (uint i = 0; i < vx_n; i++) {
     if (vx_t[i] > t) { p.t1 = vx_t[i]; break; }
-    if (vx_t[i] > p.t0 && p.s.e[0] != VS_NONE) { HyVolume v; vol_eval(p.s, g_vr, v); p.T *= exp(-v.sigma_t * vol_span(p.t0, vx_t[i])); }
+    if (vx_t[i] > p.t0 && p.s.e[0] != VS_NONE) { HyVolume v; vol_eval(p.s, g_vr, 0, VE_EVEN, v); p.T *= exp(-v.sigma_t * vol_span(p.t0, vx_t[i])); }
     p.t0 = max(p.t0, vx_t[i]); vs_cross(p.s, vx_e[i]);
   }
   return p;
 }
-float3 lamp_through(float t) { Part p = part_at(t); if (p.s.e[0] == VS_NONE) return p.T; HyVolume v; vol_eval(p.s, g_vr, v); return p.T * exp(-v.sigma_t * vol_span(p.t0, t)); }
+#if !HY_VARY
+float3 lamp_through(float t) { Part p = part_at(t); if (p.s.e[0] == VS_NONE) return p.T; HyVolume v; vol_eval(p.s, g_vr, 0, VE_EVEN, v); return p.T * exp(-v.sigma_t * vol_span(p.t0, t)); }
+#endif
 // density of a distance x in a piece: exponential falloff of one of the channels, cut off at its end
 float3 channel_weights(float3 thr, float3 T, HyVolume v, float3 g) { float3 w = thr * T * v.sigma_s * g; return w / sum3(w); }
 float dist_pdf(float3 cw, HyVolume v, float3 g, float x) { return dot(cw, exp(-v.sigma_t * x) / g); }
@@ -58,6 +97,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (!stop && prob < 1.0f && rng1(DIM_TERMINATE) >= prob) stop = true;
   }
   g_dim += DIM_VOL;
+#if HY_VARY
+  g_O = O; g_D = D; vt_seed(slot, g_sample, g_dim ^ g_seed);
+#endif
   g_t1 = vx_find(O, D, g_t0, hit ? h.t : ray[slot * 2 + 1].w, vis); const bool more = vx_more;
 
   // Lamps do not block; those on a part that comes later are found then
@@ -71,10 +113,47 @@ void main(uint3 id : SV_DispatchThreadID) {
     const bool straight = stop || (fl & (PF_TERM_NEXT | PF_TERM_AFTER_TR));      // no scattering any more
     // One walk along the segment: transmittance, emission, and a piece in proportion to the light it scatters
     VStack s = g_st; float3 T = 1.0f, Le = 0.0f; float W = 0.0f, wsel = 0.0f, u = rng1(0), t0 = g_t0, ta = -1.0f, tb = 0.0f, reach = 0.0f; Part sel = (Part)0;
+#if HY_VARY
+    const Scan sc = vol_scan(); const bool vary = sc.vary; const float few = VOL_EVENTS / max(sc.len, 1e-20f), norm = 1.0f / max(sc.tau < 1e-3f ? sc.tau : 1.0f - exp(-sc.tau), 1e-30f);
+    bool sel_pt = false; float sel_t = 0.0f, sel_m = 0.0f, sel_tau = 0.0f, tau = 0.0f; float3 sel_c = 0.0f;      // the choice: a point instead of a piece
+#else
+    const bool vary = false;
+#endif
     for (uint i = 0; i <= vx_n; i++) {
       const float t1 = i < vx_n ? vx_t[i] : g_t1;
+#if HY_VARY
+      [branch] if (vary && t1 > t0 && s.e[0] != VS_NONE) {
+        vol_open(s, g_vr, O, D); const float3 et = vg_even.sigma_t, es = vg_even.sigma_s, ee = vg_even.emission; const bool any_e = any(et > 0.0f) || any(ee != 0.0f); float t = t0, left = vt_step();
+        for (uint n = 0; n < 8192u && t < t1; n++) {
+          VCell c; c.c = 0; c.b = 0; c.t1 = t1; if (vg_n) c = vol_cell(t, t1);
+          const float3 m = c.c + et; const float ma = avg3(m);
+          if (!(c.b > 0.0f)) {      // only the volumes that are the same everywhere
+            if (any_e) {
+              const float d = vol_span(t, c.t1); const float3 g = vol_length(et, d); const float w = avg3(abs(p.thr * T * es * g));
+              if (any(ee != 0.0f)) Le += T * ee * g;
+              if (w > 0.0f && !straight) { W += w; if (vt_rand() * W < w) { sel.t0 = t; sel.t1 = c.t1; sel.T = T; sel.s = s; wsel = w; sel_pt = false; sel_tau = tau; } }
+              T *= exp(-et * d); tau += ma * d;
+            }
+            t = c.t1;
+          }
+          else {
+            const bool emits = (vg_flags & VG_EMITS) || any(ee != 0.0f); float mu = c.b; if (!straight) mu = max(mu, max(max3(m), few)); else if (emits) mu = max(mu, few);
+            for (uint j = 0; j < 4096u && left < mu * (c.t1 - t); j++) {
+              const float d = left / mu; t += d; left = vt_step(); T *= exp(-m * d); tau += ma * d;
+              HyVolume v; vol_eval(s, g_vr, O + D * t, VE_VARY, v); const float3 ss = v.sigma_s + es; const float w = avg3(abs(p.thr * T * ss)) / mu;
+              Le += T * (v.emission + ee) / mu;
+              if (w > 0.0f && !straight) { W += w; if (vt_rand() * W < w) { sel.t0 = t0; sel.t1 = t1; sel.s = s; wsel = w; sel_pt = true; sel_t = t; sel_c = T * ss / mu; sel_m = ma; sel_tau = tau; } }
+              T *= max(1.0f - (v.sigma_t - c.c) / mu, 0.0f);
+            }
+            const float d = max(c.t1 - t, 0.0f); left -= mu * d; T *= exp(-m * d); tau += ma * d; t = c.t1;
+          }
+          const float mt = max3(abs(T)); if (mt < 1e-3f) { if (!(mt > 0.0f) || vt_rand() < 0.5f) { T = 0.0f; break; } T *= 2.0f; }
+        }
+      }
+      else
+#endif
       if (t1 > t0 && s.e[0] != VS_NONE) {
-        HyVolume v; vol_eval(s, g_vr, v); const float d = vol_span(t0, t1); const float3 g = vol_length(v.sigma_t, d); const float w = avg3(max(p.thr * T * v.sigma_s * g, 0.0f));
+        HyVolume v; vol_eval(s, g_vr, 0, VE_EVEN, v); const float d = vol_span(t0, t1); const float3 g = vol_length(v.sigma_t, d); const float w = avg3(max(p.thr * T * v.sigma_s * g, 0.0f));
         if (any(v.emission != 0.0f)) Le += T * v.emission * g;
         if (w > 0.0f && !straight) {
           W += w; const float c = w / W; if (ta < 0.0f) ta = t0; tb = t1; reach += avg3(T * g);
@@ -88,12 +167,33 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (any(Le != 0.0f)) film_add(slot, k, film_clamp(p.thr * Le, int(bounce) - 1));
 
+#if HY_VARY
+    if (vary && !straight) { ta = sc.ta; tb = sc.tb; reach = sc.reach; }
+    [branch] if (W > 0.0f || (vary && !straight && ta >= 0.0f && F.nlamp)) {
+      HyVolume v; hy_volume_init(v); float tx = g_t0, pd = 0.0f; float3 X = O, beta = 0.0f;
+      if (vary) {
+        if (W > 0.0f && sel_pt) { tx = sel_t; X = O + D * tx; vol_eval(sel.s, g_vr, X, VE_EVEN | VE_VARY, v); beta = p.thr * sel_c * (W / wsel); pd = sel_m * exp(-sel_tau) * norm; }
+        else if (W > 0.0f) {
+          vol_eval(sel.s, g_vr, 0, VE_EVEN, v); const float len = vol_span(sel.t0, sel.t1); const float3 g = vol_length(v.sigma_t, len), aw = abs(p.thr * sel.T) * v.sigma_s * g, cw = aw / sum3(aw);
+          const float2 ux = rng2(1); const uint ch = ux.x < cw.x ? 0u : ux.x < cw.x + cw.y || !(cw.z > 0.0f) ? 1u : 2u; const float sg = v.sigma_t[ch], y = ux.y * sg * g[ch], x = min(abs(y) < 0.02f ? ux.y * g[ch] * (1.0f + y * (0.5f + y * (1.0f / 3.0f + y * 0.25f))) : -log(1.0f - y) / sg, len);
+          tx = sel.t0 + x; X = O + D * tx; beta = p.thr * sel.T * exp(-v.sigma_t * x) * v.sigma_s / (wsel / W * dist_pdf(cw, v, g, x)); const float ma = avg3(v.sigma_t); pd = ma * exp(-(sel_tau + ma * x)) * norm;
+        }
+        else { sel.t0 = ta; sel.t1 = tb; sel.s = g_st; }
+      }
+      else {
+      vol_eval(sel.s, g_vr, 0, VE_EVEN, v); const float len = vol_span(sel.t0, sel.t1); const float3 g = vol_length(v.sigma_t, len), cw = channel_weights(p.thr, sel.T, v, g); const float pp = wsel / W;
+      const float2 ux = rng2(1); float uc = ux.x; uint ch = 0; if (uc >= cw.x) { uc -= cw.x; ch = 1; if (uc >= cw.y) { uc -= cw.y; ch = 2; if (!(cw.z > 0.0f)) ch = cw.y > 0.0f ? 1 : 0; } }
+      const float sg = v.sigma_t[ch], y = ux.y * sg * g[ch], x = min(abs(y) < 0.02f ? ux.y * g[ch] * (1.0f + y * (0.5f + y * (1.0f / 3.0f + y * 0.25f))) : -log(1.0f - y) / sg, len);
+      pd = pp * dist_pdf(cw, v, g, x); tx = sel.t0 + x; X = O + D * tx; beta = p.thr * sel.T * exp(-v.sigma_t * x) * v.sigma_s / pd;
+      }
+#else
     [branch] if (W > 0.0f) {
       // A point in the chosen piece
-      HyVolume v; vol_eval(sel.s, g_vr, v); const float len = vol_span(sel.t0, sel.t1); const float3 g = vol_length(v.sigma_t, len), cw = channel_weights(p.thr, sel.T, v, g); const float pp = wsel / W;
+      HyVolume v; vol_eval(sel.s, g_vr, 0, VE_EVEN, v); const float len = vol_span(sel.t0, sel.t1); const float3 g = vol_length(v.sigma_t, len), cw = channel_weights(p.thr, sel.T, v, g); const float pp = wsel / W;
       const float2 ux = rng2(1); float uc = ux.x; uint ch = 0; if (uc >= cw.x) { uc -= cw.x; ch = 1; if (uc >= cw.y) { uc -= cw.y; ch = 2; if (!(cw.z > 0.0f)) ch = cw.y > 0.0f ? 1 : 0; } }
       const float sg = v.sigma_t[ch], y = ux.y * sg * g[ch], x = min(abs(y) < 0.02f ? ux.y * g[ch] * (1.0f + y * (0.5f + y * (1.0f / 3.0f + y * 0.25f))) : -log(1.0f - y) / sg, len);
       const float pd = pp * dist_pdf(cw, v, g, x), tx = sel.t0 + x; const float3 X = O + D * tx, beta = p.thr * sel.T * exp(-v.sigma_t * x) * v.sigma_s / pd;
+#endif
 
       // Light at that point: one candidate for the map, one for the sun, one lamp with a point of its own; one of them gets the shadow ray
       const float3 ul = rng3(2); float3 Le_ = 0, Ls = 0, Ll = 0, De = 0, Ds = 0, Dl = 0, Pl = 0, Xl = X; float tl = HY_FLT_MAX; bool lamp_shadow = true; VStack sl = sel.s;
@@ -117,8 +217,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             const float de = dot(l.co - O, D), di = max(length(O + D * de - l.co), 1e-6f), a0 = atan2_p(ta - de, di), a1 = atan2_p(tb - de, di); const bool wide = a1 - a0 > 1e-3f; float t = tx, pq = pd; bool ok = true;
             if (ulamp < 0.5f) {
               const float r = min(ulamp * 2.0f, 0.99999994f); t = clamp(wide ? de + di * tan(lerp(a0, a1, r)) : lerp(ta, tb, r), ta, tb);
-              Part c = part_at(t); sl = c.s; vol_eval(c.s, g_vr, vl); const float3 gl = vol_length(vl.sigma_t, vol_span(c.t0, c.t1)); const float wc = avg3(max(p.thr * c.T * vl.sigma_s * gl, 0.0f)); ok = wc > 0.0f;
+#if HY_VARY
+              if (vary) { const float3 Tt = vol_to(t, sl); vol_eval(sl, g_vr, O + D * t, VE_EVEN | VE_VARY, vl); ok = any(vl.sigma_s > 0.0f) && any(Tt != 0.0f); if (ok) { pq = vt_mean * exp(-vt_tau) * norm; f3 = p.thr * Tt * vl.sigma_s; } }
+              else {
+#endif
+              Part c = part_at(t); sl = c.s; vol_eval(c.s, g_vr, 0, VE_EVEN, vl); const float3 gl = vol_length(vl.sigma_t, vol_span(c.t0, c.t1)); const float wc = avg3(max(p.thr * c.T * vl.sigma_s * gl, 0.0f)); ok = wc > 0.0f;
               if (ok) { pq = wc / W * dist_pdf(channel_weights(p.thr, c.T, vl, gl), vl, gl, t - c.t0); f3 = p.thr * c.T * exp(-vl.sigma_t * (t - c.t0)) * vl.sigma_s; }
+#if HY_VARY
+              }
+#endif
             }
             else f3 = beta * pd;
             const float pa = wide ? di / ((a1 - a0) * (di * di + (t - de) * (t - de))) : 1.0f / (tb - ta); f3 = ok ? f3 / (0.5f * (pa + pq)) : 0.0f; Xl = O + D * t;
@@ -147,7 +254,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       }
 
       // Scatter, or go on to the end of the segment
-      const float pass = avg3(max(p.thr * T, 0.0f)), ps = W / (W + pass);
+      const float pass = avg3(abs(p.thr * T)), ps = W > 0.0f ? W / (W + pass) : 0.0f;
       if (rng1(6) < ps) {
         scattered = true; float rough; const float3 wi = hy_phase_sample(v, D, rng2(7), rough); const float f = hy_phase_eval(v, dot(D, wi));
         const float3 alb = v.sigma_s / max(v.sigma_t, 1e-30f);

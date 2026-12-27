@@ -73,6 +73,11 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_WALKQ       (U_DOUT + 41)       // slots whose path is inside an object
 #define U_VSTACK      (U_DOUT + 42)       // uint4[2] per ray (3 ranges of nslots): the volumes around its start, see vol.hlsli
 #define U_VREC        (U_DOUT + 43)       // VolRec per slot
+#define H_VGRID       (U_DOUT + 44)       // VGrid per instance and material slot, only with volumes that vary in space
+#define H_VGINST      (U_DOUT + 45)       // uint per instance: its first VGrid
+#define H_VGCELL      (U_DOUT + 46)       // float4 per cell: mean of the extinction, how far it can be from it (0: nothing there)
+#define U_VGCELL      (U_DOUT + 47)
+#define U_VGTMP       (U_DOUT + 48)
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
 #define H_LOCAL       (H_IMAGES + H_IMAGES_MAX)   // one TLAS per mesh (object space), for bevel / local AO
@@ -121,6 +126,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define MF_NOTSHADOW   8   // transparent shadows disabled: opaque for shadow rays
 #define MF_VOLUME      32  // has a volume
 #define MF_NOSURF      64  // only a volume: rays go through
+#define MF_VARY        128 // the volume varies in space: see VGrid
 #define VOLUME_MASK    128 // bit of the instance mask: some material has a volume. The others are HY_VIS_*
 
 // stream kinds: components | (fmt << 4) | (domain << 8)
@@ -163,6 +169,10 @@ struct SssRec { float3 N; float aniso; float3 radius; uint flags; float3 albedo;
 #define SSS_LEGACY 2u    // fitted coefficients of the older random walks
 #define SSS_BACK 4u      // entered through the back of a face
 struct VolRec { float prob; uint state; };   // Russian roulette of the segment (-1: stopped); volume bounces | parts of the ray that are done << 8
+struct VGrid { float3 lo; uint first; float3 inv; uint dims; float3 gs; uint entry; float3 gl; uint flags; };   // coarse grid over the box of a mesh in object space: cell = (P - lo) * inv, 8 bits per dimension; Generated = P * gs - gl; instance << 8 | slot
+#define VG_SCATTERS 1u
+#define VG_EMITS    2u
+#define VG_BY_RAY   4u
 struct SkyRec { float3 sun_bottom; uint tex; float3 sun_top; uint hor; };   // textures: 0 none, else descriptor
 struct HitRec { float t, u, v; uint inst, prim; };
 struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint pad; };

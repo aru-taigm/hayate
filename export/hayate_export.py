@@ -330,7 +330,7 @@ NOT_DRAWN = ('EMPTY', 'CAMERA', 'SPEAKER', 'ARMATURE', 'LATTICE', 'LIGHT_PROBE',
 
 class Mesh:
     """One mesh of the package. `me` is looked up again every frame, nothing of Blender is kept."""
-    pass
+    texspace = None
 
 def attr_ptr(me, name):
     a = me.attributes.get(name); return (ptr(a.data), a) if a is not None and len(a.data) else (None, a)
@@ -656,6 +656,8 @@ class Exporter:
                 for a in ('Density Attribute', 'Color Attribute', 'Temperature Attribute') if x['type'] == 'PRINCIPLED_VOLUME' else ():
                     if me.attributes.get(x['ins'].get(a) or ''): raise Unsupported(f'{name}: the volume varies in space (attribute {x["ins"][a]})')
         bb = np.empty(6, 'f'); D.hy_bounds(pos, nv, cp(bb)); m.bounds = [bb[:3].tolist(), bb[3:].tolist()]
+        if any(l[3] == 'Volume' for u in used for l in o.mats[ms[int(u)]]['tree']['links']):   # Generated coordinates inside of a volume, ATTR_STD_GENERATED_TRANSFORM
+            z = np.array(me.texspace_size, 'f'); z = np.where(z != 0, .5/np.where(z != 0, z, 1), 0); m.texspace = [z.tolist(), (np.array(me.texspace_location, 'f')*z-.5).tolist()]
         o.put(m, 'pos', view(pos, 'f', nv*3), 'f32x3', 'POINT'); o.put(m, 'idx', idx, 'u32x3', 'TRI'); o.put(m, 'mat', mat, 'u16', 'TRI')
         m.disp = [int(u) for u in used if o.mats[ms[int(u)]]['_moves']]
         if m.disp:                                                           # vertices move along the vertex normal, or the normal of the first corner that uses them
@@ -741,7 +743,7 @@ class Exporter:
             if q is None: raise Stale(f'new mesh {nm}')
             m = Mesh(); m.key = g; m.streams = {}; m.tan = {}; [setattr(m, k, v) for k, v in q.items()]; o.key2mesh[g] = m; ms = [o.material(x) for x in live[g]['slots']]; m.src = [tuple(x) for x in m.src or []]; m.tans = [tuple(x) for x in m.tans or []]
             if [o.mats[i]['name'] for i in ms] != m.mat_names: raise Stale(f'materials of {nm}')
-            if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.dynamic = j['dynamic']; o.meshes.append(m)
+            if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.texspace = j.get('texspace'); m.dynamic = j['dynamic']; o.meshes.append(m)
         if B: raise Stale(f'missing meshes {sorted(B)[:5]}')
         o.meshes.sort(key=lambda m: m.index)
         def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] != 'VALUE'} for n in m['tree']['nodes']], m['tree']['links']
@@ -840,7 +842,7 @@ class Exporter:
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
         ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
-        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
+        J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(texspace=m.texspace) if m.texspace else {}), **(dict(move=m.mode) if m.disp else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
     # ------------------------------------------------ world

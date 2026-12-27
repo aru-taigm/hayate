@@ -108,7 +108,7 @@ void Renderer::init() {
   // pipelines
   std::vector<Gpu::Job> jb; auto D = S.common_defs(); auto add = [&](const char *f, Com<ID3D12PipelineState> &p, std::vector<std::string> x = {}, std::string key = "") { Gpu::Job q; q.file = f; q.defs = D; q.defs.insert(q.defs.end(), x.begin(), x.end()); q.out = &p; q.label = f; q.extra_key = key; jb.push_back(q); };
   std::vector<std::string> cut; std::string ck; if (S.has_cut) { cut.push_back("HY_CUTOUT_FILE=\"cutout.hlsli\""); ck = read_text(S.mat_dir + "/cutout.hlsli"); }
-  std::vector<std::string> vf; std::string vk; if (S.has_volume) { vf.push_back("HY_VOLUME_FILE=\"volume_mat.hlsli\""); vk = read_text(S.mat_dir + "/volume_mat.hlsli"); add("volume.hlsl", p_volume, vf, vk); }
+  std::vector<std::string> vf; std::string vk; if (S.has_volume) { vf.push_back("HY_VOLUME_FILE=\"volume_mat.hlsli\""); vk = read_text(S.mat_dir + "/volume_mat.hlsli"); add("volume.hlsl", p_volume, vf, vk); if (S.has_vary) add("vgrid.hlsl", p_grid, vf, vk); }
   add("clear.hlsl", p_clear); add("prepare.hlsl", p_prepare, vf, vk); auto ct = cut; std::vector<std::string> ds; if (S.has_sss) { ds.push_back("HY_SSS=1"); ct.push_back("HY_SSS=1"); add("walk.hlsl", p_walk, vf, vk); } add("args.hlsl", p_args, ds); add("trace.hlsl", p_trace, ct, ck); add("scatter.hlsl", p_scatter, {"SEMI=0"}); add("miss.hlsl", p_miss); { auto cv = cut; cv.insert(cv.end(), vf.begin(), vf.end()); add("shadow.hlsl", p_shadow, cv, ck + vk); } add("resolve.hlsl", p_resolve); if (o.amin) add("adapt.hlsl", p_adapt); if (S.has_semi) add("scatter.hlsl", p_scatter2, {"SEMI=1"});
   if (o.serial < 0) o.serial = o.cache_mb > 0 ? 15000.f : 4000.f;   // with the cache few hits need an evaluation, then latency matters more
   size_t nm = S.mats.size(); p_semi.resize(nm); p_fill.resize(nm); float term = (float)r.get("shadow_terminator_geometry_offset", 0.1); std::string ts = term == int(term) ? fmt("HY_TERMINATOR_OFFSET=%d.0f", int(term)) : fmt("HY_TERMINATOR_OFFSET=%.9gf", term);
@@ -131,11 +131,31 @@ void Renderer::init() {
     if (m.flags & MF_SEMI) { d.push_back("ENTRY=1"); add("shade_template.hlsl", p_semi[i], d, mk); jb.back().label = "shadow of material " + m.name; } }
   if (!S.o.clay) {} G.compile(jb); if (o.denoise != "none") dn_init(); u64 u, b; G.vram(u, b); LOG("[film] %dx%d (%u slots, %u per pixel); video memory in use %.0f MB of %.0f MB", w, h, nslots, per_pixel, u / 1e6, b / 1e6); if (u > b) LOG("[warn] %.0f MB more video memory than this GPU has free: buffers are moved to system memory and rendering is much slower. Try --cache-mb 512, --slots 1 or a smaller --window", (u - b) / 1e6);
 }
+// Coarse grids of the volumes that vary in space: one per instance and material, shared by the instances of a mesh where the shader sees no difference. Those in todo have to be computed.
+void Renderer::grids(const FrameData &d, std::vector<VGrid> &g, std::vector<u32> &at, std::vector<std::pair<u32, u32>> &todo) {
+  at.assign(d.ninst, 0); std::map<u32, std::array<float, 6>> box; u64 key = 1469598103934665603ull;
+  for (auto &y : d.dyn) if (S.meshes[y.mesh].vary) { std::array<float, 6> b = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX}; const float *p = (const float *)y.pos; for (u32 i = 0; i < S.meshes[y.mesh].nv; i++) for (int k = 0; k < 3; k++) b[k] = std::min(b[k], p[3 * i + k]), b[3 + k] = std::max(b[3 + k], p[3 * i + k]); box[y.mesh] = b; }
+  struct Use { u32 rec, mesh, mat, inst; }; std::map<std::array<u32, 3>, std::vector<Use>> uses; std::vector<InstRec> I;
+  for (u32 i = 0; i < d.ninst; i++) {
+    const u8 *q = d.bin->p + u64(i) * 136; u32 mi; memcpy(&mi, q, 4); if (mi >= S.meshes.size() || !S.meshes[mi].vary) continue; Mesh &m = S.meshes[mi]; at[i] = (u32)g.size();
+    for (u32 k = 0; k < m.mats.size(); k++) { auto &t = S.mats[m.mats[k]]; VGrid r{}; r.entry = i << 8 | k; r.flags = t.vary_flags; if (t.vary) uses[{mi, (u32)m.mats[k], t.vary_own || t.volume_by_ray ? i : ST_NONE}].push_back({(u32)g.size(), mi, (u32)m.mats[k], i}); g.push_back(r); }
+  }
+  u64 room = (8u << 20) / std::max<size_t>(uses.size(), 1); const double cells = (double)std::clamp<u64>(room, 64, 1u << 13); u32 first = 0;
+  for (auto &u : uses) {
+    const Use &a = u.second[0]; Mesh &m = S.meshes[a.mesh]; auto f = box.find(a.mesh); const float *b = f != box.end() ? f->second.data() : m.bounds; const u8 *q = d.bin->p + u64(a.inst) * 136; InstRec R; inst_record(q, R); double e[3], v = 1, z[3]; int n[3];
+    for (int k = 0; k < 3; k++) { double l = 0; for (int c = 0; c < 3; c++) { double x = ((float *)&R.o2w[c])[k]; l += x * x; } e[k] = std::max(double(b[3 + k]) - b[k], 0.0); z[k] = e[k] * std::sqrt(l); } double big = std::max({z[0], z[1], z[2], 1e-30}); for (double &x : z) x = std::max(x, big / 128), v *= x;
+    const double h = std::cbrt(v / cells); for (int k = 0; k < 3; k++) n[k] = std::clamp((int)std::lround(z[k] / h), 1, 128); while (double(n[0]) * n[1] * n[2] > cells * 1.5) for (int &x : n) x = std::max(1, x * 9 / 10);
+    for (auto &t : u.second) { VGrid &r = g[t.rec]; float *lo = &r.lo.x, *iv = &r.inv.x, *gs = &r.gs.x, *gl = &r.gl.x; for (int k = 0; k < 3; k++) { double s = std::max(e[k], 1e-20) * 1.0001; lo[k] = float(b[k] - s * .00005); iv[k] = float(n[k] / s); gs[k] = m.tex[k]; gl[k] = m.tex[3 + k]; } r.first = first; r.dims = n[0] | n[1] << 8 | n[2] << 16; }
+    todo.push_back({a.rec, u32(n[0] * n[1] * n[2])}); first += todo.back().second; key = hash64(&g[a.rec], sizeof(VGrid), key); auto &mt = S.mats[a.mat]; if (mt.vary_own) { key = hash64(&R, sizeof R, key); if (S.ninstattr) key = hash64(d.instattr + u64(a.inst) * S.ninstattr * 16, S.ninstattr * 16, key); } for (int x : mt.values) key = hash64(&d.values[x * 4], 16, key);
+  }
+  if (key == grid_key) todo.clear(); grid_key = key;
+}
 void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
   // Everything that changes per frame goes through one upload buffer; the copies run at the start of the frame.
   if (S.moves) { S.displace_frame(d); if (next) S.displace_frame(*next); }
   u32 n = d.ninst; bool hist_ok = last_frame == d.frame - 1 && last_id >= 0; int cur = hist_ok ? (last_id + 1) % 3 : 0; if (!o.aov_on) cur = 0;
-  u64 size = 65536 + d.lamps.size() * sizeof(LampRec) + 256 + sizeof(FrameCB) + S.mesh_rec.size() * sizeof(MeshRec) + d.values.size() * 4 + u64(n) * (sizeof(InstRec) + 128 + 96 + 4 + S.ninstattr * 16) + 4096 * 8; auto dyn_size = [&](FrameData &q, bool all) { u64 z = 0; for (auto &y : q.dyn) { auto &m = S.meshes[y.mesh]; z += ((u64(m.nv) * 12 + 255) & ~255ull) + (all ? ((u64(m.nt) * 12 + 255) & ~255ull) + y.tan.size() * ((std::max(u64(m.nt) * 24, u64(m.nv) * 12) + 255) & ~255ull) : 0); } return z; }; size += dyn_size(d, true); u64 msize = S.motion ? motion_size(d) : 0; if (msize) { size += msize + S.local_de.size() * 64 + 1024; for (auto &y : d.dyn) if (!y.steps.empty()) size += u64(S.meshes[y.mesh].nt) * 24 + 256; } if (next && o.aov_on) size += dyn_size(*next, false);
+  std::vector<VGrid> vg; std::vector<u32> va; s.grids.clear(); if (S.has_vary) grids(d, vg, va, s.grids);
+  u64 size = 65536 + vg.size() * sizeof(VGrid) + va.size() * 4 + 512 + d.lamps.size() * sizeof(LampRec) + 256 + sizeof(FrameCB) + S.mesh_rec.size() * sizeof(MeshRec) + d.values.size() * 4 + u64(n) * (sizeof(InstRec) + 128 + 96 + 4 + S.ninstattr * 16) + 4096 * 8; auto dyn_size = [&](FrameData &q, bool all) { u64 z = 0; for (auto &y : q.dyn) { auto &m = S.meshes[y.mesh]; z += ((u64(m.nv) * 12 + 255) & ~255ull) + (all ? ((u64(m.nt) * 12 + 255) & ~255ull) + y.tan.size() * ((std::max(u64(m.nt) * 24, u64(m.nv) * 12) + 255) & ~255ull) : 0); } return z; }; size += dyn_size(d, true); u64 msize = S.motion ? motion_size(d) : 0; if (msize) { size += msize + S.local_de.size() * 64 + 1024; for (auto &y : d.dyn) if (!y.steps.empty()) size += u64(S.meshes[y.mesh].nt) * 24 + 256; } if (next && o.aov_on) size += dyn_size(*next, false);
   if (!s.up || s.up.size < size) s.up = G.upload(size + size / 8, L"frame upload"); s.at = 0; s.copies.clear(); auto take = [&](u64 k) { u64 a = s.at; s.at = (s.at + k + 255) & ~255ull; if (s.at > s.up.size) fail("internal: frame upload buffer too small"); return a; };
   auto copy = [&](const Buffer &b, u64 off, const void *p, u64 k) { u64 a = take(k); parallel((i64)k, 8 << 20, [&](i64 x, i64 y) { memcpy(s.up.map + a + x, (const u8 *)p + x, y - x); }); s.copies.push_back({b.r.Get(), off, a, k}); };
   if (n > cap_inst) { G.flush(); cap_inst = n + n / 4 + 16; auto mk = [&](Buffer &b, u32 slot, u32 st, u64 cnt) { b = G.buffer(cnt * st, L"instances", false); G.srv_struct(slot, b, st); }; mk(inst, H_INST, sizeof(InstRec), cap_inst); mk(xprev, H_XPREV, 16, u64(cap_inst) * 3); mk(xnext, H_XNEXT, 16, u64(cap_inst) * 3); mk(instkey, H_INSTKEY, 4, cap_inst); tdesc = G.buffer(u64(cap_inst) * 64, L"tlas instances", false); if (S.need_noomm) tdesc2 = G.buffer(u64(cap_inst) * 64, L"tlas instances 2", false);
@@ -146,6 +166,11 @@ void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
     u64 a = take(msize); motion_data(d, s.up.map + a, box); s.copies.push_back({mbuf.r.Get(), 0, a, msize}); auto de = S.local_de;
     for (auto &y : d.dyn) if (!y.steps.empty()) { auto &m = S.meshes[y.mesh]; u64 b = take(u64(m.nt) * 24); motion_boxes(y, (float *)(s.up.map + b)); s.copies.push_back({m.boxes.r.Get(), 0, b, u64(m.nt) * 24}); for (size_t i = 0; i < de.size(); i++) if (S.local_list[i] == y.mesh) { de[i].AccelerationStructure = m.box_blas.va(); de[i].Flags = 0; } }
     if (!d.dyn.empty()) copy(S.local_desc, 0, de.data(), de.size() * 64); }
+  if (!vg.empty()) {
+    u64 a = 0, b = 0; for (auto &x : s.grids) a += x.second, b = std::max<u64>(b, x.second);
+    if (!vgrid || vgrid.size < vg.size() * sizeof(VGrid) || vginst.size < va.size() * 4) { G.flush(); vgrid = G.buffer((vg.size() + vg.size() / 4) * sizeof(VGrid), L"volume grids", false); G.srv_struct(H_VGRID, vgrid, sizeof(VGrid)); vginst = G.buffer((va.size() + va.size() / 4 + 4) * 4, L"volume grids of instances", false); G.srv_struct(H_VGINST, vginst, 4); }
+    if (a && (!vgcell || vgcell.size < a * 16)) { G.flush(); vgcell = G.buffer(a * 16, L"volume cells"); G.srv_struct(H_VGCELL, vgcell, 16); G.uav_struct(U_VGCELL, vgcell, 16); } if (b && (!vgtmp || vgtmp.size < b * 16 + 16)) { G.flush(); vgtmp = G.buffer(b * 16 + 16, L"volume cells 2"); G.uav_struct(U_VGTMP, vgtmp, 16); }
+    copy(vgrid, 0, vg.data(), vg.size() * sizeof(VGrid)); copy(vginst, 0, va.data(), va.size() * 4); }
   // instances
   const u8 *src = d.bin->p, *nx = next && next->ninst == n && o.aov_on ? next->bin->p : nullptr; u64 ai = take(u64(n) * sizeof(InstRec)), at = take(u64(n) * 64), a2 = S.need_noomm ? take(u64(n) * 64) : 0, ap = take(u64(n) * 48), an = take(u64(n) * 48); InstRec *R = (InstRec *)(s.up.map + ai); auto *T = (D3D12_RAYTRACING_INSTANCE_DESC *)(s.up.map + at), *T2 = (D3D12_RAYTRACING_INSTANCE_DESC *)(s.up.map + a2);
   parallel(n, 1024, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) {
@@ -172,6 +197,7 @@ void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
 // The next frame's upload buffer is filled on another thread while the GPU traces this one. Nothing the GPU uses is touched: when a buffer would have to grow, render() does it later.
 bool Renderer::prepare_ahead(FrameData &d, FrameData *next) {
   if (S.moves && !d.dyn.empty()) return false;   // displacement needs the GPU
+  if (S.has_vary) return false;   // the grids of the volumes are still in use
   if (S.motion && (!mbuf || motion_size(d) > mbuf.size)) return false;
   if (S.ninstattr && instattr.size < u64(d.ninst) * S.ninstattr * 16) return false;
   Slot &s = slots[islot % 2]; if (G.fence->GetCompletedValue() < s.done || d.ninst > cap_inst || !cam || cam.size < d.cam.steps.size() * 4 || !vals || vals.size < d.values.size() * 4) return false;
@@ -219,7 +245,9 @@ void Renderer::ask_samples(const std::function<void(ID3D12GraphicsCommandList4 *
 void Renderer::render(FrameData &d, FrameData *next, const std::function<void()> &started) {
   double t0 = now(); Slot &s = slots[islot++ % 2]; G.wait(s.done); if (ready != &d) upload(d, next, s); ready = nullptr; double t1 = now(); memset(pass_time, 0, sizeof pass_time); mat_time.assign(S.mats.size(), 0); fill_time = mat_time; u64 va = s.up.va() + s.cb_at; auto bindcb = [&](ID3D12GraphicsCommandList4 *c) { c->SetComputeRootConstantBufferView(1, va); };
   { auto &L = G.begin(); auto *c = L.c.Get(); for (auto &x : s.copies) c->CopyBufferRegion(x.dst, x.off, s.up.r.Get(), x.src, x.n); G.submit(L); }
-  { auto &L = G.begin(); auto *c = L.c.Get(); bindcb(c); stamp(c, T_ACCEL); accel(c, d, s); c->SetPipelineState(p_clear.Get()); c->SetComputeRoot32BitConstant(0, 0, 0); c->Dispatch((nslots + 63) / 64, 1, 1); c->SetPipelineState(p_args.Get()); c->SetComputeRoot32BitConstant(0, 3, 0); c->Dispatch(1, 1, 1); stamp(c, -1); if (o.stats) c->ResolveQueryData(qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, nq, rb_time.r.Get(), 0); s.done = G.submit(L); if (o.stats) { G.wait(s.done); collect(); } }
+  { auto &L = G.begin(); auto *c = L.c.Get(); bindcb(c); stamp(c, T_ACCEL); accel(c, d, s);
+    for (auto &x : s.grids) for (u32 k = 0; k < 3; k++) { if (!k) c->SetPipelineState(p_grid.Get()); u32 pc[4] = {x.first, x.second, k, 0}; c->SetComputeRoot32BitConstants(0, 4, pc, 0); c->Dispatch((x.second + 63) / 64, 1, 1); G.uav_barrier(c); }
+    c->SetPipelineState(p_clear.Get()); c->SetComputeRoot32BitConstant(0, 0, 0); c->Dispatch((nslots + 63) / 64, 1, 1); c->SetPipelineState(p_args.Get()); c->SetComputeRoot32BitConstant(0, 3, 0); c->Dispatch(1, 1, 1); stamp(c, -1); if (o.stats) c->ResolveQueryData(qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, nq, rb_time.r.Get(), 0); s.done = G.submit(L); if (o.stats) { G.wait(s.done); collect(); } }
   if (started) started();
   // keep two submissions in flight; each is sized to stay well below the driver time-out
   std::deque<std::pair<u64, int>> fly; int ring = 0; bool done = false; double tb = now(); u32 iters = 0, left0 = 0, it0 = 0; u32 *cnt = (u32 *)rb_count.map; memset(cnt, 0, 256 * CNT_N * 4); u32 last[CNT_N] = {}; double gpu_t0 = now();

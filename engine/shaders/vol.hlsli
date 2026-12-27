@@ -57,8 +57,10 @@ float vx_next(float t) { return asfloat(asuint(t) - 1u); }    // start of the re
 
 /* ---- coefficients */
 struct VRay { uint vis, flags, b0, transparent; };    // what Light Path nodes ask for
-void vol_eval(VStack s, VRay r, out HyVolume v) {
-  hy_volume_init(v); StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND];
+#define VE_EVEN 1u     // the volumes that are the same everywhere
+#define VE_VARY 2u     // those that vary in space, at P
+void vol_eval_add(VStack s, VRay r, float3 P, uint which, inout HyVolume v) {
+  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND];
   for (uint i = 0; i < VS_N && s.e[i] != VS_NONE; i++) {
     ShadeCtx c = (ShadeCtx)0; uint mat;
     if (s.e[i] == VS_WORLD) mat = F.world_volume;
@@ -66,15 +68,87 @@ void vol_eval(VStack s, VRay r, out HyVolume v) {
       const uint inst = s.e[i] >> 8; const InstRec I = ib[inst]; if ((r.vis & HY_VIS_SHADOW) && !(~I.hidden & HY_VIS_SHADOW)) continue;
       mat = bb[mb[I.mesh].bind + (s.e[i] & 255u)].x; c.inst = inst; c.mesh = I.mesh; c.o2w = m34(I.o2w); c.w2o = m34(I.w2o); c.obj_random = I.random; c.obj_color = I.color; c.particle = I.pad;
     }
+    float3 Po = 0, Pg = 0;
+#if HY_VARY
+    const bool vary = (mat_flags(mat) & MF_VARY) != 0; if (!(which & (vary ? VE_VARY : VE_EVEN))) continue;
+    if (vary) { StructuredBuffer<VGrid> gb = ResourceDescriptorHeap[H_VGRID]; const VGrid g = gb[rd(H_VGINST, c.inst) + (s.e[i] & 255u)]; c.P = P; Po = hy_transform_point(c.w2o, P); Pg = Po * g.gs - g.gl; }
+#endif
     c.vis = r.vis; c.path_flags = r.flags & 7u; c.bounce = r.b0 & 255u; c.diffuse_bounce = (r.b0 >> 8) & 255u; c.glossy_bounce = (r.b0 >> 16) & 255u; c.transmission_bounce = r.b0 >> 24; c.transparent_bounce = r.transparent; c.min_ray_pdf = HY_FLT_MAX;
-    hy_volume_add(mat, c, v);
+    if (which & VE_EVEN) hy_volume_even(mat, c, Po, Pg, v);
+    if (which & VE_VARY) hy_volume_vary(mat, c, Po, Pg, v);
   }
 }
+void vol_eval(VStack s, VRay r, float3 P, uint which, out HyVolume v) { hy_volume_init(v); vol_eval_add(s, r, P, which, v); }
 float vol_span(float a, float b) { return clamp(b - a, 0.0f, 1e25f); }    // finite: 0 * infinity must stay 0
 // (1 - exp(-s d)) / s, exact for small s d too
 float3 vol_length(float3 s, float d) {
   const float3 y = s * d; return select(abs(y) < 0.05f, d * (1.0f - y * (0.5f - y * (1.0f / 6.0f - y * (1.0f / 24.0f)))), (1.0f - exp(-y)) / s);
 }
+#if HY_VARY
+/* ---- volumes that vary in space. A coarse grid per object holds the mean extinction of each cell and a bound of the difference to it (vgrid.hlsl).
+ * Along a ray the mean is integrated exactly; random events in proportion to the bound correct for the difference (residual ratio tracking), so the
+ * picture does not depend on how good the grid is, only its noise does. (Where the bound is too low the correction would be negative; it stops at 0. With the
+ * floor that vgrid.hlsl gives the bound that is a few events in a whole picture.) */
+static uint vt_state;       // random numbers for the events
+void vt_seed(uint a, uint b, uint c) { vt_state = hash_hp(a ^ hash_hp(b ^ hash_hp(c))); }
+float vt_rand() { vt_state = vt_state * 747796405u + 2891336453u; uint w = ((vt_state >> ((vt_state >> 28) + 4u)) ^ vt_state) * 277803737u; return u2f((w >> 22) ^ w); }
+float vt_step() { return -log(max(1.0f - vt_rand(), 1e-10f)); }
+
+// The grids of a piece of the ray and the ray in their cells; the first one by itself, more are rare
+struct VRayGrid { float3 o; uint first; float3 d; uint dims; };
+static uint vg_n, vg_flags; static VRayGrid vg_0, vg_more[VS_N - 1];
+static struct { float3 sigma_t, sigma_s, emission; } vg_even;      // the sum of the other volumes there
+void vol_open(VStack s, VRay r, float3 O, float3 D) {
+  vg_n = 0; vg_flags = 0; HyVolume v; hy_volume_init(v);
+  StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND]; StructuredBuffer<VGrid> gb = ResourceDescriptorHeap[H_VGRID];
+  for (uint i = 0; i < VS_N && s.e[i] != VS_NONE; i++) {
+    const uint inst = s.e[i] >> 8, slot = s.e[i] & 255u;
+    if (s.e[i] == VS_WORLD || !(mat_flags(bb[mb[ib[inst].mesh].bind + slot].x) & MF_VARY)) { VStack one = s; one.e[0] = s.e[i]; one.e[1] = VS_NONE; vol_eval_add(one, r, O, VE_EVEN, v); continue; }
+    if ((r.vis & HY_VIS_SHADOW) && !(~ib[inst].hidden & HY_VIS_SHADOW)) continue;
+    const VGrid g = gb[rd(H_VGINST, inst) + slot]; const float3x4 M = m34(ib[inst].w2o); VRayGrid q;
+    q.o = (hy_transform_point(M, O) - g.lo) * g.inv; q.d = hy_transform_dir(M, D) * g.inv; q.dims = g.dims; q.first = g.first; if (vg_n == 0) vg_0 = q; else vg_more[vg_n - 1] = q; vg_flags |= g.flags; vg_n++;
+  }
+  vg_even.sigma_t = v.sigma_t; vg_even.sigma_s = v.sigma_s; vg_even.emission = v.emission;
+}
+struct VCell { float3 c; float b; float t1; };      // mean, bound and end of the cells at t
+void vol_cell_in(VRayGrid g, float t, inout VCell r) {
+  const float3 o = g.o, d = g.d, p = o + d * t; const int3 n = int3(g.dims & 255u, (g.dims >> 8) & 255u, (g.dims >> 16) & 255u); const float3 q = float3(n);
+  const bool3 still = abs(d) < 1e-20f; const float3 id = 1.0f / select(still, 1.0f, d);
+  if (any(p < -0.01f) || any(p > q + 0.01f)) {      // outside of the box: until the ray gets there
+    const float3 a = -o * id, b = (q - o) * id, lo = select(still, -HY_FLT_MAX, min(a, b)), hi = select(still, HY_FLT_MAX, max(a, b)); const float t0 = max3(lo), t2 = min(hi.x, min(hi.y, hi.z));
+    if (t0 > t && t0 < t2) r.t1 = min(r.t1, t0);
+    return;
+  }
+  // rounding can leave the ray on the near side of a boundary that it has crossed
+  const int3 go = select(d > 0.0f, 1, 0); int3 k = clamp(int3(floor(p)), 0, n - 1); float3 e = select(still, HY_FLT_MAX, (float3(k + go) - o) * id);
+  const bool3 behind = e <= t; const int3 k2 = k + 2 * go - 1; const bool3 in_ = and(k2 >= 0, k2 < n);
+  e = select(behind, select(in_, (float3(k2 + go) - o) * id, HY_FLT_MAX), e); k = select(and(behind, in_), k2, k);
+  StructuredBuffer<float4> gc = ResourceDescriptorHeap[H_VGCELL]; const float4 x = gc[g.first + uint(k.x + n.x * (k.y + n.y * k.z))]; r.c += x.xyz; r.b += x.w; r.t1 = min(r.t1, min(e.x, min(e.y, e.z)));
+}
+VCell vol_cell(float t, float tend) {
+  VCell r; r.c = 0; r.b = 0; r.t1 = tend;
+  if (vg_n > 0) vol_cell_in(vg_0, t, r);
+  [branch] if (vg_n > 1) for (uint i = 1; i < vg_n; i++) vol_cell_in(vg_more[i - 1], t, r);
+  r.t1 = min(max(r.t1, t + max(abs(t) * 2e-7f, 1e-20f)), tend); return r;
+}
+static float vt_tau, vt_mean;     // of the grids (not random): optical depth so far, extinction at the last point
+// Transmittance of a piece after vol_open()
+float3 vol_track(VStack s, VRay r, float3 O, float3 D, float t0, float t1) {
+  const float d = vol_span(t0, t1); float3 T = exp(-vg_even.sigma_t * d); const float even = avg3(vg_even.sigma_t); vt_tau += even * d; vt_mean = even;
+  if (!vg_n) return T;
+  float t = t0, left = vt_step();
+  for (uint k = 0; k < 8192u && t < t1; k++) {
+    const VCell c = vol_cell(t, t1); const float3 T0 = T; vt_tau += avg3(c.c) * (c.t1 - t); vt_mean = even + avg3(c.c);
+    T *= exp(-c.c * (c.t1 - t));
+    for (uint j = 0; j < 4096u && left < c.b * (c.t1 - t); j++) {
+      t += left / c.b; left = vt_step(); HyVolume v; vol_eval(s, r, O + D * t, VE_VARY, v); T *= max(1.0f - (v.sigma_t - c.c) / c.b, 0.0f);
+    }
+    left -= max(c.b * (c.t1 - t), 0.0f); t = c.t1;
+    const float m = max3(abs(T)); if (m < 1e-3f) { if (!(m > 0.0f) || vt_rand() < 0.5f) return 0.0f; T *= 2.0f; }
+  }
+  return T;
+}
+#endif
 // Transmittance from tmin to tmax; the stack is moved along
 float3 vol_transmittance(float3 O, float3 D, float tmin, float tmax, VRay r, inout VStack s) {
   float3 T = 1.0f; float t0 = tmin;
@@ -82,11 +156,15 @@ float3 vol_transmittance(float3 O, float3 D, float tmin, float tmax, VRay r, ino
     const float end = vx_find(O, D, t0, tmax, r.vis); const bool more = vx_more;
     for (uint i = 0; i <= vx_n; i++) {
       const float t1 = i < vx_n ? vx_t[i] : end;
-      if (t1 > t0 && s.e[0] != VS_NONE) { HyVolume v; vol_eval(s, r, v); T *= exp(-v.sigma_t * vol_span(t0, t1)); }
+#if HY_VARY
+      if (t1 > t0 && s.e[0] != VS_NONE) { vol_open(s, r, O, D); T *= vol_track(s, r, O, D, t0, t1); }
+#else
+      if (t1 > t0 && s.e[0] != VS_NONE) { HyVolume v; vol_eval(s, r, O, VE_EVEN, v); T *= exp(-v.sigma_t * vol_span(t0, t1)); }
+#endif
       if (i < vx_n) vs_cross(s, vx_e[i]);
       t0 = max(t0, t1);
     }
-    if (!more || !(max3(T) > 0.0f)) break;
+    if (!more || !(max3(abs(T)) > 0.0f)) break;
     t0 = vx_next(end);
   }
   return T;

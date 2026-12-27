@@ -236,7 +236,12 @@ class Mat:
         if var is None: return self.mk('d', 'c.bary', cost=0, reads=('bary',))
         return self.mk('d', '(c.bary + float2(c.du.{0}, c.dv.{0}) * {1})'.format('xy'[var[0]], fnum(var[1])), cost=2, reads=('bary',))
 
-    def Pobj(self, var): return self.mk('v', 'hy_transform_point(c.w2o, {0})', self.P(var), cost=9, reads=('P',))
+    def Pobj(self, var):
+        if self.mode == 'volume': return self.mk('v', 'Po', cost=0, reads=('Po',))
+        return self.mk('v', 'hy_transform_point(c.w2o, {0})', self.P(var), cost=9, reads=('P',))
+    def generated(self, var):
+        if self.mode == 'volume': return self.mk('v', 'Pg', cost=0, reads=('Pg',))            # volume_normalized_position()
+        return self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(var), cost=20, reads=('attr',))
     def attr(self, name): return self.slot(self.attrs, 'attr:' + name)
     def uv(self, name, var): return self.mk('d', 'hy_uv(c, %du, {0})' % self.slot(self.uvs, 'uv:' + name), self.bary(var), cost=15, reads=('uv',))
 
@@ -522,7 +527,7 @@ class Mat:
     def coord(self, n, var):
         """Vector input of a procedural texture, Generated when unlinked."""
         if self.linked(n, 'Vector'): return self.inp(n, 'Vector', 'v', var)
-        return self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(var), cost=20, reads=('attr',))
+        return self.generated(var)
 
     def n_TEX_NOISE(self, n, p, s, var):
         f = lambda k: self.inp(n, k, 'f', var)
@@ -705,7 +710,7 @@ class Mat:
         if p.get('from_instancer'): self.bad(n, 'From Instancer')
         if s == 'Object': return self.Pobj(var), 'v'
         if s == 'UV': return self.mk('v', 'float3({0}, 0.0f)', self.uv('', var), cost=0), 'v'
-        if s == 'Generated': return self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(var), cost=20, reads=('attr',)), 'v'
+        if s == 'Generated': return self.generated(var), 'v'
         if s == 'Normal': return self.mk('v', 'hy_texco_normal(c)', cost=12, reads=('N',)), 'v'
         if s == 'Camera': return self.mk('v', 'hy_texco_camera(c, {0})', self.P(var), cost=9, reads=('cam',)), 'v'
         if s == 'Reflection' and not var: return self.mk('v', 'hy_texco_reflection(c)', cost=6, reads=('N', 'I')), 'v'
@@ -716,6 +721,7 @@ class Mat:
         return self.mk('v', 'float3({0}, 0.0f)', self.uv(p['uv_map'], var), cost=0), 'v'
 
     def any_attr(self, n, name, s, var):
+        if self.mode == 'volume': return (self.c(0), 'f') if s in ('Fac', 'Alpha') else (self.c([0, 0, 0]), 'c' if s == 'Color' else 'v')      # a point inside is on no face
         i, b = self.attr(name), self.bary(var)
         if s == 'Fac': return self.mk('f', 'hy_attr_f(c, %du, {0})' % i, b, cost=15, reads=('attr',), zero=True, one=True), 'f'
         if s == 'Alpha': return self.mk('f', '{0}.w', self.mk('q', 'hy_attr4(c, %du, {0})' % i, b, cost=20, reads=('attr',)), cost=0, zero=True, one=True), 'f'
@@ -857,7 +863,7 @@ class Mat:
         return [(self.nodes[k], w) for k, w in R.items()]
 
     def volume_code(self):
-        """HLSL body that adds what the Volume output of the material does to v (HyVolume), the number of phase functions, and whether it depends on the kind of ray; or None.
+        """HLSL body that adds what the Volume output of the material does to v (HyVolume), the number of phase functions, whether it depends on the kind of ray, and what in space it depends on; or None.
         svm_node_closure_volume(), svm_node_principled_volume(), svm_node_volume_coefficients()"""
         if not self.linked(self.output(), 'Volume'): return None
         saved = self.ir, self.memo, self.mode, set(self.flags), self.attrs, self.uvs, self.tangents
@@ -890,10 +896,10 @@ class Mat:
             elif t == 'EMISSION': st.append(Stmt('v.emission += {0};', (self.splat(self.mul(self.mul(v('Color'), f('Strength')), w)),)))
             else: self.bad(n, 'shader node in the volume is not supported')
         used = set().union(*(x.reads for s in st for x in reach(s.args))) if st else set()
-        if used - {'vis', 'particle'}: raise Unsupported(f'material "{self.name}": the volume varies in space ({", ".join(sorted(used - {"vis", "particle"}))})')
+        if used - {'vis', 'particle', 'P', 'Po', 'Pg', 'img'}: raise Unsupported(f'material "{self.name}": input of the volume ({", ".join(sorted(used - {"vis", "particle", "P", "Po", "Pg", "img"}))})')
         body = emit(self.ir, st)
         self.ir, self.memo, self.mode, self.flags, self.attrs, self.uvs, self.tangents = saved
-        return body, phases, 'vis' in used
+        return body, phases, 'vis' in used, used & {'P', 'Po', 'Pg'}
 
     def zero_in(self, n, name):
         """The feature is off: unlinked and exactly 0."""
@@ -1382,7 +1388,7 @@ def compile_one(index, name, tree, opt):
     nd = len(m.decls)
     vol = m.volume_code()
     if vol:                                                      # its tables go to volume_mat.hlsli
-        volume = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls) if i >= nd or 'hy_ramp%d(' % i in vol[0]) + 'void hy_volume_%d(ShadeCtx c, inout HyVolume v)\n{\n%s}\n' % (index, vol[0])
+        volume = ''.join(ramp_decl(i, d) for i, d in enumerate(m.decls) if i >= nd or 'hy_ramp%d(' % i in vol[0]) + 'void hy_volume_%d(ShadeCtx c, float3 Po, float3 Pg, inout HyVolume v)\n{\n%s}\n' % (index, vol[0])
         volume = volume.replace('hy_ramp', 'hy_vol%d_ramp' % index)
         check_tables(m.decls, f'material "{name}"')
         del m.decls[nd:]
@@ -1445,7 +1451,7 @@ def compile_one(index, name, tree, opt):
                 uses_ao='ao' in m.flags, subsurface='sss' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, displaces=bool(move), max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
-    if vol: meta['volume'] = dict(phases=vol[1], by_ray=vol[2], surface=m.linked(m.output(), 'Surface'), code=volume)
+    if vol: meta['volume'] = dict(phases=vol[1], by_ray=vol[2], varies=bool(vol[3]), generated='Pg' in vol[3], emits='v.emission' in vol[0] or 'hy_vol_glow' in vol[0], own=bool(re.search(r'\bc\.(P|o2w|w2o|obj_\w+|particle|inst)\b|hy_inst_attr|hy_\w*particle\w*\(c', vol[0])), surface=m.linked(m.output(), 'Surface'), code=volume)
     if cut:
         meta['cut_table_bytes'] = cut_bytes
         ren = lambda s: s.replace('hy_ramp', 'hy_cut%d_ramp' % index)
@@ -1565,8 +1571,11 @@ def build(src, out, only=None, quiet=False, batch=True):
     write(os.path.join(out, 'cutout.hlsli'), s)
     if vols:
         s = '/* SPDX-License-Identifier: Apache-2.0\n * Generated by compiler/compile_materials.py: volumes. */\n#ifndef HAYATE_VOLUME_MAT_HLSLI\n#define HAYATE_VOLUME_MAT_HLSLI\n#include "nodes.hlsli"\n#include "volume.hlsli"\n\n'
-        s += '\n'.join(c for _, c in vols) + '\n/* Adds what the volume of a material absorbs, scatters and emits. Needs the transforms and object data of c. */\nvoid hy_volume_add(uint mat, ShadeCtx c, inout HyVolume v)\n{\n  switch (mat) {\n'
-        s += ''.join('    case %du: hy_volume_%d(c, v); break;\n' % (i, i) for i, _ in vols) + '    default: break;\n  }\n}\n#endif\n'
+        vary = {m['index'] for m in metas if m.get('volume', {}).get('varies')}
+        s += '\n'.join(c for _, c in vols) + '\n/* Adds what the volume of a material absorbs, scatters and emits at c.P. Needs the transforms and object data of c. Po, Pg: the point in object space and in Generated coordinates.\n * One function for the volumes that are the same everywhere, one for those that vary in space. */\n'
+        for nm, pick in ('even', lambda i: i not in vary), ('vary', lambda i: i in vary):
+            s += 'void hy_volume_%s(uint mat, ShadeCtx c, float3 Po, float3 Pg, inout HyVolume v)\n{\n  switch (mat) {\n' % nm + ''.join('    case %du: hy_volume_%d(c, Po, Pg, v); break;\n' % (i, i) for i, _ in vols if pick(i)) + '    default: break;\n  }\n}\n'
+        s += '#endif\n'
         write(os.path.join(out, 'volume_mat.hlsli'), s)
     J = dict(version=1, materials=metas, values=opt['values'], shared=share(units, metas, out, lib))
     if opt.get('image_names') is not None: J['probe_image_names'] = opt['image_names']

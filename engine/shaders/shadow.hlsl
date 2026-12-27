@@ -42,6 +42,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; const uint bit = of_volume ? KEY_NOWAIT2 : KEY_NOWAIT; uint was; bool on = !blocked;
   [branch] if (on) {
     RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; VRay r; r.vis = HY_VIS_SHADOW; r.flags = 0; r.b0 = (pr[slot].b0 & ~255u) | uint(bounce); r.transparent = s.tbounce & 0xffffu;
+#if HY_VARY
+    vt_seed(rec, pr[slot].sample * 64u + uint(bounce), asuint(s.D.x) ^ asuint(s.P.y));
+#endif
     VStack st = vs_load(F.nslots + rec); s.L *= vol_transmittance(s.P, s.D, s.tmin, min(h.t, d.TMax), r, st); on = max3(s.L) > 0.0f;
     if (on && h.t < HY_FLT_MAX) { sb[rec].L = s.L; vs_store(F.nslots + rec, st); }
   }

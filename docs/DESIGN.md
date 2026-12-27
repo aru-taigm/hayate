@@ -169,7 +169,7 @@ A closure slot can hold a BSSRDF. It has no value for a pair of directions; when
 
 ## Volumes
 
-Compiled only into scenes that have volumes (`HY_VOLUME`); all others trace exactly as before. The density has to be constant within an object. The exporter and the compiler refuse everything else.
+Compiled only into scenes that have volumes (`HY_VOLUME`); all others trace exactly as before. The density can vary in space inside objects, by textures and coordinates; the volume of the world has to be the same everywhere. The exporter and the compiler refuse everything else.
 
 - Every path carries a stack of the volumes it is in (`U_VSTACK`, eight entries, instance and material). `prepare.hlsl` finds the volumes around the camera, crossing a boundary adds or removes an entry, and the world's volume is an entry that never leaves.
 - `volume.hlsl` runs between the trace and the shade pass. It collects the boundaries in front of the hit, so a ray crosses several volumes in one step, and has closed forms for transmittance and emission. A path either scatters in one of the pieces or goes on to the surface.
@@ -179,8 +179,18 @@ Compiled only into scenes that have volumes (`HY_VOLUME`); all others trace exac
 - Lengths are kept finite (`vol_span()`): an endless ray through empty space would give 0 times infinity.
 - If the density depends on the kind of ray, shadow rays and scattered rays disagree and the picture depends on the MIS weights. `env_pick_segment()` then repeats how often Cycles' light tree picks the world for a segment.
 
+Volumes that vary in space (`HY_VARY`, only in scenes that have one):
+- The compiler makes a function of the point in object space, in Generated coordinates and in world space (`hy_volume_vary()`), apart from the one for even volumes (`hy_volume_even()`). Attributes of a mesh are 0 inside it, as in Cycles.
+- `vgrid.hlsl` samples each one into a coarse grid over the box of the mesh, at most 2^13 cells: the mean extinction of a cell and a bound of the difference to it. The grids are made again only if something they depend on has changed. Copies of an object share one if its shader does not read the object or the world.
+- Along a ray (`vol_open()`, `vol_cell()`, `vol_track()`) the mean is integrated exactly and points at random correct the difference (residual ratio tracking). The picture therefore does not depend on how good the grid is, only its noise does, as long as the bound holds. The bound comes from 128 points per cell plus a part of the neighbours and of the largest value; with 16 points and a smaller floor a scene was 0.05 % too bright.
+- Limit: something so small that all points of a cell and its neighbours miss it is not seen.
+- In the walk of a path every such point is also a candidate to scatter at, chosen by a reservoir. There are at least `VOL_EVENTS` of them along the volume; five gave the least noise for the time.
+- Light from lamps: half of the points by the angle seen from the lamp, half the candidate of the walk. Its density is not known exactly, so the MIS weights come from the density that the grid alone would give. Weights only have to add up to 1.
+- More cells are not better: walking through them costs more than the points they save (2^18 cells took twice the time of 2^12 at the same noise).
+
 Findings about Cycles:
 - A volume that is hidden from shadow rays does not weaken light, but it still scatters it.
 - With a volume in the world, lamps with an extent and MIS lose about 1 % of their light. Its pictures with and without MIS of the lamp differ by that much, ours do not. The test scene switches MIS off for its round lamp.
+- The same happens with a volume in an object, and it can be much more: in a scene with a haze box and a rectangle lamp of 6 km that passes through it, Cycles is 10 % darker with MIS of the lamp than without, and in a real scene with many lamps a wall lost a third of its light. Hayate gives the same with and without MIS, and that agrees with Cycles without MIS.
 - Lamps with MIS switched off are visible to the camera only if some other lamp with an extent has MIS.
 - The light tree counts the sun of a sky texture as part of the world's energy.
