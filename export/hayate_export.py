@@ -215,7 +215,7 @@ def needs(tree, name):
             if 'Random Per Island' in u: S.add('island')
             if 'Pointiness' in u: raise Unsupported(f'{name}/{k}: Pointiness')
             if 'Tangent' in u: S.add('attr:generated')
-        elif t in ('HAIR_INFO', 'PARTICLE_INFO', 'POINT_INFO', 'VOLUME_INFO'): raise Unsupported(f'{name}/{k}: {t}')
+        elif t in ('HAIR_INFO', 'POINT_INFO', 'VOLUME_INFO'): raise Unsupported(f'{name}/{k}: {t}')
         elif 'BSDF' in t and 'Tangent' in n['in_types'] and (k, 'Tangent') not in linked and (n['ins'].get('Anisotropic', n['ins'].get('Anisotropy', 0)) or (k, 'Anisotropic') in linked or (k, 'Anisotropy') in linked): S.add('attr:generated')
     return S
 

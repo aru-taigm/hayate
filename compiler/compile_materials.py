@@ -1146,7 +1146,7 @@ def compile_one(index, name, tree, opt):
         if cut3:
             nb = 'n%d' % len(fields)                          # the bumped normal is one more cached value
             fields = fields + [(nb, 'n')]
-            fix = '  material_bump(c);\n  y.%s = c.N;\n' % nb + fix
+            fix = '  const float3 hy_n0 = c.N;       /* the cache packs normals relative to the unbumped one */\n  material_bump(c);\n  y.%s = c.N;\n' % nb + fix + '  c.N = hy_n0;\n'
             live = '  c.N = y.%s;\n' % nb + live
             scost += bump[1]
     d += ['#define HY_CAUSTICS_REFLECTIVE %d' % opt['caustics_reflective'], '#define HY_FILTER_GLOSSY %s' % fnum(1 / opt['blur_glossy'] if opt['blur_glossy'] > 0 else 0),
