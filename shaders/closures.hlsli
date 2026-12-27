@@ -27,6 +27,8 @@ bool hy_cl_is_ggx(uint type) { return type >= HY_CL_GGX; } /* any microfacet lob
 bool hy_cl_is_beckmann(uint type) { return (type & HY_CL_BECKMANN) != 0u; }
 uint hy_cl_base(uint type) { return type & (HY_CL_BECKMANN - 1u); }
 /* Sheen lies in this range, as in Cycles (bump shadowing, lamp visibility). */
+/* Microfacet lobes that light goes through. */
+bool hy_cl_transmits(uint type) { return hy_cl_base(type) >= HY_CL_GGX_GLASS && hy_cl_base(type) <= HY_CL_GGX_THIN; }
 bool hy_cl_is_diffuse(uint type) { return type >= HY_CL_DIFFUSE && type <= HY_CL_TRANSLUCENT; }
 
 /* ---- closure/bsdf_util.h -------------------------------------------------- */
@@ -228,6 +230,10 @@ void hy_closure_init(out Closure cl)
   cl.T = 0.0f;
   cl.alpha_y = 0.0f;
 #endif
+#ifdef HY_GLASS
+  cl.tint = 0.0f;
+  cl.ior_front = 1.0f;
+#endif
 }
 /* bsdf_alloc(): false when the closure is dropped. */
 bool hy_bsdf_alloc(inout Closure cl, float3 weight)
@@ -297,10 +303,8 @@ float3 hy_oren_nayar_intensity(Closure cl, float3 v, float3 l)
 
 /* ---- closure/bsdf_microfacet.h -------------------------------------------------------------- */
 
-void hy_ggx_preserve_energy(inout Closure cl, float3 I, float rough, float3 Fss)
+void hy_preserve_energy(inout Closure cl, float E, float E_avg, float3 Fss)
 {
-  const float E = hy_ggx_E(rough, dot(I, cl.N));
-  const float E_avg = hy_ggx_Eavg(rough);
   const float missing = (1.0f - E) / E;
   cl.energy_scale = 1.0f + missing;
   if (any(Fss != 1.0f)) {
@@ -309,6 +313,10 @@ void hy_ggx_preserve_energy(inout Closure cl, float3 I, float rough, float3 Fss)
     cl.weight *= darkening;
     cl.sample_weight *= hy_average(darkening);
   }
+}
+void hy_ggx_preserve_energy(inout Closure cl, float3 I, float rough, float3 Fss)
+{
+  hy_preserve_energy(cl, hy_ggx_E(rough, dot(I, cl.N)), hy_ggx_Eavg(rough), Fss);
 }
 float hy_ggx_lambda(float alpha2, float cos_N)
 {
@@ -645,6 +653,230 @@ void hy_setup_glossy(inout Closure cl, ShadeCtx c, float3 weight, float3 N, floa
   }
 }
 
+#ifdef HY_GLASS
+/* ---- Glass (closure/bsdf_microfacet.h) -------------------------------------------------------------------- */
+
+bool hy_refractive_caustics(ShadeCtx c)
+{
+#if HY_CAUSTICS_REFRACTIVE
+  return true;
+#else
+  return (c.vis & HY_VIS_DIFFUSE) == 0u;
+#endif
+}
+/* Albedo of a white glass and its average, from slices of the tables ggx_glass_E and ggx_glass_inv_E at one IOR. */
+#define HY_GLASS_SLICE(NAME, T, TA, TI, TIA) \
+  HY_SCHLICK_SLICE(NAME##_f, T) \
+  HY_SCHLICK_SLICE(NAME##_b, TI) \
+  float2 NAME(float rough, float mu, bool inverse) \
+  { \
+    const float p = saturate(rough) * 15.0f; \
+    const uint i = min((uint)p, 15u); \
+    const uint n = min(i + 1u, 15u); \
+    return inverse ? float2(NAME##_b(rough, mu), hy_mix(TIA[i], TIA[n], p - (float)i)) : \
+                     float2(NAME##_f(rough, mu), hy_mix(TA[i], TA[n], p - (float)i)); \
+  }
+#ifdef HY_GLASS_DECL
+HY_GLASS_DECL
+#endif
+/* Glass BSDF and the transmission of the Principled BSDF. f0: at normal incidence. tint_r, tint_t: colour of the reflected and
+ * of the refracted light. s_albedo: ggx_gen_schlick_ior_s lookup for ior. E: albedo and average albedo when multi. */
+void hy_setup_glass(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float ior, float3 f0, float3 tint_r,
+                    float3 tint_t, float s_albedo, bool multi, float2 E)
+{
+  if (!hy_reflective_caustics(c)) {
+    tint_r = 0.0f;
+  }
+  if (!hy_refractive_caustics(c)) {
+    tint_t = 0.0f;
+  }
+  if (!(hy_reflective_caustics(c) || hy_refractive_caustics(c)) || !hy_bsdf_alloc(cl, weight)) {
+    return;
+  }
+  cl.N = N;
+  cl.alpha = rough * rough;
+  cl.ior_front = ior;
+  cl.ior = c.backfacing ? 1.0f / ior : ior;
+  cl.f0 = saturate(f0);
+  cl.tint = tint_r;
+  cl.fb = tint_t;
+  const float3 F = hy_mix(cl.f0, (float3)1.0f, s_albedo);
+  cl.sample_weight *= hy_average(F * tint_r + (1.0f - F) * tint_t);
+  if (multi) {
+    float3 Fss = tint_t;
+    if (all(tint_t == 0.0f)) {
+      const float F0 = hy_F0_from_ior(cl.ior);
+      const float s = saturate((hy_fresnel_dielectric_Fss(cl.ior) - F0) / (1.0f - F0));
+      Fss = tint_r * hy_mix(cl.f0, (float3)1.0f, s);
+    }
+    hy_preserve_energy(cl, E.x, E.y, Fss);
+  }
+}
+void hy_setup_refraction(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float ior)
+{
+  if (hy_refractive_caustics(c) && hy_bsdf_alloc(cl, weight)) {
+    cl.N = N;
+    cl.alpha = saturate(rough * rough);
+    cl.ior_front = ior;
+    cl.ior = c.backfacing ? 1.0f / ior : ior;
+  }
+}
+
+/* A thin sheet of glass: light bounces between its two faces, bsdf_thin_glass_fresnel(). transmitted: which of the two sums. */
+float3 hy_thin_fresnel(ShadeCtx c, float3 N, float ior, float3 spec_tint, float3 tint, bool transmitted)
+{
+  const float cos_i = dot(N, c.I);
+  const float F0 = hy_F0_from_ior(ior);
+  const float s = saturate((hy_fresnel_dielectric(cos_i, ior) - F0) / (1.0f - F0));
+  const float3 F = hy_mix(F0 * spec_tint, (float3)1.0f, s);
+  const float3 r = hy_reflective_caustics(c) ? F : (float3)0.0f;
+  const float3 t = hy_refractive_caustics(c) ? 1.0f - F : (float3)0.0f;
+  const float t2 = ior * ior - (1.0f - cos_i * cos_i);
+  const float3 a = (t2 > 0.0f) ? pow(max(tint, 0.0f), ior / sqrt(t2)) : (float3)0.0f;
+  const float3 T = hy_safe_divide_color(a * t * t, 1.0f - (r * a) * (r * a));
+  return transmitted ? T : r + T * r * a;
+}
+/* bsdf_thin_glass_transmission_roughness(), alpha in and out */
+float hy_thin_alpha(float alpha, float ior)
+{
+  return saturate(alpha * sqrt(max(3.4f * (ior - 1.0f) * hy_sqr(ior - 0.5f) / (ior * ior * ior), 0.0f)));
+}
+/* A smooth sheet does not bend light: for all but camera rays it is transparent instead of a closure. */
+bool hy_thin_clear(ShadeCtx c, float alpha) { return (c.vis & HY_VIS_CAMERA) == 0u && hy_ggx_is_specular(alpha * alpha); }
+float3 hy_thin_transparency(ShadeCtx c, float3 weight, float3 N, float rough, float ior, float3 spec_tint, float3 tint)
+{
+  return hy_thin_clear(c, hy_thin_alpha(rough * rough, ior)) ? weight * hy_thin_fresnel(c, N, ior, spec_tint, tint, true) : (float3)0.0f;
+}
+void hy_setup_thin(inout Closure cl, ShadeCtx c, float3 weight, float3 N, float rough, float ior, float3 spec_tint, float3 tint)
+{
+  const float alpha = hy_thin_alpha(rough * rough, ior);
+  if (!hy_thin_clear(c, alpha) && hy_bsdf_alloc(cl, weight * hy_thin_fresnel(c, N, ior, spec_tint, tint, true))) {
+    cl.N = -N;
+    cl.alpha = alpha;
+    const float r = sqrt(alpha);
+    hy_preserve_energy(cl, hy_ggx_E(r, dot(c.I, N)), hy_ggx_Eavg(r), (float3)1.0f);
+  }
+}
+
+/* microfacet_fresnel() of the lobes above. cos_t: negative cosine of the refracted ray. */
+void hy_glass_fresnel(uint type, Closure cl, float cos_i, out float cos_t, out float3 R, out float3 T)
+{
+  type = hy_cl_base(type);
+  cos_t = 0.0f;
+  if (type == HY_CL_GGX_THIN) {
+    R = 1.0f;
+    T = 0.0f;
+    return;
+  }
+  const float t2 = cl.ior * cl.ior - (1.0f - cos_i * cos_i);
+  if (t2 > 0.0f) {
+    cos_t = -sqrt(t2) / cl.ior;
+  }
+  const float F = hy_fresnel_dielectric(cos_i, cl.ior);
+  if (type == HY_CL_GGX_REFRACT) {
+    R = 0.0f;
+    T = (F == 1.0f) ? 0.0f : 1.0f;
+    return;
+  }
+  const float F0 = hy_F0_from_ior(cl.ior);
+  const float s = (F0 < 1.0f) ? saturate((F - F0) / (1.0f - F0)) : 0.0f;
+  const float3 f = hy_mix(cl.f0, (float3)1.0f, s);
+  R = f * cl.tint;
+  T = (1.0f - f) * cl.fb;
+}
+/* Cycles also evaluates pairs of directions that no facet refracts into each other. Only its light sampling ever finds them. */
+static bool hy_no_facet;          /* set by hy_glass_eval() */
+static float3 hy_lone;            /* set by bsdf_eval(): the part of f_cos that hy_glass_sample() cannot produce */
+float3 hy_glass_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float pdf)
+{
+  hy_no_facet = false;
+  pdf = 0.0f;
+  const bool thin = hy_cl_base(type) == HY_CL_GGX_THIN;
+  const float3 I = thin ? c.I - 2.0f * dot(c.I, cl.N) * cl.N : c.I;     /* mirrored to the far side of the sheet */
+  const float cos_NI = dot(cl.N, I), cos_NO = dot(cl.N, wo);
+  const bool refr = cos_NO < 0.0f;
+  if (cos_NI <= 0.0f || hy_ggx_is_specular(cl.alpha * cl.alpha) || (thin && refr) || (hy_cl_base(type) == HY_CL_GGX_REFRACT && !refr)) {
+    return (float3)0.0f;
+  }
+  float3 H = refr ? -(cl.ior * wo + I) : I + wo;
+  const float len = length(H), inv_len = (len != 0.0f) ? 1.0f / len : 0.0f;
+  H *= inv_len;
+  const float cos_HI = dot(H, I);
+  hy_no_facet = refr && (cos_HI * dot(H, wo) >= 0.0f || cos_HI * dot(H, cl.N) <= 0.0f);     /* H points inwards when ior < 1 */
+  float cos_t;
+  float3 R, T;
+  hy_glass_fresnel(type, cl, cos_HI, cos_t, R, T);
+  const float sum = hy_average(R + T);
+  if (!(sum > 0.0f)) {
+    return (float3)0.0f;
+  }
+  float D, lambdaI, lambdaO;
+  hy_microfacet_terms(type, cl, H, I, wo, dot(cl.N, H), cos_NI, cos_NO, D, lambdaI, lambdaO);
+  const float common = D / cos_NI * (refr ? hy_sqr(cl.ior * inv_len) * abs(cos_HI * dot(H, wo)) : 0.25f);
+  const float pr = hy_average(R) / sum;
+  pdf = common * (refr ? 1.0f - pr : pr) / (1.0f + lambdaI);
+  return (refr ? T : R) * (common * cl.energy_scale / (1.0f + lambdaO + lambdaI));
+}
+/* u.z chooses between reflection and refraction. */
+bool hy_glass_sample(uint type, Closure cl, ShadeCtx c, float3 u, out float3 wo, out float3 f, out float pdf, out uint label)
+{
+  const bool thin = hy_cl_base(type) == HY_CL_GGX_THIN;
+  bool singular = hy_ggx_is_specular(cl.alpha * cl.alpha);
+  wo = -c.I;
+  f = 1e6f * cl.energy_scale;
+  pdf = 1e6f;
+  label = HY_LABEL_TRANSMIT | HY_LABEL_SINGULAR;
+  if (thin && singular) {
+    return true;
+  }
+  const float3 I = thin ? c.I - 2.0f * dot(c.I, cl.N) * cl.N : c.I;
+  const float cos_NI = dot(cl.N, I);
+  if (cos_NI <= 0.0f) {
+    return false;
+  }
+  float3 H = cl.N, local_H = float3(0.0f, 0.0f, 1.0f);
+  if (!singular) {
+    float3 X, Y;
+    hy_make_orthonormals(cl.N, X, Y);
+    const float3 local_I = float3(dot(X, I), dot(Y, I), cos_NI);
+    local_H = hy_cl_is_beckmann(type) ? hy_beckmann_sample_vndf(local_I, (float2)cl.alpha, u.xy) : hy_ggx_sample_vndf(local_I, (float2)cl.alpha, u.xy);
+    H = local_H.x * X + local_H.y * Y + local_H.z * cl.N;
+  }
+  const float cos_HI = dot(H, I);
+  float cos_HO;
+  float3 R, T;
+  hy_glass_fresnel(type, cl, cos_HI, cos_HO, R, T);
+  const float sum = hy_average(R + T);
+  if (!(sum > 0.0f)) {
+    return false;
+  }
+  const float pr = hy_average(R) / sum, inv_ior = 1.0f / cl.ior;
+  const bool refr = u.z >= pr;
+  wo = refr ? (inv_ior * cos_HI + cos_HO) * H - inv_ior * I : 2.0f * cos_HI * H - I;
+  const float cos_NO = dot(cl.N, wo), cos_NgO = thin ? -dot(c.Ng, wo) : dot(c.Ng, wo);
+  if ((cos_NgO < 0.0f) != refr || (cos_NO < 0.0f) != refr) {
+    return false;
+  }
+  singular = singular || (refr && abs(cl.ior - 1.0f) < 1e-4f);
+  f = refr ? T : R;
+  pdf = refr ? 1.0f - pr : pr;
+  if (singular) {
+    f *= 1e6f;
+    pdf *= 1e6f;
+  }
+  else {
+    float D, lambdaI, lambdaO;
+    hy_microfacet_terms(type, cl, H, I, wo, local_H.z, cos_NI, cos_NO, D, lambdaI, lambdaO);
+    const float common = D / cos_NI * (refr ? abs(cos_HI * cos_HO) / hy_sqr(cos_HO + cos_HI * inv_ior) : 0.25f);
+    pdf *= common / (1.0f + lambdaI);
+    f *= common / (1.0f + lambdaI + lambdaO);
+  }
+  f *= cl.energy_scale;
+  label = (refr || thin ? HY_LABEL_TRANSMIT : HY_LABEL_REFLECT) | (singular ? HY_LABEL_SINGULAR : HY_LABEL_GLOSSY);
+  return true;
+}
+#endif
+
 /* ---- Layers of the Principled BSDF (svm/closure.h principled_bsdf_emission) ------------------------------- */
 
 /* Coat: a GGX dielectric over the base. s_albedo: ggx_gen_schlick_ior_s lookup for eta. Returns the weight below it. */
@@ -859,6 +1091,11 @@ float3 hy_closure_eval(uint type, Closure cl, ShadeCtx c, float3 wo, out float p
       f = hy_oren_nayar_intensity(cl, c.I, wo);
     }
   }
+#ifdef HY_GLASS
+  else if (hy_cl_transmits(type)) {
+    f = hy_glass_eval(type, cl, c, wo, pdf);
+  }
+#endif
   else if (hy_cl_is_ggx(type)) {
     const float cos_NI = dot(cl.N, c.I);
     const float cos_NO = dot(cl.N, wo);
@@ -886,6 +1123,9 @@ void bsdf_eval(Surface s, ShadeCtx c, float3 wi, out float3 f_cos, out float pdf
   f_cos = 0.0f;
   float sum_pdf = 0.0f, sum_rough = 0.0f;
   float sum_weight = s.transparency_sample_weight;
+#ifdef HY_GLASS
+  hy_lone = 0.0f;
+#endif
 #if HY_MAX_CLOSURES > 0
   [unroll] for (uint i = 0; i < HY_MAX_CLOSURES; i++) {
     const uint type = hy_cl_types[i];
@@ -895,6 +1135,11 @@ void bsdf_eval(Surface s, ShadeCtx c, float3 wi, out float3 f_cos, out float pdf
       const float3 f = hy_closure_eval(type, s.cl[i], c, wi, p);
       if (p != 0.0f) {
         f_cos += f * s.cl[i].weight;
+#ifdef HY_GLASS
+        if (hy_cl_transmits(type) && hy_no_facet) {
+          hy_lone += f * s.cl[i].weight;
+        }
+#endif
         sum_pdf += p * sw;
         sum_rough += p * sw * hy_closure_rough_sq(type, s.cl[i]);
       }
@@ -940,6 +1185,9 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
   hy_closure_init(cl);
   uint type = HY_CL_NONE;
   float partial = 0.0f;
+#ifdef HY_GLASS
+  float u_lobe = 0.0f;   /* what is left of u.z inside the chosen closure */
+#endif
   [unroll] for (i = 0; i < HY_MAX_CLOSURES; i++) {
     const float next = partial + s.cl[i].sample_weight;
     /* The last test covers r == sum by rounding. */
@@ -947,12 +1195,24 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
       sampled = (int)i;
       type = hy_cl_types[i];
       cl = s.cl[i];
+#ifdef HY_GLASS
+      u_lobe = saturate((r - partial) / s.cl[i].sample_weight);
+#endif
     }
     partial = next;
   }
   if (sampled >= 0) {
     sampled_weight = cl.sample_weight;
     float bump = 1.0f;
+#ifdef HY_GLASS
+    if (hy_cl_transmits(type)) {
+      if (!hy_glass_sample(type, cl, c, float3(u.xy, u_lobe), wi, f, p, label)) {
+        return false;
+      }
+      sampled_rough = cl.alpha * cl.alpha;
+    }
+    else
+#endif
     if (hy_cl_is_ggx(type)) {
       const float cos_NI = dot(cl.N, c.I);
       if (cos_NI <= 0.0f) {
@@ -1059,6 +1319,17 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
 /* bsdf_albedo() without the weight */
 float3 hy_closure_albedo(uint type, Closure cl, ShadeCtx c)
 {
+#ifdef HY_GLASS
+#ifdef HY_SCHLICK_ALBEDO
+  if (hy_cl_base(type) == HY_CL_GGX_GLASS) {
+    const float3 F = hy_mix(cl.f0, (float3)1.0f, HY_SCHLICK_ALBEDO(hy_cl_rough(cl), dot(c.I, cl.N), cl.ior_front));
+    return F * cl.tint + (1.0f - F) * cl.fb;
+  }
+#endif
+  if (hy_cl_base(type) == HY_CL_GGX_REFRACT) {
+    return (float3)(hy_fresnel_dielectric(dot(c.I, cl.N), cl.ior) == 1.0f ? 0.0f : 1.0f);
+  }
+#endif
 #ifdef HY_SCHLICK_ALBEDO
   if (type == HY_CL_GGX) {
     return hy_mix(cl.f0, (float3)1.0f, HY_SCHLICK_ALBEDO(hy_cl_rough(cl), dot(c.I, cl.N), cl.ior));

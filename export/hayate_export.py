@@ -16,6 +16,7 @@ assert INST.itemsize == 136
 
 
 class Unsupported(RuntimeError): pass
+VISIBLE = dict(visible_camera=1, visible_transmission=2, visible_diffuse=4, visible_glossy=8, visible_volume_scatter=16, visible_shadow=96)      # HY_VIS_*
 class LateDynamic(RuntimeError): pass
 class Stale(RuntimeError): pass
 
@@ -421,6 +422,7 @@ class Exporter:
         for ob, m, inst in o.lamp_list:
             E = ob.evaluated_get(o.dg); L = E.data; c = L.cycles; n = ob.name
             if c.is_portal: raise Unsupported(f'lamp {n}: portal')
+            if c.is_caustics_light and all(any(getattr(x.cycles, k) for x in o.s.objects if x.type == 'MESH') for k in ('is_caustics_caster', 'is_caustics_receiver')): raise Unsupported(f'lamp {n}: shadow caustics')
             ll = E.light_linking
             if ll.receiver_collection or ll.blocker_collection: raise Unsupported(f'lamp {n}: light linking')
             color = np.array(L.color[:3], 'f8')
@@ -468,18 +470,19 @@ class Exporter:
     # ------------------------------------------------ instances
     def object_check(o, ob):
         n = ob.name
-        for v in ('visible_camera', 'visible_diffuse', 'visible_glossy', 'visible_transmission', 'visible_shadow', 'visible_volume_scatter'):
-            if not getattr(ob, v): raise Unsupported(f'object {n}: {v} off')
         if ob.is_holdout or ob.is_shadow_catcher: raise Unsupported(f'object {n}: holdout / shadow catcher')
         ll = ob.light_linking
         if ll.receiver_collection or ll.blocker_collection: raise Unsupported(f'object {n}: light linking')
         q = (round(ob.shadow_terminator_geometry_offset, 6), round(ob.shadow_terminator_shading_offset, 6))
         if o.term is None: o.term = q
         elif q != o.term: raise Unsupported(f'object {n}: shadow terminator offsets differ between objects ({q} and {o.term})')
+    def ray_hidden(o, ob):
+        """HY_VIS_* bits of the rays that do not see the object."""
+        return sum(b for v, b in VISIBLE.items() if not getattr(ob, v))
     def object_state(o):
         """What decides which objects are drawn and with which data; equal state = same instance list, only transforms and colours differ."""
-        S = o.s.objects; n = len(S); h = np.empty(n, bool); u = np.empty(n, 'i4'); S.foreach_get('hide_render', h); S.foreach_get('session_uid', u); D_ = o.dg.objects; v = tuple([x.original.session_uid for x in D_])          # evaluated copies have no session_uid of their own
-        e = np.empty(len(D_), bool); D_.foreach_get('hide_render', e); return (h.tobytes(), u.tobytes(), v, e.tobytes(), tuple([x.data.session_uid if x.data else 0 for x in S]), tuple([c.hide_render for c in bpy.data.collections]), tuple([(sl.material.session_uid if sl.material else 0) for x in sorted(o.objmat, key=lambda x: x.session_uid) for sl in x.material_slots]))
+        S = o.s.objects; n = len(S); h = np.empty(n, bool); u = np.empty(n, 'i4'); S.foreach_get('hide_render', h); vis = np.empty((len(VISIBLE), n), bool); [S.foreach_get(v, vis[j]) for j, v in enumerate(VISIBLE)]; S.foreach_get('session_uid', u); D_ = o.dg.objects; v = tuple([x.original.session_uid for x in D_])          # evaluated copies have no session_uid of their own
+        e = np.empty(len(D_), bool); D_.foreach_get('hide_render', e); return (h.tobytes(), u.tobytes(), v, e.tobytes(), tuple([x.data.session_uid if x.data else 0 for x in S]), tuple([c.hide_render for c in bpy.data.collections]), tuple([(sl.material.session_uid if sl.material else 0) for x in sorted(o.objmat, key=lambda x: x.session_uid) for sl in x.material_slots]), vis.tobytes())
     def scan_fast(o, st):
         """The same without a python loop over all instances. Only when nothing but transforms and colours can differ from the last full scan."""
         q = o.quick
@@ -496,9 +499,9 @@ class Exporter:
         """Instances of the current frame -> record array, mesh datablock per package mesh. hidden: also what is hidden now but animated (may appear later)."""
         st = o.object_state(); F = None if hidden else o.scan_fast(st)
         if F: return F
-        if o.cache_state != (st[1], st[4], st[6]): o.obcache.clear(); o.cache_state = (st[1], st[4], st[6])           # an object got other data or other materials
+        if o.cache_state != (st[1], st[4], st[6], st[7]): o.obcache.clear(); o.cache_state = (st[1], st[4], st[6], st[7])           # an object got other data or other materials
         o.quick = None; no = len(o.objmat); cache = o.obcache; dupli = False; first = {}
-        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; par = []; rnd = []; col = []; frame_seen = {}; lamps = []
+        n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; par = []; hid = []; rnd = []; col = []; frame_seen = {}; lamps = []
         for i in o.dg.object_instances:
             if not i.show_self: continue
             ob = i.object; ty = ob.type
@@ -517,13 +520,13 @@ class Exporter:
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob); o.checked.add(k)
                 g, own = o.geometry_key(ob, inst, i, frame_seen)
-                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system else 0); cache[k] = c
+                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system else 0, o.ray_hidden(ob) | (o.ray_hidden(i.parent) if inst else 0)); cache[k] = c
             g = c[0]
             if g not in live: live[g] = o.live(g, ob); first[g] = (ob.original, c[2])
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
             if n == len(M): M = np.concatenate([M, np.empty_like(M)])
-            M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); col.append(ob.color[:]); keys.append(k); n += 1
-        o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['pad'][:, 0] = par; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
+            M[n] = np.asarray(i.matrix_world)[:3]; mi.append(g); rnd.append(c[1]); pi.append(c[3]); par.append(c[4]); hid.append(c[5]); col.append(ob.color[:]); keys.append(k); n += 1
+        o.lamp_list = lamps; o.cap = max(1024, n); R = np.zeros(n, INST); R['random'] = rnd; R['object_index'] = pi; R['pad'][:, 0] = par; R['pad'][:, 1] = hid; R['color'] = np.array(col, 'f').reshape(n, 4); R['tfm'] = M[:n].reshape(n, 12)
         if not dupli and not hidden:
             w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
         return R, mi, keys, live
@@ -730,7 +733,7 @@ class Exporter:
         return dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
     def write_scene_json(o):
-        ren = o.render_dict()
+        ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in o.s.objects if x.type != 'LIGHT')
         J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams) for m in o.meshes], world=o.world, lamps=o.has_lamps, source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 

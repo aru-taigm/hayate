@@ -16,7 +16,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; float4 r0 = ray[slot * 2], r1 = ray[slot * 2 + 1];
   RayDesc d; d.Origin = r0.xyz; d.TMin = r0.w; d.Direction = r1.xyz; d.TMax = r1.w;
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
-  RayQuery<RAY_FLAG_NONE> rq; rq.TraceRayInline(as, 0, 0xff, d); uint m;
+  uint mask = 0xff;
+  [branch] if (F.flags & FF_RAYVIS) { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; mask = (pr[slot].b1 >> 8) & 255u; }
+  RayQuery<RAY_FLAG_NONE> rq; rq.TraceRayInline(as, 0, mask, d); uint m;
   while (rq.Proceed())
     if (classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleRayT(), r1.xyz, false, m) != 0) rq.CommitNonOpaqueTriangleHit();
   uint k = F.nmat, direct = 0;

@@ -20,13 +20,14 @@ class HayateError(RuntimeError):
 JA = [(r'lamp .*: node', 'ランプのノード（放射ノードの色と強さの定数、黒体だけが使えます）'), (r'lamp .*: portal', 'ポータルのランプ'), (r'area spread below', '広がりが1度未満のエリアランプ'), (r'lamps, more than', '1コマに256個を超えるランプ'), (r'Pointiness', 'ジオメトリノードの Pointiness'), (r'camera type (\w+)', r'カメラの種類 \1（透視投影だけ使えます）'), (r'Displacement output with method (\w+)', r'ディスプレイスメントの方法「\1」（頂点が動きます。「バンプのみ」なら描けます）'), (r'Particle Info output', 'パーティクル情報の、番号とランダム以外の出力'), (r'(Displacement|Volume) output', r'マテリアルの \1 出力'), (r'OSL script', 'OSL スクリプト'),
       (r'move inside the shutter', 'シャッターが開いている間に動く物体（動けるのはカメラだけ。--allow-object-motion を付けると、ぶれなしで描きます）'), (r'topology changes at frame (\d+)', r'コマ \1 で面の数が変わるメッシュ（毎コマ形が変わるのは、点の位置だけ使えます）'),
       (r'material inputs are animated', 'アニメーションしているマテリアルの値（「値」ノードと「RGB」ノードだけ動かせます）'), (r'the world is animated', 'アニメーションしているワールド'), (r'holdout', 'ホールドアウト・シャドウキャッチャー'), (r'light linking', 'ライトリンク'),
-      (r'visible_\w+ off|visibility off', '物体ごとのレイの可視性'), (r'Simplify is on', 'シーンの「簡略化」（オフにしてください）'), (r'material override', 'ビューレイヤーのマテリアル上書き'), (r'image .*source (\w+)', r'種類が \1 の画像（連番・動画・UDIM は使えません）'), (r'file not found', '見つからない画像ファイル'),
+      (r'shadow caustics', 'シャドウコースティクス（ライトの設定をオフにしてください）'), (r'Simplify is on', 'シーンの「簡略化」（オフにしてください）'), (r'material override', 'ビューレイヤーのマテリアル上書き'), (r'image .*source (\w+)', r'種類が \1 の画像（連番・動画・UDIM は使えません）'), (r'file not found', '見つからない画像ファイル'),
       (r'no camera', 'カメラがないシーン'), (r'Film > Transparent', 'レンダーの「フィルム > 透過」'), (r'shutter curve', 'シャッターカーブの変更'), (r'type (\w+)$', r'種類が \1 の物体'), (r'appears at frame', '最初のコマにはなく、途中から現れる物体'), (r'shadow terminator', '物体ごとに違う影の境目のずらし（shadow terminator）'),
       (r'no node tree', 'ノードのないマテリアル'), (r'Random Per Island|not supported|Unsupported|unsupported', '対応していない機能')]
 
 def explain(text):
     """部品が出した英語のエラーを、何を直せばよいか分かる日本語にする。元の文も残す。"""
-    t = str(text).strip()
+    t = str(text).strip(); m = re.search(r'--size (\w+) has another aspect ratio than the scene \((\w+)\): try (\w+)', t)
+    if m: return f'--size {m[1]} は、場面の大きさ {m[2]} と縦横の比が違うので、絵が歪みます。--size {m[3]} なら描けます。'
     for p, r in JA:
         m = re.search(p, t)
         if m: return f'この場面には、Hayate がまだ描けないものがあります: {m.expand(r)}\n  場所: {t}'

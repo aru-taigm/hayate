@@ -87,6 +87,7 @@ def main():
         if '--only' in sys.argv and not any(a in c['name'] for a in sys.argv[sys.argv.index('--only') + 1].split(',')): continue
         V = np.load(os.path.join(d, 'c%02d.npy' % k)); m = V.shape[1]; K = np.zeros((32, 4), F); K[0:3, :3] = K[3:6, :3] = K[6:9, :3] = np.eye(3); L = np.array(c['sun'], F); K[11] = [*L, J['sun_strength']]; K[12, 0] = np.array([n], 'u4').view(F)[0]
         R = np.zeros((m, 38, 4), F); R[:, 0, :3], R[:, 0, 3], R[:, 1, :3], R[:, 2, :3], R[:, 3, :3] = V[0], J['dP'], V[1], V[2], V[3]
+        R[:, 2, 3] = c.get('backface', False)
         src, meta = cm.compile_one(k, c['name'], c['tree'], opt)[:2]; fn = os.path.join(d, 'c%02d' % k)
         if meta['attrs'] == ['attr:generated'] and not c['sheet']:        # the ball has radius 1: generated = object position / 2 + .5
             o2 = np.array(c['w2o'], F); K[3:6] = o2; R[:, 12:15, :3] = (V[0] @ o2[:, :3].T + o2[:, 3])[:, None] * .5 + .5

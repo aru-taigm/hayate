@@ -64,7 +64,7 @@ The result is one EXR per frame (`0001.exr`, scene-linear RGB, half float). Stop
 |---|---|
 | `--spp 128` | samples per pixel |
 | `--denoise temporal\|oidn\|none` | with neighbour frames / each frame alone / off |
-| `--size 540x960`, `--crop l r b t` | small or partial test renders |
+| `--size 540x960`, `--crop l r b t` | small or partial test renders (the size must keep the aspect ratio of the scene) |
 | `--hook file.py` | Python with `load()` and `set_frame(f)` that moves the scene, for scenes driven by scripts |
 | `--pause-while game.exe` | free the GPU while this program runs |
 | `--blender path` | which `blender.exe` to use |
@@ -75,7 +75,8 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 
 - Meshes, instances, deforming meshes with constant topology, cameras with depth of field and motion blur, sky and image environments with a sun disc
 - Point, spot, area (square, rectangle, disk, ellipse, spread) and sun lamps, up to 256 per frame: size, soft falloff, colour, temperature, exposure, animation, instances, ray visibility, max bounces, cast shadow and multiple importance switches. Lamp nodes: an Emission shader with constant colour and strength, Blackbody included
-- Principled BSDF (base, metallic, specular, coat, sheen, anisotropy, emission, alpha), Diffuse, Glossy (GGX, Beckmann, anisotropic), Metallic (F82 and physical conductor), Sheen (microfiber), Translucent, Transparent, Emission, Mix and Add Shader
+- Principled BSDF (base, metallic, specular, coat, sheen, anisotropy, emission, alpha, transmission, thin wall), Glass, Refraction, Diffuse, Glossy (GGX, Beckmann, anisotropic), Metallic (F82 and physical conductor), Sheen (microfiber), Translucent, Transparent, Emission, Mix and Add Shader
+- Ray visibility of objects (camera, diffuse, glossy, transmission, shadow)
 - Textures: Image, Noise, Voronoi, White Noise, Wave, Gradient, Checker, Brick, Magic. Bump, Normal Map, Bevel, Ambient Occlusion, and the usual maths, colour, ramp, attribute and geometry nodes
 - RGB, Vector and Float Curves, Blackbody, Wavelength, Vector Rotate, Vector Transform, Normal, Tangent, Wireframe, Radial Tiling, Particle Info (Index and Random)
 - Displacement and Vector Displacement with the material's displacement method "Bump Only"
@@ -84,7 +85,7 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 
 - Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame. Motion blur of lamps
 - Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
-- Glass and transmission, subsurface scattering, volumes, thin film, the Ashikhmin variants of Glossy and Sheen
+- Subsurface scattering, volumes (also inside glass and water), shadow caustics, thin film, the Ashikhmin variants of Glossy and Sheen
 - Hair, point clouds, displacement that moves vertices (methods Displacement and Displacement and Bump), shadow catchers, light linking
 - Gabor Texture, IES Texture, the other outputs of Particle Info
 - Motion blur of objects (only the camera), animated worlds, UDIM and video textures
@@ -97,7 +98,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds twelve small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (551 node setups against Cycles) and [export](export/README.md).
+This builds eighteen small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (551 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 

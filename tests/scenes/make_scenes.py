@@ -156,6 +156,49 @@ def behind():
     q = M('bit'); m = q.end(q.n('BsdfDiffuse', {'Color': (.5, .1, .05, 1)}).outputs[0]); e = obj(s, 'emitter', prim('plane', size=9), (0, -3, 0), (math.pi/2, 0, 0), mat=m); e.instance_type = 'VERTS'; e.show_instancer_for_render = False
     o = obj(s, 'bit', prim('cube', size=.8), mat=m); o.parent = e
     return [1]
+GLASS = dict(caustics_reflective=True, caustics_refractive=True, blur_glossy=0., sample_clamp_indirect=0., max_bounces=12, glossy_bounces=8, transmission_bounces=12)
+def cyc(s, **k): [setattr(s.cycles, a, v) for a, v in k.items()]
+def ball(s, name, loc, mat, r=.6, seg=64): me = prim('uv_sphere', radius=r, segments=seg, ring_count=seg//2); shade(me, True); return obj(s, name, me, loc, mat=mat)
+def floor(s, name='floor'):
+    g = M(name); ch = g.n('TexChecker', {'Vector': g.n('NewGeometry').outputs['Position'], 'Color1': (.6, .55, .5, 1), 'Color2': (.12, .15, .2, 1), 'Scale': 1.3}); obj(s, name, prim('plane', size=30), mat=g.end(g.pbr(Base_Color=ch.outputs[0], Roughness=.7).outputs[0]))
+def glass():
+    """Glass and refraction nodes and the Principled transmission under sky and sun, caustics off as in most scenes."""
+    s = reset(320, 200); cyc(s, max_bounces=10, glossy_bounces=6, transmission_bounces=10); cam(s, (0, -8, 3), (0, .3, .6), 40); floor(s)
+    col = (.9, .75, .6, 1); q = [M(f'g{i}') for i in range(8)]
+    m = [q[0].n('BsdfGlass', {'Color': (1, 1, 1, 1), 'Roughness': 0.}), q[1].n('BsdfGlass', {'Color': col, 'Roughness': .35}), q[2].n('BsdfGlass', {'Color': col, 'Roughness': .5, 'IOR': 1.33}, distribution='BECKMANN'), q[3].n('BsdfRefraction', {'Color': col, 'Roughness': .2}),
+         q[4].pbr(Base_Color=col, Transmission_Weight=1., Roughness=.1), q[5].pbr(Base_Color=(.3, .6, .9, 1), Transmission_Weight=.7, Roughness=.3, Coat_Weight=.4), q[6].n('BsdfGlass', {'Color': col, 'Roughness': .8, 'IOR': 1.8}), None]
+    n = q[7].n('TexNoise', {'Scale': 6.}); m[7] = q[7].n('BsdfGlass', {'Color': (1, 1, 1, 1), 'Roughness': .05, 'Normal': q[7].n('Bump', {'Height': n.outputs[0], 'Distance': .05}).outputs[0]})
+    for i in range(8): ball(s, f'b{i}', ((i % 4-1.5)*1.6, (i//4)*2-.4, .6), q[i].end(m[i].outputs[0]))
+    return [1]
+def glass_even():
+    """Rough glass with caustics in even light, which Cycles does not sample: tells apart what refraction can really reach."""
+    s = reset(320, 200, sky=False); cyc(s, **GLASS); cam(s, (0, -8, 3), (0, .3, .6), 40); floor(s)
+    for i, (r, ior, d) in enumerate(((.5, 1.45, 'MULTI_GGX'), (1., 1.45, 'MULTI_GGX'), (.7, 1.8, 'GGX'), (.6, .8, 'MULTI_GGX'), (.6, 1.2, 'BECKMANN'), (.4, 1.45, None), (.6, 1.33, 0), (0., 1.5, 'GGX'))):
+        q = M(f'e{i}'); c = (.95, .9, .8, 1); b = q.pbr(Base_Color=c, Transmission_Weight=1., Roughness=r, IOR=ior) if d == 0 else q.n('BsdfRefraction', {'Color': c, 'Roughness': r, 'IOR': ior}) if d is None else q.n('BsdfGlass', {'Color': c, 'Roughness': r, 'IOR': ior}, distribution=d)
+        if i % 2: obj(s, f'b{i}', prim('cube', size=1.), ((i % 4-1.5)*1.6, (i//4)*2-.4, .7), (.3, .2, .5+i), mat=q.end(b.outputs[0]))
+        else: ball(s, f'b{i}', ((i % 4-1.5)*1.6, (i//4)*2-.4, .6), q.end(b.outputs[0]))
+    return [1]
+def water():
+    """A pool with waves (geometry and bump), things below and above the surface."""
+    s = reset(320, 200, elev=.9); cyc(s, max_bounces=8, glossy_bounces=5, transmission_bounces=8); cam(s, (0, -6, 3.2), (0, .2, -.3), 38); floor(s, 'ground'); s.objects['ground'].location.z = -1.2
+    q = M('water'); n = q.n('TexNoise', {'Vector': q.n('NewGeometry').outputs['Position'], 'Scale': 5., 'Detail': 3.}); b = q.pbr(Base_Color=(.75, .92, .95, 1), Roughness=.02, IOR=1.333, Transmission_Weight=1., Normal=q.n('Bump', {'Height': n.outputs[0], 'Distance': .04}).outputs[0]); me = prim('grid', x_subdivisions=90, y_subdivisions=90, size=12)
+    for v in me.vertices: v.co.z = .05*math.sin(v.co.x*3+.7*v.co.y)+.04*math.sin(v.co.y*4.1-v.co.x)
+    shade(me, True); obj(s, 'surface', me, mat=q.end(b.outputs[0])); r = M('stone'); r = r.end(r.pbr(Base_Color=(.5, .3, .2, 1), Roughness=.9).outputs[0])
+    for i in range(5): ball(s, f's{i}', (i*1.1-2.2, .6*math.sin(i*2.), -.8+.3*i), r, .35, 24)
+    return [1]
+def thin():
+    """Thin walled panes in front of lamps and sky: clear ones let shadow rays through, frosted ones do not."""
+    s = reset(320, 200, elev=.5); cyc(s, max_bounces=10, glossy_bounces=6, transmission_bounces=10, sample_clamp_indirect=0.); cam(s, (0, -8, 2.6), (0, 0, .9), 38); floor(s); r = M('red'); r = r.end(r.pbr(Base_Color=(.6, .1, .05, 1), Roughness=.6).outputs[0])
+    for i, k in enumerate((dict(Roughness=0., Base_Color=(1, 1, 1, 1)), dict(Roughness=0., Base_Color=(.3, .8, .4, 1), IOR=1.8), dict(Roughness=.5, Base_Color=(.9, .8, .6, 1)), dict(Roughness=.2, Base_Color=(.5, .7, .9, 1), Transmission_Weight=.6))):
+        q = M(f'pane{i}'); p = dict(Transmission_Weight=1., Thin_Wall=True); p.update(k); obj(s, f'p{i}', prim('plane', size=1.5), (i*1.8-2.7, 0, .8), (math.pi/2, 0, .25-.15*i), mat=q.end(q.pbr(**p).outputs[0])); ball(s, f's{i}', (i*1.8-2.7, 1.3, .4), r, .4, 32)
+    lamp(s, 'back', 'POINT', (0, 4, 2.5), energy=250., shadow_soft_size=.3); return [1]
+def ray_visibility():
+    """Objects hidden from some kinds of rays, between a mirror, a glass ball and a floor."""
+    s = reset(320, 240); cyc(s, transmission_bounces=7, glossy_bounces=5); stage(s, 320, 240); s.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 0; q = M('mirror'); w = s.objects['wall']; w.data.materials.clear(); w.data.materials.append(q.end(q.n('BsdfAnisotropic', {'Color': (.8, .8, .8, 1), 'Roughness': .1}).outputs[0]))
+    lamp(s, 'key', 'AREA', (-2.5, -3, 4.5), (.6, -.45, 0), energy=300., size=1.5, cam_vis=True); q = M('g'); gl = q.end(q.n('BsdfGlass', {'Color': (1, 1, 1, 1), 'Roughness': .1}).outputs[0]); ball(s, 'glass', (-.8, -1.6, .5), gl, .5)
+    for i, v in enumerate(('camera', 'diffuse', 'glossy', 'transmission', 'shadow')):
+        q = M(v); o = obj(s, v, prim('cube', size=.55), (i*1.2-2.4, -.7, .3), (0, 0, .3*i), mat=q.end(q.n('Emission', {'Color': (.9, .8-.15*i, .2+.15*i, 1), 'Strength': .8}).outputs[0] if v == 'diffuse' else q.pbr(Base_Color=(.8, .75-.15*i, .1+.15*i, 1), Roughness=.6).outputs[0])); setattr(o, 'visible_'+v, False)
+    return [1]
 def bigfloor():
     """Two triangles of 800 m and, further right, of 8 km, slightly tilted and off the origin: rays that start on them must not hit them again."""
     s = reset(320, 160); g = M('floor'); f = g.end(g.pbr(Base_Color=(.18, .17, .16, 1), Roughness=.6).outputs[0]); cam(s, (0, -9, 2.2), (0, 0, .7), 24)
@@ -222,7 +265,7 @@ def nodes_bump():
     em.modifiers.new('p', 'PARTICLE_SYSTEM'); ps = em.particle_systems[0].settings; ps.count = 16; ps.frame_start = ps.frame_end = 1; ps.lifetime = 100; ps.emit_from = 'VERT'; ps.use_emit_random = False
     ps.physics_type = 'NO'; ps.render_type = 'OBJECT'; ps.instance_object = bit; ps.particle_size = .16; em.show_instancer_for_render = em.show_instancer_for_viewport = False
     return [2]
-S = dict(behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+S = dict(glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

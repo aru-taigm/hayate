@@ -13,7 +13,10 @@ std::vector<std::string> Scene::common_defs() { std::vector<std::string> d = {fm
 
 void Scene::load() {
   double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean();
-  load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables(); double t1 = now();
+  load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(); tables();
+  // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
+  { bool differ = rayvis; if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; cb.env_mis = differ ? cb.env_share : 1.f; }
+  double t1 = now();
   build_blas(false); build_blas(true); build_local(); u64 u, b; G.vram(u, b);
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
   LOG("[vram] geometry %.0f MB, textures %.0f MB, BLAS %.0f MB, OMM %.0f MB; process uses %.0f MB of %.0f MB budget", mem_geo / 1e6, mem_tex / 1e6, mem_blas / 1e6, mem_omm / 1e6, u / 1e6, b / 1e6); files.clear();
@@ -33,7 +36,7 @@ void Scene::load_materials() {
   auto names = [](const Json &x, const char *pre) { std::vector<std::string> r; for (auto &s : x.a) r.push_back(s.str().rfind(pre, 0) == 0 || std::string(pre).empty() ? s.str() : pre + s.str()); return r; };
   for (auto &x : a.a) {
     size_t i = x["index"].u(); if (i >= mats.size()) fail("materials_meta.json: index out of range"); Material &m = mats[i]; if (x["name"].str() != m.name) fail("material %zu: meta says '%s', scene says '%s'", i, x["name"].str().c_str(), m.name.c_str());
-    m.file = x["file"].str(); m.attrs = names(x["attrs"], ""); m.uvs = names(x["uvs"], "uv:"); m.tangents = names(x["tangents"], "tan:"); m.emissive = x["emissive"].boolean(); m.uses_ao = x["uses_ao"].boolean(); m.uses_bevel = x["uses_bevel"].boolean(); m.nclosures = x["max_closures"].i(); u32 f = 0; for (auto &v : x["values"].a) m.values.push_back(v["index"].i());
+    m.file = x["file"].str(); m.attrs = names(x["attrs"], ""); m.uvs = names(x["uvs"], "uv:"); m.tangents = names(x["tangents"], "tan:"); m.emissive = x["emissive"].boolean(); m.uses_ao = x["uses_ao"].boolean(); m.thin = x["thin"].boolean(); m.uses_bevel = x["uses_bevel"].boolean(); m.nclosures = x["max_closures"].i(); u32 f = 0; for (auto &v : x["values"].a) m.values.push_back(v["index"].i());
     if (x.has("cache") && x["cache"].t == Json::Obj) m.cost = x["cache"]["cost"].f();
     if (o.cache_mb > 0 && x.has("cache") && x["cache"].t == Json::Obj) { m.cache_words = x["cache"]["words"].i(); if (m.cache_words > 6) m.cache_words = 0; if (m.cache_words) f |= MF_CACHE; }
     auto &c = x["cutout"]; std::string k = c["kind"].str(); if (k == "binary") f |= MF_CUTOUT; else if (k == "non_binary") f |= MF_SEMI; else if (k != "none" && k != "always_opaque") fail("material %s: unknown cutout kind '%s'", m.name.c_str(), k.c_str());
@@ -135,6 +138,7 @@ void Scene::load_world() {
     auto &s = w["sun"]; auto v3 = [](const Json &a) { return hy::float3{a[0].f(), a[1].f(), a[2].f()}; }; hy::float3 d = v3(s["dir"]); float l = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z); cb.sun_dir = {d.x / l, d.y / l, d.z / l}; cb.sun_radius = s["angular_radius"].f(); cb.sun_bottom = v3(s["radiance_bottom"]); cb.sun_top = v3(s["radiance_top"]); cb.sun_limb = (float)s.get("limb", 0); cb.sun_horizon = (float)s.get("horizon", -2);
     double hs = sin(cb.sun_radius * .5), omc = 2 * hs * hs; cb.sun_one_minus_cos = (float)omc; cb.sun_pdf = float(1 / (2 * 3.14159265358979 * omc)); cb.light_flags |= 2;
   }
+  rayvis = r.has("ray_visibility") && r["ray_visibility"].boolean();
   auto &b = r["bounces"]; /* Cycles adds one: 0 bounces still has direct light */ cb.max_bounce = b["total"].u() + 1; cb.max_diffuse = b["diffuse"].u() + 1; cb.max_glossy = b["glossy"].u() + 1; cb.max_transmission = b["transmission"].u() + 1; cb.max_transparent = b["transparent"].u() + 1; if (cb.max_bounce > 200 || cb.max_transparent > 200) fail("more than 200 bounces are not supported");
   cb.clamp_direct = r["clamp_direct"].f() * 3; cb.clamp_indirect = r["clamp_indirect"].f() * 3; float th = (float)r.get("light_sampling_threshold", .01); cb.light_threshold_inv = th > 0 ? 1 / th : 0; cb.widen_scale = o.widen >= 0 ? o.widen : std::clamp((float)r.get("blur_glossy", 0), 0.f, 1.f); if (r.get("shadow_terminator_shading_offset", 0) != 0) fail("shadow terminator shading offset is not supported");
   if (r.has("cycles")) { auto &c = r["cycles"]; if (c.get("min_light_bounces", 0) != 0 || c.get("min_transparent_bounces", 0) != 0) fail("min bounces other than 0 are not supported"); }

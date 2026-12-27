@@ -17,7 +17,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   int bounce = int(s.pad);
 #endif
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
-  RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq; rq.TraceRayInline(as, 0, 0xff, d);
+  RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq; rq.TraceRayInline(as, 0, HY_VIS_SHADOW, d);
   HitRec h; h.t = HY_FLT_MAX; h.u = h.v = 0; h.inst = h.prim = 0; uint mat = 0;
   while (rq.Proceed()) {
     uint m; float t = rq.CandidateTriangleRayT(); uint k = classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), t, s.D, true, m);

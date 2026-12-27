@@ -25,7 +25,7 @@ per material (no interpreter) -> shadow/NEE queue -> next bounce. PSOs compile i
 
 ## Contract 1: package (directory), little endian raw .bin + scene.json
 scene.json = {version:1, render:{w,h,fps, filter:"BLACKMAN_HARRIS",filter_width, bounces:{total,diffuse,glossy,transmission,transparent}, clamp_direct, clamp_indirect, blur_glossy,
- caustics:[refl,refr], exposure}, images:[{name,file,w,h,channels,format:"u8"|"u16"|"f32",colorspace:"sRGB"|"Non-Color"|...,alpha_mode}],
+ caustics:[refl,refr], exposure, ray_visibility:bool (some object is hidden from some rays)}, images:[{name,file,w,h,channels,format:"u8"|"u16"|"f32",colorspace:"sRGB"|"Non-Color"|...,alpha_mode}],
  materials:[{name, tree, transparent_shadow}],   # tree = {nodes:[...], links:[...]} (written by class Tree in export/hayate_export.py), node["ramp"]={interpolation,color_mode,hue_interpolation,elements:[[pos,[r,g,b,a]]]},
                                                  # node["curves"] if ever used, and node["img"]["index"] -> images[]
  meshes:[{name, nverts, ntris, dynamic:bool, bounds, materials:[material index per slot], streams:{name:{file,offset,format,domain}}}],
@@ -59,7 +59,7 @@ frames/NNNN.json + NNNN.bin (per frame): {cam:{matrix samples over shutter: >=3 
  - Trees are normalised: groups flattened (names "Group/Node"), reroutes and muted nodes resolved, frames and nodes that do not reach the active output removed. node["outs"] = output default values of VALUE and RGB nodes. node["in_types"], node["out_types"] = socket types by identifier.
  - render also has cycles:{all scene.cycles properties}, shadow_terminator_geometry_offset, shadow_terminator_shading_offset, use_texture_cache.
  - frames/NNNN.json: exactly the engine's keys above, plus extra informative cam keys (type, lens, sensor_*, fov_x, fov_y, focus_distance, fstop). dynamic entries may carry "tan":{"<uvname>":offset} (snorm16x4 CORNER) when the mesh has tan streams.
-   instance record, stride 136: u32 mesh, u32 object_index (Object Info "Object Index" = pass index), f32 random, f32x4 color, f32x12 transform, f32x12 prev_transform, u32x3 zero padding (fields are tight, no alignment gaps). The array position is the stable instance id while count and order do not change.
+   instance record, stride 136: u32 mesh, u32 object_index (Object Info "Object Index" = pass index), f32 random, f32x4 color, f32x12 transform, f32x12 prev_transform, u32 particle index, u32 HY_VIS_* bits of the rays that do NOT see the object, u32 zero (fields are tight, no alignment gaps). The array position is the stable instance id while count and order do not change.
  - Every dynamic mesh is in every frame's "dynamic" list.
 
 ## Contract 2: generated material HLSL (compiler -> engine), one file per material, compiled to one cs_6_8 PSO via engine/shaders/shade_template.hlsl
@@ -121,7 +121,17 @@ Compiled only with `HY_LAMPS=1` (package has lamps), so other scenes keep their 
 - Features are compiled in only where a material uses them (`HY_SHEEN`, `HY_ANISOTROPIC`); Beckmann is a bit of the closure type.
 - The unlinked Coat Normal is the shading normal, not the bumped Normal of the base.
 
+## Glass
+Compiled only into materials that need it (`HY_GLASS`). Three closure types: `HY_CL_GGX_GLASS` (reflection and refraction in one lobe, the choice reuses the lobe's random number), `HY_CL_GGX_REFRACT` and `HY_CL_GGX_THIN` (Principled with Thin Wall).
+- As in Cycles glass blocks shadow rays; light behind it is found by scattered rays only. Smooth thin glass is transparent for every ray but camera rays.
+- The energy compensation of rough glass uses Cycles' tables by IOR (`ggx_glass_*` in `compiler/ggx_tables.npz`). The compiler puts the slices for the IOR of the material into its shader, so Multiscatter GGX needs a constant IOR; the other distributions do not.
+- Cycles' eval also returns values for pairs of directions that no facet can refract into each other. Only light sampling finds them, so `hy_lone` weights them with `env_share`, as with bumped flat faces.
+- Objects hidden from some rays are masked with the instance mask (`FF_RAYVIS`; scenes without such objects trace as before).
+- Where a shadow ray and a scattered ray see different things (such objects; clear thin glass without caustics), the two estimates disagree and the picture depends on their weights. `env_mis` then gives the environment map the share it has in Cycles.
+
 ## Known differences
+- Inside a glass object that is hidden from shadow rays, brightness depends on how lights are chosen, in Cycles too: in the test file switching the light tree off changed it by -5 %, switching off MIS of the lamps by +11 %. Hayate came out at +4.5 %.
+- Clamping of indirect light cuts bright paths at a slightly different level: +.3 % on sunlit water, nothing without clamping.
 - Lamps: chosen differently from Cycles' light tree, so the noise differs (same mean). A lamp hit does not count as a transparent bounce. From inside a sphere lamp all directions are sampled, not the hemisphere around the normal. Lamps do not appear in the denoiser features. Motion of lamps inside the shutter is not drawn.
 - A bias of +.1 to +.4 % in mean colour remains in dark foliage. Its cause is unknown. It is below the noise of a normal render.
 - A flat face whose bump comes from displacement has light directions in front of the bumped normal but behind the face. No BSDF sample finds them, so Cycles counts them only with the MIS weight of its own light sampling, and the picture depends on those probabilities. `env_share` repeats them for the world (sky with sun: one sample in five goes to the map; one colour: never). With lamps in the scene the share of Cycles' light tree is not repeated, so such faces can differ slightly there.

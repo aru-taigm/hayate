@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Hayate authors
 # SPDX-License-Identifier: Apache-2.0
 """Blender side of bsdf_test.py: one sphere per closure setup, lit by a hard sun (noise free, 1 spp) and by a smooth environment.
-  blender -b --factory-startup -P bsdf_test_blend.py -- OUTDIR"""
+  [BSDF_PART=0/4] blender -b --factory-startup -P bsdf_test_blend.py -- OUTDIR"""
 import bpy, sys, os, json, math
 import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__)); OUT = sys.argv[sys.argv.index('--') + 1]; os.makedirs(OUT, exist_ok=True)
@@ -93,7 +93,32 @@ for f in ('F82', 'PHYSICAL_CONDUCTOR'):
 for r in (.15, .5, .9):
     case(f'metallic glossy beckmann {r}', lambda b, r=r: GL(b, 'BECKMANN', Roughness=r))
 case('metallic glossy beckmann aniso', lambda b: GL(b, 'BECKMANN', Roughness=.5, Anisotropy=.6))
+# Glass on a flat sheet. 'back': the sun is behind it. 'in': seen from inside the glass (back face).
+GS = lambda b, d='MULTI_GGX', **k: b.o(b.n('ShaderNodeBsdfGlass', dict({'Color': (.9, .7, .5, 1)}, **k), distribution=d))
+RF = lambda b, d='GGX', **k: b.o(b.n('ShaderNodeBsdfRefraction', dict({'Color': (.9, .7, .5, 1)}, **k), distribution=d))
+TR = lambda b, **k: PR(b, **dict({'Base_Color': base, 'Transmission_Weight': 1.}, **k))
+for side in ('sheet', 'sheet back', 'sheet in', 'sheet in back'):
+    q = side[6:]
+    case(f'glass .3 {q}', lambda b: GS(b, Roughness=.3), side)
+    case(f'glass ggx .5 {q}', lambda b: GS(b, 'GGX', Roughness=.5, IOR=1.33), side)
+    case(f'glass beckmann .5 {q}', lambda b: GS(b, 'BECKMANN', Roughness=.5), side)
+    case(f'glass 1 ior 2.2 {q}', lambda b: GS(b, Roughness=1., IOR=2.2), side)
+    case(f'glass .6 ior .8 {q}', lambda b: GS(b, Roughness=.6, IOR=.8), side)
+    case(f'glass bump {q}', lambda b: GS(b, Roughness=.4, Normal=nz(b, .3)), side)
+    case(f'refraction .4 {q}', lambda b: RF(b, Roughness=.4), side)
+    case(f'refraction beckmann .6 {q}', lambda b: RF(b, 'BECKMANN', Roughness=.6, IOR=1.2), side)
+    case(f'transmission .4 {q}', lambda b: TR(b, Roughness=.4), side)
+    case(f'transmission mix {q}', lambda b: TR(b, Roughness=.5, Transmission_Weight=.6, Specular_IOR_Level=.8, Specular_Tint=(.9, .5, .7, 1), Coat_Weight=.3, Coat_Roughness=.2, Metallic=.2), side)
+    case(f'transmission linked {q}', lambda b: TR(b, Roughness=b.xyz(0), Transmission_Weight=b.xyz(1), distribution='GGX', IOR=1.4), side)
+    case(f'thin .5 {q}', lambda b: TR(b, Roughness=.5, Thin_Wall=True, Specular_Tint=(.9, .5, .7, 1)), side)
+    case(f'thin mix {q}', lambda b: TR(b, Roughness=.7, Thin_Wall=True, IOR=1.8, Transmission_Weight=.7), side)
+case('glass 0', lambda b: GS(b, Roughness=0.), 'sheet')
+case('glass 0 in', lambda b: GS(b, Roughness=0.), 'sheet in')
+case('glass ior 1', lambda b: GS(b, Roughness=.2, IOR=1.), 'sheet')
+case('refraction 0', lambda b: RF(b, Roughness=0.), 'sheet')
+case('thin 0', lambda b: TR(b, Roughness=0., Thin_Wall=True), 'sheet')
 if os.environ.get('BSDF_TEST'): C = [c for c in C if os.environ['BSDF_TEST'] in c[0]]
+if os.environ.get('BSDF_PART'): a, b = map(int, os.environ['BSDF_PART'].split('/')); C = C[a::b]     # e.g. 0/4: every fourth case, to run parts side by side
 
 s, ob, cam = scene(); ob.scale = (1, 1, 1); vl = s.view_layers[0]; vl.cycles.denoising_store_passes = True; s.cycles.light_sampling_threshold = 0; s.cycles.caustics_reflective = True; s.cycles.blur_glossy = 0.; s.cycles.sample_clamp_indirect = 0
 s.cycles.pixel_filter_type = 'BLACKMAN_HARRIS'; s.cycles.filter_width = .01  # the box filter always covers the whole pixel
@@ -119,11 +144,13 @@ def render(name, spp):
         for c, nm in enumerate(sp.channelnames): D[nm] = a[..., c]
     f.close(); return D
 rgb = lambda D, n, q='RGB': np.stack([D['ViewLayer.%s.%s' % (n, c)] for c in q], -1)
-info = []; flipped = False
+info = []; flipped = sheet_in = False
 for k, (name, f, flip) in enumerate(C):
-    sheet = isinstance(flip, str); o_ = ob; ob.hide_render = sheet; sh.hide_render = not sheet; aim(L if flip != 'back' else Lb)
+    sheet = isinstance(flip, str); o_ = ob; ob.hide_render = sheet; sh.hide_render = not sheet; back = sheet and 'back' in flip; aim(Lb if back else L); inside = sheet and flip.startswith('sheet in')
     if not sheet and flip != flipped: ob.data.flip_normals(); flipped = flip
-    if sheet: ob = sh
+    if sheet:
+        ob = sh
+        if inside != sheet_in: sh.data.flip_normals(); sheet_in = inside
     m = bpy.data.materials.new('c%d' % k); ob.data.materials.clear(); ob.data.materials.append(m)
     if not m.node_tree: m.use_nodes = True
     m.cycles.emission_sampling = 'NONE'; nt = m.node_tree; nt.nodes.clear(); b = B(nt); o = nt.nodes.new('ShaderNodeOutputMaterial'); nt.links.new(f(b), o.inputs[0])
@@ -134,5 +161,5 @@ for k, (name, f, flip) in enumerate(C):
     V = [rgb(D, 'a%03d' % i) for i in range(len(BASE))]; V += [rgb(D, 'Combined'), rgb(D, 'Denoising Albedo'), rgb(D, 'Denoising Normal', 'XYZ') @ np.array(cam.matrix_world.to_3x3() @ __import__('mathutils').Matrix.Diagonal((1, 1, -1))).T, rgb(D, 'Denoising Specular Albedo'), np.repeat(D['ViewLayer.Denoising Roughness.X'][..., None], 3, -1)]; mask = np.abs(V[2]).sum(-1) > .5
     sun.hide_render = True; bg.inputs[1].default_value = 1; s.cycles.max_bounces = 1; D = render(name, SPP); V += [rgb(D, 'Combined'), np.repeat(D['ViewLayer.Combined.A'][..., None], 3, -1)]
     ob = o_
-    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, w2o=np.linalg.inv(np.array(ob.matrix_world))[:3].tolist(), sun=(L if flip != 'back' else Lb).tolist())); print('case', k, name, flush=True)
+    np.save(os.path.join(OUT, 'c%02d.npy' % k), np.stack(V)[:, mask]); info.append(dict(name=name, tree=t.tree, sheet=sheet, backface=bool(inside if sheet else flip), w2o=np.linalg.inv(np.array(ob.matrix_world))[:3].tolist(), sun=(Lb if back else L).tolist())); print('case', k, name, flush=True)
 json.dump(dict(cases=info, sun=L.tolist(), sun_strength=2.0, dP=cam.data.ortho_scale / RES, spp=SPP), open(os.path.join(OUT, 'cases.json'), 'w')); os.remove(os.path.join(OUT, 'tmp.exr')); print('DONE', flush=True)

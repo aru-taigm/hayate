@@ -190,11 +190,12 @@ struct FrameCB {
   float4 w2c[3];                                    // world -> camera, +Z forward, shutter centre
   float4 cam_pos;
   uint cache_buckets; float cache_p1, cache_p2, cache_q1;   // refresh probability (camera hits, later hits), cell size in pixels
-  float cache_q2; uint cache_age, cache_pad0, cache_pad1;   // cell size after a bounce / width of the lobe; running frame number
+  float cache_q2; uint cache_age; float env_mis; uint cache_pad1;   // env_mis: factor of the map's pdf in the MIS weights, see Scene::init; cell size after a bounce / width of the lobe; running frame number
 };
 #define FF_AOV        1
 #define FF_NO_CUTOUT  2
 #define FF_PIXEL_ORDER_LINEAR 4
+#define FF_RAYVIS     8   // some objects are hidden from some kinds of rays (instance mask = HY_VIS_* bits that see it)
 struct PassCB { uint a, b, c, d; };
 #ifdef __cplusplus
 }

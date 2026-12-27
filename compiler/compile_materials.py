@@ -108,7 +108,7 @@ class Mat:
             self.src[c, d] = (a, b)
         self.memo, self.mode = {}, 'surface'
         self.attrs, self.uvs, self.tangents, self.images, self.values, self.rgb = [], [], [], [], [], []
-        self.decls, self.flags, self.etas = [], set(), []
+        self.decls, self.flags, self.etas, self.glass = [], set(), [], []
         self.colors = set()          # values that are colours >= 0 (stored with a shared exponent in the material cache)
 
     def bad(self, n, why):
@@ -865,6 +865,18 @@ class Mat:
                     body = [Stmt('hy_setup_sheen(s.cl[%d], c, {0}, {1}, {2});' % self.new_slot('SHEEN'), (self.mul(i('Color', 'v'), w), self.norm(n), self.sat(i('Roughness', 'f'))), 60)]
             elif t == 'BSDF_TRANSLUCENT':
                 if what == 'surface': body = [Stmt('hy_setup_diffuse(s.cl[%d], {0}, {1});' % self.new_slot('TRANSLUCENT'), (self.mul(i('Color', 'v'), w), self.validN(self.norm(n))))]
+            elif t in ('BSDF_GLASS', 'BSDF_REFRACTION'):
+                if p['distribution'] not in ('GGX', 'MULTI_GGX', 'BECKMANN'): self.bad(n, f'distribution {p["distribution"]}')
+                if t == 'BSDF_GLASS' and not self.zero_in(n, 'Thin Film Thickness'): self.bad(n, 'Thin Film Thickness is not 0')
+                if what == 'surface':
+                    N, rough, ior = self.validN(self.norm(n)), self.sat(i('Roughness', 'f')), self.maxv(i('IOR', 'f'), 1e-5)
+                    if t == 'BSDF_GLASS':
+                        col = self.maxv(i('Color', 'v'), 0)
+                        body = [self.glass_lobe(n, w, N, rough, ior, self.mk('f', 'hy_F0_from_ior({0})', ior, py=lambda e: F(((e - 1) / (e + 1)) ** 2), cost=4), col, col, p['distribution'])]
+                    else:
+                        self.flags.add('glass')
+                        k = self.new_slot('GGX_REFRACT' + ('_BECKMANN' if p['distribution'] == 'BECKMANN' else ''))
+                        body = [Stmt('hy_setup_refraction(s.cl[%d], c, {0}, {1}, {2}, {3});' % k, (self.splat(self.mul(i('Color', 'v'), w)), N, rough, ior), 40)]
             elif t in ('BSDF_GLOSSY', 'BSDF_ANISOTROPIC'):
                 if p['distribution'] not in ('GGX', 'MULTI_GGX', 'BECKMANN'): self.bad(n, f'distribution {p["distribution"]}')
                 if what == 'surface':
@@ -917,6 +929,23 @@ class Mat:
         q = [x for x in self.etas if x is not None].index(float(eta.v))
         return self.mk('f', 'hy_schlick_c%d({0}, dot(c.I, {1}))' % q, rough, N, cost=10, reads=('I',))
 
+    def glass_E(self, n, ior, rough, N):
+        """ggx_glass_E and its average on the side the ray comes from, a float2."""
+        if ior.v is None: self.bad(n, 'Multiscatter GGX glass with a varying IOR (use the distribution GGX)')
+        e = float(ior.v)
+        if e not in self.glass: self.glass.append(e)
+        side = 'false' if e == 1 else 'c.backfacing' if e > 1 else '!c.backfacing'
+        return self.mk('d', 'hy_glass_c%d({0}, dot(c.I, {1}), %s)' % (self.glass.index(e), side), rough, N, cost=20, reads=('I',))
+
+    def glass_lobe(self, n, w, N, rough, ior, f0, tint_r, tint_t, distribution):
+        """The statement that fills one closure with reflection and refraction."""
+        self.flags.add('glass')
+        multi = distribution == 'MULTI_GGX'
+        k = self.new_slot('GGX_GLASS' + ('_BECKMANN' if distribution == 'BECKMANN' else ''))
+        return Stmt('hy_setup_glass(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, %s, {8});' % (k, str(multi).lower()),
+                    (self.splat(w), N, rough, ior, self.splat(f0), self.splat(tint_r), self.splat(tint_t), self.schlick_s(ior, rough, N),
+                     self.glass_E(n, ior, rough, N) if multi else self.mk('d', 'float2(1.0f, 1.0f)', cost=0)), 90)
+
     def layers(self, n, what, w, body):
         """Sheen and coat of the Principled BSDF: their closures go to body, returns the weight left for what is below."""
         i = lambda k, ty: self.inp(n, k, ty, None)
@@ -956,7 +985,7 @@ class Mat:
         return [Stmt(text % ('conductor' if conductor else 'f82', k, str(p['distribution'] == 'MULTI_GGX').lower(), more), (self.splat(w), self.validN(N), rough, a, b, *aniso), 90)]
 
     def principled(self, n, p, w, what, tr, em):
-        for k in ('Subsurface Weight', 'Transmission Weight', 'Thin Film Thickness'):
+        for k in ('Subsurface Weight', 'Thin Film Thickness'):
             if not self.zero_in(n, k): self.bad(n, f'{k} is not 0')
         if p['distribution'] not in ('GGX', 'MULTI_GGX'): self.bad(n, f'distribution {p["distribution"]}')
         i = lambda k, ty: self.inp(n, k, ty, None)
@@ -965,7 +994,12 @@ class Mat:
         if what != 'emission' and not self.isv(al, 1):
             tr, b = self.gather(what, tr, self.c([1, 1, 1]), self.mul(w, self.om(al)), 'hy_add_transparent(s, {0});')
             body += b
-        if what == 'transparency': return tr, em, []
+        trans, thin = self.sat(i('Transmission Weight', 'f')), False
+        if not (trans.v is not None and trans.v <= 1e-5) and 'Thin Wall' in n['ins']:
+            thin = i('Thin Wall', 'f')
+            if thin.v is None: self.bad(n, 'Thin Wall is linked')
+            thin = bool(thin.v)
+        if what == 'transparency' and not thin: return tr, em, []       # only a smooth thin sheet lets shadow rays through
         w = self.mul(w, al)
         if self.isv(w, 0): return tr, em, body
         lw = self.layers(n, what, w, body)
@@ -978,7 +1012,7 @@ class Mat:
         tint, level, ior = self.maxv(i('Specular Tint', 'v'), 0), self.maxv(i('Specular IOR Level', 'f'), 0), self.maxv(i('IOR', 'f'), 1e-5)
         N = self.norm(n)
         VN = self.validN(N)
-        aniso = []
+        rough0, aniso = rough, []
         if not self.zero_in(n, 'Anisotropic'):
             rough, aniso = self.anisotropy(n, 'aniso', rough, 'Anisotropic', 'Anisotropic Rotation', N)
         def set_aniso(k, first):
@@ -991,6 +1025,24 @@ class Mat:
             lw, w = self.mul(lw, self.om(metal)) if lw is not w else None, self.mul(w, self.om(metal))
             if lw is None: lw = w
         if self.isv(w, 0): return tr, em, body
+        if not (trans.v is not None and trans.v <= 1e-5):
+            gw, col = self.mul(trans, lw), self.minv(base, 1)
+            if thin:
+                self.flags.add('glass')
+                a = (self.splat(gw), VN, rough0, ior, tint, col)
+                clear = self.mk('v', 'hy_thin_transparency(c, {0}, {1}, {2}, {3}, {4}, {5})', *a, cost=60, reads=('I', 'vis'))
+                if rough0.v is None or ior.v is None or thin_alpha(float(rough0.v), float(ior.v)) ** 2 <= 2e-10: self.flags.add('thin'); tr, b = self.gather(what, tr, clear, self.c(1), 'hy_add_transparent(s, {0});')
+                else: b = []
+                if what == 'transparency': return tr, em, []
+                body.append(Stmt('hy_setup_glossy(s.cl[%d], c, {0} * hy_thin_fresnel(c, {1}, {3}, {4}, {5}, false), {1}, {2}, {4}, true);\nhy_setup_thin(s.cl[%d], c, {0}, {1}, {2}, {3}, {4}, {5});' % (
+                    self.new_slot('GGX_PLAIN'), self.new_slot('GGX_THIN')), a, 120))
+                body += b
+            else:
+                body.append(self.glass_lobe(n, gw, VN, rough0, ior, self.mul(tint, self.mk('f', 'hy_F0_from_ior({0})', ior, py=lambda e: F(((e - 1) / (e + 1)) ** 2), cost=4)),
+                                            self.c([1, 1, 1]), self.mk('v', 'sqrt({0})', col, py=lambda x: np.sqrt(x), cost=3), p['distribution']))
+            lw, w = self.mul(lw, self.om(trans)) if lw is not w else None, self.mul(w, self.om(trans))
+            if lw is None: lw = w
+        if what == 'transparency' or self.isv(w, 0): return tr, em, body
         eta = self.mk('f', 'hy_principled_eta({0}, {1})', ior, level, py=principled_eta, cost=6)
         f0 = self.mk('f', 'hy_principled_f0({0}, {1})', ior, level, py=principled_f0, cost=4)
         dr = self.sat(i('Diffuse Roughness', 'f'))
@@ -1168,6 +1220,22 @@ def schlick_slice(eta):
     return (1 - (z - k)) * t[k] + (z - k) * t[min(k + 1, 15)]
 
 
+def glass_decl(i, eta):
+    """ggx_glass_E, ggx_glass_inv_E and their averages at one IOR."""
+    z = min(max(math.sqrt(abs((eta - 1) / (eta + 1))), 0), 1) * 15
+    k = min(int(z), 15)
+    out = []
+    for key, name, n in (('E', 't', 256), ('Eavg', 'a', 16), ('inv_E', 'it', 256), ('inv_Eavg', 'ia', 16)):
+        t = _T['ggx_glass_' + key].reshape(16, n)
+        out.append('static const float hy_glass_%s%d[%d] = {%s};' % (name, i, n, ', '.join(fnum(x) for x in (1 - (z - k)) * t[k] + (z - k) * t[min(k + 1, 15)])))
+    return ' '.join(out) + ' HY_GLASS_SLICE(hy_glass_c%d, %s)' % (i, ', '.join('hy_glass_%s%d' % (x, i) for x in ('t', 'a', 'it', 'ia')))
+
+
+def thin_alpha(rough, ior):
+    """hy_thin_alpha() of roughness squared"""
+    return min(rough * rough * math.sqrt(max(3.4 * (ior - 1) * (ior - .5) ** 2 / ior ** 3, 0)), 1)
+
+
 def ramp_decl(i, d):
     w = d[2] if len(d) > 2 else 4                            # colour ramps: float4; curves: float3 or float
     t = np.frombuffer(d[0], F).reshape(-1, w)
@@ -1236,6 +1304,9 @@ def compile_one(index, name, tree, opt):
     if None in m.etas: d.append('#define HY_NEED_SCHLICK_IOR_3D')
     if 'sheen' in m.flags: d.append('#define HY_SHEEN')
     if 'aniso' in m.flags: d.append('#define HY_ANISOTROPIC')
+    if 'glass' in m.flags:
+        d += ['#define HY_GLASS', '#define HY_CAUSTICS_REFRACTIVE %d' % opt.get('caustics_refractive', 1)]
+        if m.glass: d.append('#define HY_GLASS_DECL ' + ' '.join(glass_decl(i, e) for i, e in enumerate(m.glass)))
     if m.etas:
         if etas:
             d.append('#define HY_SCHLICK_DECL ' + ' '.join('static const float hy_schlick_t%d[256] = {%s}; HY_SCHLICK_SLICE(hy_schlick_c%d, hy_schlick_t%d)' % (
@@ -1268,7 +1339,7 @@ def compile_one(index, name, tree, opt):
     reads = m.attrs + m.uvs + m.tangents + (['island'] if 'island' in m.flags else [])
     meta = dict(index=index, name=name, file='mat_%03d.hlsl' % index, attrs=m.attrs, uvs=m.uvs, tangents=m.tangents, normal_os='normal_os' in m.flags, reads=reads, images=m.images,
                 values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
-                uses_ao='ao' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
+                uses_ao='ao' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, max_closures=len(types), closure_types=types,
                 cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
     if cut:
@@ -1337,13 +1408,13 @@ def load(path):
     if 'mats' in j:
         mats = [(k, v['tree']) for k, v in j['mats'].items()]
         cy = j['cycles']
-        opt.update(caustics_reflective=int(cy['caustics_reflective']), blur_glossy=cy['blur_glossy'], image_names=[],
+        opt.update(caustics_reflective=int(cy['caustics_reflective']), caustics_refractive=int(cy['caustics_refractive']), blur_glossy=cy['blur_glossy'], image_names=[],
                    bump_correction={k: int(v['cyc']['use_bump_map_correction']) for k, v in j['mats'].items()},
                    stub_ramp=dict(interpolation='LINEAR', color_mode='RGB', hue_interpolation='NEAR', elements=[[0, [0, 0, 0, 1]], [1, [1, 1, 1, 1]]]))
     else:
         mats = [(m['name'], m['tree']) for m in j['materials']]
         r = j['render']
-        opt.update(caustics_reflective=int(bool(r['caustics'][0])), blur_glossy=r['blur_glossy'],
+        opt.update(caustics_reflective=int(bool(r['caustics'][0])), caustics_refractive=int(bool(r['caustics'][1])), blur_glossy=r['blur_glossy'],
                    bump_correction={m['name']: int(m.get('use_bump_map_correction', True)) for m in j['materials']})
         if r.get('rgb_to_y'): opt['rgb_to_y'] = r['rgb_to_y']
     return mats, opt

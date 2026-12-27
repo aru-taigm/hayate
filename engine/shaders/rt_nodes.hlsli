@@ -29,7 +29,7 @@ float hy_ao(inout ShadeCtx c, float3 N, float max_dist, uint samples, bool only_
     }
     else {
       RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS_NOOMM];
-      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(as, 0, 0xff, r); q.Proceed(); hit = q.CommittedStatus() != COMMITTED_NOTHING;
+      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q; q.TraceRayInline(as, 0, HY_VIS_SHADOW_OPAQUE, r); q.Proceed(); hit = q.CommittedStatus() != COMMITTED_NOTHING;
     }
     if (!hit) open++;
   }

@@ -15,7 +15,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH];
   PathRec p = path[slot]; float3 D = ray[slot * 2 + 1].xyz; uint fl = p.b1 >> 16; float3 L = 0;
   bool skip = fl & PF_MIS_SKIP;
-  if (F.light_flags & 1u) L += env_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D)));
+  if (F.light_flags & 1u) L += env_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D) * F.env_mis));
   if (in_sun(D)) L += sun_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
 #if HY_LAMPS
   if (F.nlamp) L += lamps_in_sky(ray[slot * 2].xyz, D, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, skip);

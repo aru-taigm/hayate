@@ -139,7 +139,11 @@ void main(uint3 id : SV_DispatchThreadID) {
       if (pe > 0.0f) { bsdf_eval(s, c, De, g, q, rs); if (any(g > 0.0f)) {
         // A flat face with a bumped c.N gets light from behind that no BSDF sample can find: Cycles only counts it with the weight of its own light sampling
         bool lone = dot(c.N, De) * dot(c.Ng, De) < 0.0f && tri_flat(g_prim);
-        Le = g * env_radiance_uv(euv) * (power_heuristic(lone ? pe * F.env_share : pe, q) / pe); } }
+        Le = g * env_radiance_uv(euv) * (power_heuristic(pe * (lone ? F.env_share : F.env_mis), q) / pe);
+#ifdef HY_GLASS
+        if (!lone) Le += hy_lone * env_radiance_uv(euv) * ((power_heuristic(pe * F.env_share, q) - power_heuristic(pe * F.env_mis, q)) / pe);   // the same for refraction without a facet
+#endif
+        } }
     }
     if (F.light_flags & 2u) {
       Ds = sun_sample(ul.xy); bsdf_eval(s, c, Ds, g, q, rs); if (any(g > 0.0f)) Ls = g * sun_radiance(Ds) * (power_heuristic(F.sun_pdf, q) / F.sun_pdf);
@@ -154,7 +158,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (c.bounce <= l.max_bounces && lamp_sample(l, c.P, rng2(DIM_LAMP_UV), Pl, Dl, tl, E, pl) && pl > 0.0f) {
           Surface se = s;   // closures that the lamp is invisible to contribute nothing, the pdf stays
 #if HY_MAX_CLOSURES > 0
-          [unroll] for (uint j = 0; j < HY_MAX_CLOSURES; j++) if (hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & LF_GLOSSY)) se.cl[j].weight = 0;
+          [unroll] for (uint j = 0; j < HY_MAX_CLOSURES; j++) if (hy_cl_is_diffuse(hy_cl_types[j]) ? !(l.flags & LF_DIFFUSE) : hy_cl_is_ggx(hy_cl_types[j]) && !(l.flags & (!hy_cl_transmits(hy_cl_types[j]) ? LF_GLOSSY : hy_cl_base(hy_cl_types[j]) == HY_CL_GGX_GLASS ? LF_GLOSSY | LF_TRANSMIT : LF_TRANSMIT))) se.cl[j].weight = 0;
 #endif
           bsdf_eval(se, c, Dl, g, q, rs);
           pl *= prob; if (any(g > 0.0f)) Ll = g * E * ((lamp_mis(l) ? power_heuristic(pl, q) : 1.0f) / pl);
