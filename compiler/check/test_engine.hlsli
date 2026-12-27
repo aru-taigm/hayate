@@ -21,6 +21,10 @@ float4 hy_attr4(ShadeCtx c, uint slot, float2 bary) { return attr(slot, bary); }
 float2 hy_uv(ShadeCtx c, uint slot, float2 bary) { return corner(24u + slot * 3u, bary).xy; }
 float4 hy_tangent(ShadeCtx c, uint slot) { return corner(30u, c.bary); }
 float3 hy_normal_os(ShadeCtx c) { return corner(9u, c.bary).xyz; }
+void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d)      /* the records hold world space corners */
+{
+  a = hy_transform_point(c.w2o, rec(6u).xyz); b = hy_transform_point(c.w2o, rec(7u).xyz); d = hy_transform_point(c.w2o, rec(8u).xyz);
+}
 int hy_ext(int i, int n, uint e)
 {
   if (e == 0u) return ((i % n) + n) % n;

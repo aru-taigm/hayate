@@ -93,6 +93,7 @@ struct ShadeCtx {
   float2 bary;     /* weights of vertex 1 and 2 (same as DXR and Cycles) */
   float3x4 o2w, w2o;
   float obj_random;
+  uint particle;
   float4 obj_color;
   float island;    /* Geometry > Random Per Island */
   uint rng;        /* random state for hy_ao / hy_bevel, owned by the engine */
@@ -143,6 +144,8 @@ float2 hy_uv(ShadeCtx c, uint slot, float2 bary);
 float4 hy_tangent(ShadeCtx c, uint slot);
 /* Object space shading normal, interpolated, NOT normalized and NOT flipped on back faces. */
 float3 hy_normal_os(ShadeCtx c);
+/* Object space vertices of the triangle (c.prim). */
+void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d);
 /* Image lookup at the shading point: bilinear, given extension (0 repeat, 1 extend, 2 clip,
  * 3 mirror) and interpolation (0 closest, 1 linear), result scene linear (Cycles order: filter,
  * then sRGB decode), straight alpha. The index is scene.json images[]. V grows upwards. */

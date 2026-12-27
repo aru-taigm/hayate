@@ -129,7 +129,7 @@ struct InstRec {
   float4 color;
   uint mesh, object_index;
   float random;
-  uint pad;
+  uint pad;     /* particle index of a particle instance, else 0 */
 };
 struct PathRec {
   float3 thr; float mis_pdf;

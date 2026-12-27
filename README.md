@@ -76,14 +76,17 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - Meshes, instances, deforming meshes with constant topology, cameras with depth of field and motion blur, sky and image environments with a sun disc
 - Point, spot, area (square, rectangle, disk, ellipse, spread) and sun lamps, up to 256 per frame: size, soft falloff, colour, temperature, exposure, animation, instances, ray visibility, max bounces, cast shadow and multiple importance switches. Lamp nodes: an Emission shader with constant colour and strength, Blackbody included
 - Principled BSDF (base, metallic, specular, coat, sheen, anisotropy, emission, alpha), Diffuse, Glossy (GGX, Beckmann, anisotropic), Metallic (F82 and physical conductor), Sheen (microfiber), Translucent, Transparent, Emission, Mix and Add Shader
-- Textures: Image, Noise, Voronoi (2D, 3D), White Noise, Wave, Gradient, Checker. Bump, Normal Map, Bevel, Ambient Occlusion, and the usual maths, colour, ramp, attribute and geometry nodes
+- Textures: Image, Noise, Voronoi, White Noise, Wave, Gradient, Checker, Brick, Magic. Bump, Normal Map, Bevel, Ambient Occlusion, and the usual maths, colour, ramp, attribute and geometry nodes
+- RGB, Vector and Float Curves, Blackbody, Wavelength, Vector Rotate, Vector Transform, Normal, Tangent, Wireframe, Radial Tiling, Particle Info (Index and Random)
+- Displacement and Vector Displacement with the material's displacement method "Bump Only"
 
 ## What does not work yet
 
 - Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame. Motion blur of lamps
 - Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
 - Glass and transmission, subsurface scattering, volumes, thin film, the Ashikhmin variants of Glossy and Sheen
-- Hair, point clouds, displacement, shadow catchers, light linking
+- Hair, point clouds, displacement that moves vertices (methods Displacement and Displacement and Bump), shadow catchers, light linking
+- Gabor Texture, IES Texture, the other outputs of Particle Info
 - Motion blur of objects (only the camera), animated worlds, UDIM and video textures
 - Viewport rendering
 
@@ -94,7 +97,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds nine small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (373 node setups against Cycles) and [export](export/README.md).
+This builds eleven small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (551 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 
