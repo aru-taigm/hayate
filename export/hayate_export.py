@@ -398,7 +398,7 @@ class Exporter:
             if n is not None and n.type not in ('RGB', 'VALUE', 'BLACKBODY'): bad(n)
             if n is not None and n.type == 'BLACKBODY':
                 if not color: bad(n)
-                if o.kelvin is None: o.kelvin = bpy.data.lights.new('__hayate_kelvin__', 'POINT')
+                if o.kelvin is None: o.kelvin = bpy.data.lights.new('__hayate_kelvin__', 'POINT'); o.kelvin.use_temperature = True
                 o.kelvin.temperature = float(value(n.inputs[0], False)); return np.array(o.kelvin.temperature_color[:3], 'f8')
             v = s.default_value
             if not hasattr(v, '__len__'): return np.full(3, v) if color else float(v)

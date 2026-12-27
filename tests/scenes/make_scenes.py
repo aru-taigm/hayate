@@ -119,7 +119,34 @@ def lamps_sun():
     lamp(s, 'soft', 'SUN', (0, 0, 5), (math.radians(-62), 0, math.radians(15)), color=(1, .5, .3), energy=1.2, angle=math.radians(5))
     lamp(s, 'wide', 'SUN', (0, 0, 5), (math.radians(35), 0, math.radians(80)), color=(.4, .6, 1), energy=.6, angle=math.radians(30))
     return [1]
-S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun)
+def lamps_many():
+    """60 lamps of all kinds in a closed room, with the rarer switches: semi transparent and cut shadows, no shadow, ray visibility, max bounces, emission nodes, temperature."""
+    s = reset(320, 240, sky=False); s.cycles.sample_clamp_indirect = 0; cam(s, (0, -3.8, 2.6), (0, 0, .9), 22); R1 = np.random.default_rng(11)
+    def diff(nm, col): q = M(nm); return q.end(q.n('BsdfDiffuse', {'Color': col}).outputs[0])
+    g = M('floor'); obj(s, 'floor', prim('plane', size=8), mat=g.end(g.pbr(Base_Color=(.4, .38, .35, 1), Roughness=.3).outputs[0]))
+    for nm, loc, rot, col in (('ceil', (0, 0, 4), (math.pi, 0, 0), (.7, .7, .7, 1)), ('back', (0, 4, 2), (math.pi/2, 0, 0), (.6, .6, .65, 1)), ('front', (0, -4, 2), (-math.pi/2, 0, 0), (.6, .6, .6, 1)), ('left', (-4, 0, 2), (0, math.pi/2, 0), (.6, .2, .15, 1)), ('right', (4, 0, 2), (0, -math.pi/2, 0), (.15, .45, .2, 1))): obj(s, nm, prim('plane', size=8), loc, rot, mat=diff(nm, col))
+    for i, (nm, k) in enumerate((('plastic', dict(Base_Color=(.05, .2, .5, 1), Roughness=.25)), ('metal', dict(Base_Color=(.9, .7, .4, 1), Roughness=.15, Metallic=1.)), ('white', dict(Base_Color=(.7, .7, .7, 1), Roughness=.6)))):
+        q = M(nm); me = prim('uv_sphere', radius=.55, segments=48, ring_count=24); shade(me, True); obj(s, nm, me, (i*1.6-1.6, .6, .55), mat=q.end(q.pbr(**k).outputs[0]))
+    q = M('veil'); tr = q.n('BsdfTransparent', {'Color': (.8, .5, .9, 1)}); df = q.n('BsdfDiffuse', {'Color': (.3, .3, .3, 1)}); obj(s, 'veil', prim('plane', size=1.6), (-1.9, -.4, 1.7), (.3, .5, 0), mat=q.end(q.n('MixShader', {0: .25, 1: tr.outputs[0], 2: df.outputs[0]}).outputs[0]))
+    q = M('holes'); uv = q.n('TexCoord'); ch = q.n('TexChecker', {'Vector': uv.outputs['UV'], 'Scale': 6.}); obj(s, 'holes', prim('plane', size=1.6), (1.9, -.3, 1.7), (.2, -.5, 0), mat=q.end(q.n('MixShader', {0: ch.outputs['Fac'], 1: q.n('BsdfTransparent').outputs[0], 2: q.n('BsdfDiffuse', {'Color': (.5, .5, .2, 1)}).outputs[0]}).outputs[0]))
+    for i in range(60):
+        kind = ('POINT', 'SPOT', 'AREA', 'POINT', 'AREA', 'SPOT')[i % 6]; p = (R1.uniform(-3.4, 3.4), R1.uniform(-3.2, 3.4), R1.uniform(1.9, 3.6)); col = tuple(R1.uniform(.2, 1, 3)); e = R1.uniform(3, 14); k = {}
+        at = (p[0]+R1.uniform(-1, 1), p[1]+R1.uniform(-1, 1), 0)
+        if kind != 'AREA': k = dict(shadow_soft_size=float(R1.choice([0., .05, .15])), use_soft_falloff=bool(i % 4 < 2))
+        if kind == 'SPOT': k.update(spot_size=R1.uniform(.7, 2.4), spot_blend=R1.uniform(0, 1))
+        if kind == 'AREA': k = dict(shape=('SQUARE', 'RECTANGLE', 'DISK', 'ELLIPSE')[(i//6) % 4], size=R1.uniform(.15, .6), spread=R1.uniform(1.0, math.pi))
+        o = lamp(s, f'l{i:02d}', kind, p, aim(at, p), col, e, cam_vis=i % 3 == 0, mis=i % 7 != 3, **k); d = o.data
+        if i % 11 == 1: d.use_shadow = False
+        if i % 9 == 2: o.visible_diffuse = False; d.energy *= 3
+        if i % 9 == 5: o.visible_glossy = False; d.energy *= 3
+        if i % 13 == 4: d.cycles.max_bounces = 0; d.energy *= 3
+        if i % 10 == 6: d.use_temperature = True; d.temperature = 2700.; d.exposure = .7
+        if i % 8 == 7:
+            nt = d.node_tree; em = next(n for n in nt.nodes if n.type == 'EMISSION'); em.inputs['Strength'].default_value = 2.5
+            if i % 16 == 15: bb = nt.nodes.new('ShaderNodeBlackbody'); bb.inputs[0].default_value = 8000; nt.links.new(bb.outputs[0], em.inputs['Color'])
+            else: em.inputs['Color'].default_value = (.2, 1, .8, 1)
+    return [1]
+S = dict(spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue
