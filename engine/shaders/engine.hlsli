@@ -214,6 +214,7 @@ float3 hy_normal_os(ShadeCtx c) {
   uint3 e = g_prim * 3u + uint3(0, 1, 2);
   return load_nrm(e.x) * (1.0f - c.bary.x - c.bary.y) + load_nrm(e.y) * c.bary.x + load_nrm(e.z) * c.bary.y;
 }
+void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d) { tri_verts(g_mesh.pos, a, b, d); }
 float3 srgb_to_linear(float3 c) { return select(c < 0.04045f, max(c, 0.0f) * (1.0f / 12.92f), pow((c + 0.055f) * (1.0f / 1.055f), 2.4f)); }
 // image flags live in the upper bits of the per image word of H_IMGINFO: 1 sRGB, 2 premultiplied storage
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {

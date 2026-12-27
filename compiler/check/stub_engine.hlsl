@@ -24,6 +24,7 @@ float4 hy_attr4(ShadeCtx c, uint slot, float2 bary) { return fetch(slot, c.prim,
 float2 hy_uv(ShadeCtx c, uint slot, float2 bary) { return fetch(32u + slot, c.prim, bary).xy; }
 float4 hy_tangent(ShadeCtx c, uint slot) { return fetch(64u + slot, c.prim, c.bary); }
 float3 hy_normal_os(ShadeCtx c) { return fetch(96u, c.prim, c.bary).xyz; }
+void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d) { a = fetch(97u, c.prim, float2(0, 0)).xyz; b = fetch(97u, c.prim, float2(1, 0)).xyz; d = fetch(97u, c.prim, float2(0, 1)).xyz; }
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation)
 {
   float4 r = (extension == 0u) ? t_images[image].SampleLevel(s_wrap, uv, 0) : t_images[image].SampleLevel(s_clamp, uv, 0);

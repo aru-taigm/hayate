@@ -1371,6 +1371,49 @@ float3 hy_vector_displacement_tangent(ShadeCtx c, uint tangent_slot, float3 v)
   const float3 B = hy_safe_normalize(cross(N, t.xyz)) * t.w;
   return hy_transform_dir(c.o2w, t.xyz * v.x + N * v.y + B * v.z);
 }
+/* ---- svm/tex_coord.h: tangent, svm/vector_transform.h, svm/wireframe.h ------------------------------------------- */
+
+float3 hy_radial_tangent(float3 g, uint axis)
+{
+  return axis == 0u ? float3(0.0f, -(g.z - 0.5f), g.y - 0.5f) : (axis == 1u ? float3(-(g.z - 0.5f), 0.0f, g.x - 0.5f) : float3(-(g.y - 0.5f), g.x - 0.5f, 0.0f));
+}
+float3 hy_tangent_at(ShadeCtx c, uint slot, float2 bary)
+{
+  c.bary = bary;
+  return hy_tangent(c, slot).xyz;
+}
+float3 hy_tangent_finish(ShadeCtx c, float3 T) { return cross(c.N, hy_safe_normalize(cross(hy_normal_o2w(c, T), c.N))); }
+
+/* hy_world_to_camera() is a rigid transform, so its transpose is the inverse rotation. */
+float3 hy_camera_to_world_vector(float3 v) { return mul(v, (float3x3)hy_world_to_camera()); }
+float3 hy_camera_to_world_normal(float3 v) { return hy_safe_normalize(hy_camera_to_world_vector(v)); }
+float3 hy_camera_to_world_point(float3 p)
+{
+  const float3x4 m = hy_world_to_camera();
+  return hy_camera_to_world_vector(p - float3(m[0].w, m[1].w, m[2].w));
+}
+
+float hy_wireframe(ShadeCtx c, float3 P, float size, bool pixel_size)
+{
+  float3 co[3];
+  hy_tri_vertices(c, co[0], co[1], co[2]);
+  [unroll] for (int j = 0; j < 3; j++) co[j] = hy_transform_point(c.o2w, co[j]);
+  float width = 1.0f;
+  if (pixel_size) {
+    width = (length(c.dPdx - dot(c.dPdx, c.I) * c.I) + length(c.dPdy - dot(c.dPdy, c.I) * c.I)) * 0.5f;
+  }
+  width *= 0.5f * size;
+  width *= width;
+  for (int i = 0; i < 3; i++) {
+    const float3 edge = co[i] - co[i != 0 ? i - 1 : 2];
+    const float3 crs = cross(edge, P - co[i]);
+    if (dot(crs, crs) < dot(edge, edge) * width) {
+      return 1.0f;
+    }
+  }
+  return 0.0f;
+}
+
 /* ---- closure/bsdf_util.h: Fresnel ----------------------------------------------------------------------------------- */
 
 float hy_fresnel_dielectric_cos(float cosi, float eta)
@@ -1419,6 +1462,48 @@ float3 hy_texco_reflection(ShadeCtx c) { return -(c.I - 2.0f * c.N * dot(c.I, c.
 float3 hy_bevel_with_normal(ShadeCtx c, float3 bevel_N, float3 N)
 {
   return hy_safe_normalize(N + (bevel_N - c.N));
+}
+
+/* ---- svm/magic.h ---------------------------------------------------------------------------------------------------- */
+
+float3 hy_tex_magic(float3 p, float scale, int depth, float distortion)
+{
+  const float tau = 6.2831853071795864f;
+  const float px = hy_fmod(p.x * scale, tau), py = hy_fmod(p.y * scale, tau), pz = hy_fmod(p.z * scale, tau);
+  float x = sin((px + py + pz) * 5.0f);
+  float y = cos((-px + py - pz) * 5.0f);
+  float z = -cos((-px - py + pz) * 5.0f);
+  if (depth > 0) {
+    x *= distortion;
+    y *= distortion;
+    z *= distortion;
+    y = -cos(x - y + z);
+    y *= distortion;
+    if (depth > 1) { x = cos(x - y - z); x *= distortion;
+    if (depth > 2) { z = sin(-x - y - z); z *= distortion;
+    if (depth > 3) { x = -cos(-x + y - z); x *= distortion;
+    if (depth > 4) { y = -sin(-x + y + z); y *= distortion;
+    if (depth > 5) { y = -cos(-x + y + z); y *= distortion;
+    if (depth > 6) { x = cos(x + y + z); x *= distortion;
+    if (depth > 7) { z = sin(x + y - z); z *= distortion;
+    if (depth > 8) { x = -cos(-x - y + z); x *= distortion;
+    if (depth > 9) { y = -sin(x - y + z); y *= distortion; } } } } } } } } }
+  }
+  if (distortion != 0.0f) {
+    distortion *= 2.0f;
+    x /= distortion;
+    y /= distortion;
+    z /= distortion;
+  }
+  return float3(0.5f - x, 0.5f - y, 0.5f - z);
+}
+
+/* ---- svm/vector_rotate.h -------------------------------------------------------------------------------------------- */
+
+float3 hy_vector_rotate(float3 v, float3 center, float3 axis, float angle)
+{
+  const float l = length(axis);
+  return l != 0.0f ? hy_rotate_around_axis(v - center, axis / l, angle) + center : v;
 }
 
 /* ---- svm/ramp.h: curve extrapolation -------------------------------------------------------------------------------- */
@@ -1475,6 +1560,53 @@ float3 hy_blackbody(float t)
              0.0f);
 }
 
+/* ---- svm/wavelength.h, tables.h ------------------------------------------------------------------------------------- */
+
+static const float hy_cie[81][3] = {
+  {0.0014f, 0.0000f, 0.0065f}, {0.0022f, 0.0001f, 0.0105f}, {0.0042f, 0.0001f, 0.0201f},
+  {0.0076f, 0.0002f, 0.0362f}, {0.0143f, 0.0004f, 0.0679f}, {0.0232f, 0.0006f, 0.1102f},
+  {0.0435f, 0.0012f, 0.2074f}, {0.0776f, 0.0022f, 0.3713f}, {0.1344f, 0.0040f, 0.6456f},
+  {0.2148f, 0.0073f, 1.0391f}, {0.2839f, 0.0116f, 1.3856f}, {0.3285f, 0.0168f, 1.6230f},
+  {0.3483f, 0.0230f, 1.7471f}, {0.3481f, 0.0298f, 1.7826f}, {0.3362f, 0.0380f, 1.7721f},
+  {0.3187f, 0.0480f, 1.7441f}, {0.2908f, 0.0600f, 1.6692f}, {0.2511f, 0.0739f, 1.5281f},
+  {0.1954f, 0.0910f, 1.2876f}, {0.1421f, 0.1126f, 1.0419f}, {0.0956f, 0.1390f, 0.8130f},
+  {0.0580f, 0.1693f, 0.6162f}, {0.0320f, 0.2080f, 0.4652f}, {0.0147f, 0.2586f, 0.3533f},
+  {0.0049f, 0.3230f, 0.2720f}, {0.0024f, 0.4073f, 0.2123f}, {0.0093f, 0.5030f, 0.1582f},
+  {0.0291f, 0.6082f, 0.1117f}, {0.0633f, 0.7100f, 0.0782f}, {0.1096f, 0.7932f, 0.0573f},
+  {0.1655f, 0.8620f, 0.0422f}, {0.2257f, 0.9149f, 0.0298f}, {0.2904f, 0.9540f, 0.0203f},
+  {0.3597f, 0.9803f, 0.0134f}, {0.4334f, 0.9950f, 0.0087f}, {0.5121f, 1.0000f, 0.0057f},
+  {0.5945f, 0.9950f, 0.0039f}, {0.6784f, 0.9786f, 0.0027f}, {0.7621f, 0.9520f, 0.0021f},
+  {0.8425f, 0.9154f, 0.0018f}, {0.9163f, 0.8700f, 0.0017f}, {0.9786f, 0.8163f, 0.0014f},
+  {1.0263f, 0.7570f, 0.0011f}, {1.0567f, 0.6949f, 0.0010f}, {1.0622f, 0.6310f, 0.0008f},
+  {1.0456f, 0.5668f, 0.0006f}, {1.0026f, 0.5030f, 0.0003f}, {0.9384f, 0.4412f, 0.0002f},
+  {0.8544f, 0.3810f, 0.0002f}, {0.7514f, 0.3210f, 0.0001f}, {0.6424f, 0.2650f, 0.0000f},
+  {0.5419f, 0.2170f, 0.0000f}, {0.4479f, 0.1750f, 0.0000f}, {0.3608f, 0.1382f, 0.0000f},
+  {0.2835f, 0.1070f, 0.0000f}, {0.2187f, 0.0816f, 0.0000f}, {0.1649f, 0.0610f, 0.0000f},
+  {0.1212f, 0.0446f, 0.0000f}, {0.0874f, 0.0320f, 0.0000f}, {0.0636f, 0.0232f, 0.0000f},
+  {0.0468f, 0.0170f, 0.0000f}, {0.0329f, 0.0119f, 0.0000f}, {0.0227f, 0.0082f, 0.0000f},
+  {0.0158f, 0.0057f, 0.0000f}, {0.0114f, 0.0041f, 0.0000f}, {0.0081f, 0.0029f, 0.0000f},
+  {0.0058f, 0.0021f, 0.0000f}, {0.0041f, 0.0015f, 0.0000f}, {0.0029f, 0.0010f, 0.0000f},
+  {0.0020f, 0.0007f, 0.0000f}, {0.0014f, 0.0005f, 0.0000f}, {0.0010f, 0.0004f, 0.0000f},
+  {0.0007f, 0.0002f, 0.0000f}, {0.0005f, 0.0002f, 0.0000f}, {0.0003f, 0.0001f, 0.0000f},
+  {0.0002f, 0.0001f, 0.0000f}, {0.0002f, 0.0001f, 0.0000f}, {0.0001f, 0.0000f, 0.0000f},
+  {0.0001f, 0.0000f, 0.0000f}, {0.0001f, 0.0000f, 0.0000f}, {0.0000f, 0.0000f, 0.0000f}
+};
+
+float3 hy_wavelength(float nm)
+{
+  float ii = (nm - 380.0f) * (1.0f / 5.0f);
+  const int i = (int)ii;
+  if (i < 0 || i >= 80) {
+    return 0.0f;
+  }
+  ii -= i;
+  const float3 xyz = lerp(float3(hy_cie[i][0], hy_cie[i][1], hy_cie[i][2]), float3(hy_cie[i + 1][0], hy_cie[i + 1][1], hy_cie[i + 1][2]), ii);
+  /* XYZ -> linear Rec.709 */
+  const float3 rgb = float3(dot(xyz, float3(3.2404542f, -1.5371385f, -0.4985314f)), dot(xyz, float3(-0.9692660f, 1.8760108f, 0.0415560f)),
+                            dot(xyz, float3(0.0556434f, -0.2040259f, 1.0572252f)));
+  return max(rgb * (1.0f / 2.52f), 0.0f);
+}
+
 /* ---- svm/brick.h ---------------------------------------------------------------------------------------------------- */
 
 float hy_brick_noise(uint n)
@@ -1522,5 +1654,7 @@ float3 hy_brick_color(float2 b, float3 color1, float3 color2, float3 mortar)
 /* ---- svm/ramp.h: table lookup ---------------------------------------------------------------------------------------- */
 
 #define HY_RAMP_LOOKUP(NAME, T, TABLE, SIZE, INTERPOLATE)   T NAME(float f)   {     f = saturate(f) * (float)((SIZE) - 1);     const int i = clamp((int)f, 0, (SIZE) - 1);     const float t = f - (float)i;     T a = TABLE[i];     if ((INTERPOLATE) && t > 0.0f) {       a = (1.0f - t) * a + t * TABLE[min(i + 1, (SIZE) - 1)];     }     return a;   }
+
+#include "radial_tiling.hlsli"
 
 #endif /* HAYATE_NODES_HLSLI */

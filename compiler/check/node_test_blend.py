@@ -113,7 +113,38 @@ def reg():
         test('rgb curves ' + ex)(rc); test('vector curves ' + ex)(vc); test('float curve ' + ex)(fc)
     test('blackbody')(lambda b: b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(0, 1.0), 1: 7000.0, 2: 6000.0}, operation='MULTIPLY_ADD'))})))
     test('blackbody low')(lambda b: b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(1), 1: 500.0, 2: 1300.0}, operation='MULTIPLY_ADD'))})))
-    # brick
+    test('wavelength')(lambda b: b.o(b.n('ShaderNodeWavelength', {0: b.o(b.n('ShaderNodeMath', {0: b.xyz(0, 1.0), 1: 250.0, 2: 560.0}, operation='MULTIPLY_ADD'))})))
+    # radial tiling
+    for norm in (False, True):
+        for rn in (0.0, .4, 1.0):
+            for out in ('Segment Coordinates', 'Segment ID', 'Segment Width', 'Segment Rotation'):
+                test(f'radial tiling {out} {rn}{" norm" if norm else ""}')(lambda b, rn=rn, out=out, norm=norm: b.o(b.n('ShaderNodeRadialTiling', {'Vector': b.P(1.3), 'Sides': 5.3, 'Roundness': rn}, normalize=norm), out))
+    test('radial tiling linked')(lambda b: b.o(b.n('ShaderNodeRadialTiling', {'Vector': b.P(1.3), 'Sides': b.o(b.n('ShaderNodeMath', {0: b.xyz(0), 1: 3.0, 2: 5.0}, operation='MULTIPLY_ADD')), 'Roundness': b.xyz(1)}), 'Segment Coordinates'))
+    for depth in (0, 2, 5, 10):
+        test(f'magic {depth}')(lambda b, d=depth: b.o(b.n('ShaderNodeTexMagic', {'Vector': b.P(1.3), 'Scale': 2.2, 'Distortion': 1.4}, turbulence_depth=d), 'Color'))
+    test('magic fac')(lambda b: b.o(b.n('ShaderNodeTexMagic', {'Vector': b.P(1.3), 'Scale': 2.2}), 1))
+    test('magic generated')(lambda b: b.o(b.n('ShaderNodeTexMagic'), 'Color'))
+    # vector nodes
+    for rt in ('AXIS_ANGLE', 'X_AXIS', 'Y_AXIS', 'Z_AXIS', 'EULER_XYZ'):
+        for inv in (False, True):
+            def vr(b, rt=rt, inv=inv):
+                return b.o(b.n('ShaderNodeVectorRotate', {'Vector': b.P(1.5), 'Center': (.2, -.3, .4), 'Axis': b.rgb(0), 'Angle': b.xyz(0), 'Rotation': b.rgb(1)}, rotation_type=rt, invert=inv))
+            test(f'vector rotate {rt}{" invert" if inv else ""}')(vr)
+    S = ('WORLD', 'OBJECT', 'CAMERA')
+    for t in ('POINT', 'VECTOR', 'NORMAL'):
+        for f in S:
+            for to in S:
+                test(f'vector transform {t} {f} {to}')(lambda b, t=t, f=f, to=to: b.o(b.n('ShaderNodeVectorTransform', {0: b.P(1.5)}, vector_type=t, convert_from=f, convert_to=to)))
+    def nrm(b, out):
+        x = b.n('ShaderNodeNormal', {'Normal': b.P(1.0)}); x.outputs['Normal'].default_value = (.3, -.5, .9)
+        return b.o(x, out)
+    test('normal node')(lambda b: nrm(b, 'Normal')); test('normal node dot')(lambda b: nrm(b, 'Dot'))
+    tg = lambda b, d, **k: b.o(b.n('ShaderNodeTangent', direction_type=d, **k))
+    for a in 'XYZ': test('tangent radial ' + a)(lambda b, a=a: tg(b, 'RADIAL', axis=a))
+    test('tangent uv')(lambda b: tg(b, 'UV_MAP', uv_map='UVMap'))
+    test('geometry tangent')(lambda b: b.geo('Tangent'))
+    for px in (False, True):
+        test(f'wireframe {"pixels" if px else "size"}')(lambda b, px=px: b.o(b.n('ShaderNodeWireframe', {'Size': 2.0 if px else .04}, use_pixel_size=px)))
     BR = dict(a=({}, {}), b=({'Mortar Size': .06, 'Mortar Smooth': .7, 'Bias': .3, 'Brick Width': .7, 'Row Height': .33, 'Scale': 3.3}, dict(offset=.3, offset_frequency=3, squash=1.6, squash_frequency=2)),
               c=({'Mortar Size': .02, 'Bias': -.4, 'Scale': 2.1}, dict(offset=1.0, offset_frequency=1, squash=.6, squash_frequency=3)))
     def brick(b, k, out='Color'):
@@ -242,7 +273,17 @@ def reg():
     test('bump rgb curves')(lambda b: bump(b, b.o(b.n('ShaderNodeRGBCurve', {'Color': b.o(b.n('ShaderNodeTexNoise', {'Vector': b.P(1), 'Scale': 4}), 'Color')}))))
     test('bump vector curves')(lambda b: bump(b, b.o(b.n('ShaderNodeVectorCurve', {'Vector': b.P(1)}))))
     test('bump float curve')(lambda b: bump(b, b.o(b.n('ShaderNodeFloatCurve', {'Value': nz(b)}))))
-    test('bump blackbody')(lambda b: bump(b, b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: nz(b), 1: 9000.0}, operation='MULTIPLY'))}))))
+    test('bump magic')(lambda b: bump(b, b.o(b.n('ShaderNodeTexMagic', {'Vector': b.P(1)}), 1), di=.02))
+    test('bump wavelength')(lambda b: bump(b, b.o(b.n('ShaderNodeWavelength', {0: b.o(b.n('ShaderNodeMath', {0: nz(b), 1: 300.0, 2: 400.0}, operation='MULTIPLY_ADD'))}))))
+    test('bump vector rotate')(lambda b: bump(b, b.o(b.n('ShaderNodeVectorRotate', {'Vector': b.P(1), 'Angle': nz(b)}, rotation_type='Z_AXIS'))))
+    test('bump vector transform')(lambda b: bump(b, b.o(b.n('ShaderNodeVectorTransform', {0: b.geo('Position')}, vector_type='POINT', convert_from='WORLD', convert_to='OBJECT'))))
+    test('bump normal node')(lambda b: bump(b, b.o(b.n('ShaderNodeNormal', {'Normal': b.P(1)}), 'Dot')))
+    test('bump tangent radial')(lambda b: bump(b, b.o(b.n('ShaderNodeVectorMath', {0: tg(b, 'RADIAL'), 1: b.P(1)}, operation='DOT_PRODUCT'), 'Value')))
+    test('bump tangent uv')(lambda b: bump(b, b.o(b.n('ShaderNodeVectorMath', {0: tg(b, 'UV_MAP', uv_map='UVMap'), 1: b.P(1)}, operation='DOT_PRODUCT'), 'Value')))
+    test('bump geometry tangent')(lambda b: bump(b, b.o(b.n('ShaderNodeVectorMath', {0: b.geo('Tangent'), 1: b.P(1)}, operation='DOT_PRODUCT'), 'Value')))
+    test('bump radial tiling')(lambda b: bump(b, b.o(b.n('ShaderNodeRadialTiling', {'Vector': b.P(2), 'Sides': 6.0, 'Roundness': .3}), 'Segment Coordinates'), di=.03))
+    test('bump wireframe')(lambda b: bump(b, b.o(b.n('ShaderNodeWireframe', {'Size': .08})), di=.02))
+(lambda b: bump(b, b.o(b.n('ShaderNodeBlackbody', {0: b.o(b.n('ShaderNodeMath', {0: nz(b), 1: 9000.0}, operation='MULTIPLY'))}))))
 
 
 DISP = []      # (name, function(b) -> (displacement socket, socket the surface reads)); one material each

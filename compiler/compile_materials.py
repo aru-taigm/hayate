@@ -93,7 +93,7 @@ MAPR = {'LINEAR': 0, 'STEPPED': 1, 'SMOOTHSTEP': 2, 'SMOOTHERSTEP': 3}
 LP = {'Is Camera Ray': ('vis', 'CAMERA'), 'Is Shadow Ray': ('vis', 'SHADOW'), 'Is Diffuse Ray': ('vis', 'DIFFUSE'), 'Is Glossy Ray': ('vis', 'GLOSSY'), 'Is Transmission Ray': ('vis', 'TRANSMIT'),
       'Is Volume Scatter Ray': ('vis', 'VOLUME_SCATTER'), 'Is Singular Ray': ('path_flags', 'SINGULAR'), 'Is Reflection Ray': ('path_flags', 'REFLECT')}
 # What hy_cutout() may not read: view dependent or expensive things (P, bary, streams, images and object data are fine).
-NOT_IN_CUTOUT = {'N', 'Ng', 'I', 'vis', 'ao', 'bevel', 'tan', 'cam', 'bf', 'ray'}
+NOT_IN_CUTOUT = {'N', 'Ng', 'I', 'vis', 'ao', 'bevel', 'tan', 'cam', 'bf', 'ray', 'tri'}
 
 
 class Mat:
@@ -442,6 +442,71 @@ class Mat:
         v = self.inp(n, 'Value', 'f', var)
         return self.mk('f', 'hy_mix_float({0}, {1}, {2})', self.inp(n, 'Factor', 'f', var), v, self.curve(n, v, 'f'), cost=2), 'f'
 
+    def n_WAVELENGTH(self, n, p, s, var): return self.mk('v', 'hy_wavelength({0})', self.inp(n, 'Wavelength', 'f', var), cost=20), 'c'
+
+    # ---- vector nodes
+    def n_VECTOR_ROTATE(self, n, p, s, var):
+        v, c = self.inp(n, 'Vector', 'v', var), self.inp(n, 'Center', 'v', var)
+        t, inv = p['rotation_type'], p['invert']
+        if t == 'EULER_XYZ':
+            return self.mk('v', '(mul({0} - {2}, hy_euler_to_matrix({1})) + {2})' if inv else '(mul(hy_euler_to_matrix({1}), {0} - {2}) + {2})',
+                           v, self.inp(n, 'Rotation', 'v', var), c, cost=30), 'v'
+        a = self.inp(n, 'Axis', 'v', var) if t == 'AXIS_ANGLE' else self.c([float(t[0] == k) for k in 'XYZ'])
+        angle = self.inp(n, 'Angle', 'f', var)
+        return self.mk('v', 'hy_vector_rotate({0}, {1}, {2}, {3})', v, c, a, self.neg(angle) if inv else angle, cost=25), 'v'
+
+    def n_VECT_TRANSFORM(self, n, p, s, var):
+        e = self.inp(n, 'Vector', 'v', var)
+        a, b, kind = p['convert_from'], p['convert_to'], p['vector_type']
+        if a == b: return e, 'v'
+        def step(e, fmt, reads=()): return self.mk('v', fmt, e, cost=12, reads=reads)
+        cam = {'POINT': 'hy_transform_point', 'VECTOR': 'hy_transform_dir', 'NORMAL': 'hy_transform_normal'}[kind]
+        if a == 'CAMERA': e = step(e, 'hy_camera_to_world_%s({0})' % kind.lower(), ('cam',))
+        elif a == 'OBJECT': e = step(e, {'POINT': 'hy_transform_point(c.o2w, {0})', 'VECTOR': 'hy_transform_dir(c.o2w, {0})', 'NORMAL': 'hy_normal_o2w(c, {0})'}[kind])
+        if b == 'CAMERA': e = step(e, ('hy_safe_normalize(hy_transform_dir(hy_world_to_camera(), {0}))' if kind == 'NORMAL' else cam + '(hy_world_to_camera(), {0})'), ('cam',))
+        elif b == 'OBJECT': e = step(e, {'POINT': 'hy_transform_point(c.w2o, {0})', 'VECTOR': 'hy_transform_dir(c.w2o, {0})', 'NORMAL': 'hy_normal_w2o(c, {0})'}[kind])
+        return e, 'v'
+
+    def n_NORMAL(self, n, p, s, var):
+        if 'outs' not in n: self.bad(n, 'no output value in the package')
+        self.slot(self.rgb, n['name'])
+        d = np.asarray(n['outs']['Normal'], F)
+        l = np.sqrt(np.dot(d, d))
+        d = self.c(d / l if l > 0 else d * 0)
+        if s == 'Normal': return d, 'v'
+        return self.mk('f', 'dot({0}, hy_safe_normalize({1}))', d, self.inp(n, 'Normal', 'v', var), cost=6), 'f'
+
+    def tangent(self, n, slot=None, axis=2):
+        """svm_node_tangent(): from a UV tangent, or radial around an axis of the generated coordinates.
+        Cycles 5.2 gives neither tangent output a bump offset (measured), so there is no derivative inside a height."""
+        if slot is not None: t = self.mk('v', 'hy_tangent_at(c, %du, {0})' % slot, self.bary(None), cost=25, reads=('tan',))
+        else: t = self.mk('v', 'hy_radial_tangent({0}, %du)' % axis, self.mk('v', 'hy_attr3(c, %du, {0})' % self.attr('generated'), self.bary(None), cost=20, reads=('attr',)), cost=3)
+        return self.mk('v', 'hy_tangent_finish(c, {0})', t, cost=15, reads=('N',))
+
+    def n_TANGENT(self, n, p, s, var):
+        if p['direction_type'] == 'UV_MAP': return self.tangent(n, self.slot(self.tangents, 'tan:' + p['uv_map'])), 'v'
+        return self.tangent(n, axis='XYZ'.index(p['axis'])), 'v'
+
+    def n_WIREFRAME(self, n, p, s, var):
+        size = self.inp(n, 'Size', 'f', var)
+        r = self.mk('f', 'hy_wireframe(c, {0}, {1}, %s)' % str(bool(p['use_pixel_size'])).lower(), self.P(var), size, cost=40, zero=True, one=True,
+                    reads=('P', 'tri', 'I', 'ray') if p['use_pixel_size'] else ('P', 'tri'), tags=('unit',))
+        return r, 'f'
+
+    def n_RADIAL_TILING(self, n, p, s, var):
+        v = self.inp(n, 'Vector', 'v', var)
+        co = self.mk('d', '{0}.xy', v, cost=0)
+        sides = self.maxv(self.inp(n, 'Sides', 'f', var), 2)
+        if s == 'Segment ID': return self.mk('f', 'calculate_out_segment_id({0}, {1})', sides, co, cost=10), 'f'
+        k = {'Segment Coordinates': 0, 'Segment Width': 1, 'Segment Rotation': 2}.get(s)
+        if k is None: self.bad(n, f'output {s}')
+        flags = ['true' if k == 0 else 'false', 'true' if k == 1 else 'false', 'true' if p['normalize'] else 'false']
+        q = self.mk('q', 'calculate_out_variables(%s, {0}, {1}, {2})' % ', '.join(flags), sides, self.sat(self.inp(n, 'Roundness', 'f', var)), co, cost=60)
+        if k == 0: return self.mk('v', 'float3({0}.y, {0}.x, 0.0f)', q, cost=0), 'v'
+        return self.comp(q, 2 if k == 1 else 3), 'f'
+
+    n_ShaderNodeRadialTiling = n_RADIAL_TILING       # the type name Blender 5.2 gives the node
+
     def n_BLACKBODY(self, n, p, s, var): return self.mk('v', 'hy_blackbody({0})', self.inp(n, 'Temperature', 'f', var), cost=20), 'c'
 
     # ---- textures
@@ -517,6 +582,10 @@ class Mat:
                     self.mul(self.coord(n, var), f('Scale')), f('Mortar Size'), f('Mortar Smooth'), f('Bias'), f('Brick Width'), f('Row Height'), cost=40)
         if s == 'Fac': return self.mk('f', '{0}.y', r, cost=0, zero=True, one=True, tags=('unit',)), 'f'
         return self.mk('v', 'hy_brick_color({0}, {1}, {2}, {3})', r, *[self.inp(n, k, 'v', var) for k in ('Color1', 'Color2', 'Mortar')], cost=6), 'c'
+
+    def n_TEX_MAGIC(self, n, p, s, var):
+        r = self.mk('v', 'hy_tex_magic({0}, {1}, %d, {2})' % p['turbulence_depth'], self.coord(n, var), self.inp(n, 'Scale', 'f', var), self.inp(n, 'Distortion', 'f', var), cost=60)
+        return (r, 'c') if s == 'Color' else (self.mk('f', 'hy_average({0})', r), 'f')
 
     def n_TEX_WAVE(self, n, p, s, var):
         t = 0 if p['wave_type'] == 'BANDS' else 1
@@ -605,6 +674,7 @@ class Mat:
     def n_NEW_GEOMETRY(self, n, p, s, var):
         if s == 'Position': return self.P(var), 'v'
         if s == 'Normal': return self.N(), 'v'
+        if s == 'Tangent': return self.tangent(n), 'v'
         if s == 'True Normal': return self.mk('v', 'c.Ng', cost=0, reads=('Ng',)), 'v'
         if s == 'Incoming':
             if var: self.bad(n, 'Incoming inside a bump height is not supported')
@@ -1202,7 +1272,7 @@ def build(src, out, only=None, quiet=False, batch=True):
     opt["batch"] = batch
     os.makedirs(out, exist_ok=True)
     lib = hashlib.sha1()
-    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'closures.hlsli', 'ggx_tables.hlsli'):
+    for f in ('hayate_common.hlsli', 'nodes.hlsli', 'radial_tiling.hlsli', 'closures.hlsli', 'ggx_tables.hlsli'):
         with open(os.path.join(SHADERS, f), 'rb') as h: lib.update(h.read())
     metas, cuts, errs, units, cut_total = [], [], [], [], 0
     for i, (name, tree) in enumerate(mats):
