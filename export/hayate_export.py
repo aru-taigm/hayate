@@ -646,6 +646,8 @@ class Exporter:
         if m.node_tree is None: raise Unsupported(f'material {m.name}: no node tree')
         t = Tree(m.node_tree, out_material, m.name, o.images.add); out = t.active
         c = props(m.cycles); d = dict(name=m.name, tree=t.tree, transparent_shadow=m.use_transparent_shadow, cycles=c)
+        import hayate_world as W; g = W.glow(t.tree, c.get('emission_sampling', 'AUTO'))
+        if g: d['glow'] = g
         if out and out.inputs['Displacement'].is_linked: d['displacement'] = m.displacement_method
         for x in t.tree['nodes']:                                            # one value per instance: number of its column in the frame's table
             q = x['props']; y = (q.get('attribute_type', 'GEOMETRY'), q.get('attribute_name'))
@@ -956,7 +958,7 @@ class Exporter:
             if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.texspace = j.get('texspace'); m.dynamic = j['dynamic']; m.grids = j.get('grids'); o.meshes.append(m)
         if B: raise Stale(f'missing meshes {sorted(B)[:5]}')
         o.meshes.sort(key=lambda m: m.index)
-        def strip(m): return {k: v for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] not in ('VALUE', 'ANIM')} for n in m['tree']['nodes']], m['tree']['links']
+        def strip(m): return {k: v if k != 'glow' else v['sides'] for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] not in ('VALUE', 'ANIM')} for n in m['tree']['nodes']], m['tree']['links']
         for m in o.mats:
             if m['name'] not in JM or js(strip(m)) != js(strip(JM[m['name']])): raise Stale(f'material {m["name"]}')
         o.motion = J.get('motion', False)

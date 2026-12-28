@@ -711,8 +711,49 @@ def sky_rays():
     k = W.n('MixRGB', {0: lp.outputs['Is Glossy Ray'], 1: (.02, .02, .02, 1), 2: (1, 1, 1, 1)}); W.nt.links.new(W.n('MixRGB', {0: 1., 1: t.outputs[0], 2: k.outputs[0]}, blend_type='MULTIPLY').outputs[0], b.inputs[0])
     for i, e in enumerate((300., 900.)): lamp(s, f'deck{i}', 'AREA', (-5+9*i, 2, 3), (.3, 0, 0), (1, .9, .8), e, shape='RECTANGLE', size=3.).data.size_y = 1.
     return r
+def foliage(at=(0, 0), limit=32):
+    """A dense ball of alpha mapped leaves that fills the picture: Principled + Translucent with a normal map, under a sun, an area lamp and a sky that glossy rays see differently."""
+    s = reset(192, 160, sky=False); cam(s, (0, -2.7, 1.6), (0, 0, 1.4), 60); cyc(s, max_bounces=8, transmission_bounces=8, transparent_max_bounces=limit, sample_clamp_indirect=3., blur_glossy=1.); n = 256; Y, X = np.mgrid[0:n, 0:n]/(n-1.)
+    W = M.__new__(M); W.nt = s.world.node_tree; b = W.nt.nodes['Background']; b.inputs['Color'].default_value = (.8, .9, 1.1, 1); b.inputs['Strength'].default_value = 1.6; b2 = W.n('Background', {'Color': (1.2, 1.6, 2.2, 1)}); W.nt.links.new(W.n('MixShader', {0: W.n('LightPath').outputs['Is Glossy Ray'], 1: b.outputs[0], 2: b2.outputs[0]}).outputs[0], next(x for x in W.nt.nodes if x.type == 'OUTPUT_WORLD').inputs[0])
+    a = np.clip(.5-30*(np.abs(X-.5)-.34*np.sin(np.pi*Y)**.8*(1-.35*Y)), 0, 1); vein = np.clip(1-np.abs(X-.5)*50, 0, 1)+np.clip(1-np.abs((Y*9-np.abs(X-.5)*9) % 1-.5)*14, 0, 1)*.5; nz = smooth_noise(n, 12); gy, gx = np.gradient(vein*.02+nz*.03); nn = np.stack([-gx*n*.5, -gy*n*.5, np.ones_like(gx)], -1); nn /= np.linalg.norm(nn, axis=-1, keepdims=True)
+    q = M('foliage'); uv = q.n('TexCoord').outputs['UV']; tex = lambda t: (lambda x: (setattr(x, 'image', t), x.outputs[0])[1])(q.n('TexImage', {'Vector': uv})); hs = q.n('HueSaturation', {'Color': tex(png('foliage_color', np.stack([.30+.2*vein+.1*nz, .50+.2*vein+.1*nz, .16+.1*nz], -1).clip(0, 1), 'sRGB'))}); q.nt.links.new(q.n('MapRange', {0: q.n('NewGeometry').outputs['Random Per Island'], 3: .8, 4: 1.2}).outputs[0], hs.inputs['Value'])
+    al = tex(png('foliage_alpha', np.repeat(a[..., None], 3, 2), 'sRGB')); no = q.n('NormalMap', {'Color': tex(png('foliage_normal', nn*.5+.5, 'Non-Color'))}).outputs[0]; pb = q.n('BsdfPrincipled', {'Base Color': hs.outputs[0], 'Roughness': .55, 'IOR': 1.45, 'Specular IOR Level': .2, 'Alpha': al, 'Normal': no}, distribution='GGX')
+    mt = q.end(q.n('AddShader', {0: q.n('MixShader', {0: q.n('Math', {0: al, 1: .45}, operation='MULTIPLY').outputs[0], 2: q.n('BsdfTranslucent', {'Color': hs.outputs[0], 'Normal': no}).outputs[0]}).outputs[0], 1: pb.outputs[0]}).outputs[0]); v, f, u = [], [], []; R1 = np.random.default_rng(9)
+    for i in range(2600):
+        o = R1.normal(size=3); p = o*(.35+.75*R1.random()**.5)/np.linalg.norm(o)+[0, 0, 1.4]; ax = np.linalg.qr(R1.normal(size=(3, 3)))[0]; z = R1.uniform(.12, .2); b = len(v); v += [tuple(p+z*(ax[0]*(x/2-.5)+ax[1]*(y/2)+ax[2]*.3*((y/2)**2+.5*abs(x-1)))) for y in range(3) for x in range(3)]
+        for y in range(2):
+            for x in range(2): f.append((b+y*3+x, b+y*3+x+1, b+y*3+x+4, b+y*3+x+3)); u += [(x/2, y/2), ((x+1)/2, y/2), ((x+1)/2, (y+1)/2), (x/2, (y+1)/2)]
+    me = bpy.data.meshes.new('foliage'); me.from_pydata(v, [], f); me.uv_layers.new(name='UVMap').uv.foreach_set('vector', np.array(u, 'f').ravel()); shade(me, True); obj(s, 'foliage', me, mat=mt); g = M('ground'); obj(s, 'ground', prim('plane', size=30), mat=g.end(g.pbr(Base_Color=(.2, .19, .18, 1), Roughness=.9).outputs[0]))
+    lamp(s, 'sun', 'SUN', (0, 0, 5), (math.radians(48), 0, math.radians(-50)), color=(1, .96, .9), energy=3., angle=.07); lamp(s, 'deck', 'AREA', (40, 30, 9), (0, 0, .3), (1, .98, .95), 6000., shape='RECTANGLE', size=45.).data.size_y = 17.
+    for o in s.objects: o.location.x += at[0]; o.location.y += at[1]
+    return [1]
+def tree_far():
+    """Foliage 600 m from the origin: rays must not step over leaves that lie close to the one they start on."""
+    return foliage(at=(534, 297))
+def tree_limit():
+    """Paths through more transparent surfaces than allowed."""
+    return foliage(limit=8)
+def glow_scene():
+    """Rough metal under a sky that is much darker for glossy rays than for light samples: how bright it is depends on how often a light sample goes to the sky."""
+    s = reset(256, 144, sky=False); cyc(s, max_bounces=2, sample_clamp_indirect=0.); cam(s, (0, -9, 1.6), (0, 0, .5), 35); W = M.__new__(M); W.nt = s.world.node_tree; b = W.nt.nodes['Background']; b.inputs['Strength'].default_value = 2.
+    up = W.n('TexGradient', {'Vector': W.n('TexCoord').outputs['Generated']}).outputs[0]; W.nt.links.new(W.n('MixRGB', {0: 1., 1: (.8, .9, 1.1, 1), 2: up}, blend_type='ADD').outputs[0], b.inputs[0])
+    W.nt.links.new(W.n('MixShader', {0: W.n('LightPath').outputs['Is Glossy Ray'], 1: b.outputs[0], 2: W.n('Background', {'Color': (.3, .24, .15, 1)}).outputs[0]}).outputs[0], next(x for x in W.nt.nodes if x.type == 'OUTPUT_WORLD').inputs[0])
+    g = M('ground'); obj(s, 'ground', prim('plane', size=60), mat=g.end(g.pbr(Base_Color=(.6, .6, .6, 1), Roughness=.7, Metallic=1.).outputs[0]))
+    for i, r in enumerate((.3, .6, .9)): q = M(f'ball{i}'); ball(s, f'ball{i}', (i*2.2-2.2, 0, .8), q.end(q.pbr(Base_Color=(.5, .6, .8, 1), Roughness=r, Metallic=1.).outputs[0]), .8, 48)
+    return s
+def glow_sea():
+    """A lamp and a sea of 8 km whose material fades into a glowing haze far away: Cycles counts the sea among the lights, though nothing near glows."""
+    s = glow_scene(); lamp(s, 'deck', 'AREA', (4, 3, 5), (.2, 0, 0), (1, .9, .8), 200., shape='RECTANGLE', size=3.).data.size_y = 1.; q = M('sea'); far = q.n('MapRange', {0: q.n('CameraData').outputs['View Distance'], 1: 2500., 2: 10000., 3: 0., 4: .92}).outputs[0]
+    obj(s, 'sea', prim('plane', size=8000.), (0, 0, -1), mat=q.end(q.n('MixShader', {0: far, 1: q.pbr(Base_Color=(.01, .02, .04, 1), Roughness=.05).outputs[0], 2: q.n('Emission', {'Color': (.5, .58, .66, 1), 'Strength': 1.}).outputs[0]}).outputs[0])); return [1]
+def glow_panels():
+    """Glowing meshes and no lamp: one alone and stretched, instances of another, one that shines to the front only, one that is too weak to count."""
+    s = glow_scene()
+    def glow(name, k, side='AUTO'): q = M(name); m = q.end(q.n('Emission', {'Color': (1, .7, .4, 1), 'Strength': k}).outputs[0]); m.cycles.emission_sampling = side; return m
+    obj(s, 'wide', prim('plane', size=1.), (0, 6, 3.), (1.3, 0, 0), (9, 2, 1), mat=glow('wide', 1.2)); me = prim('plane', size=1.); m = glow('small', .9)
+    for i in range(4): obj(s, f'small{i}', me, (i*2.6-3.9, -1.8, .3), (.9, 0, .5*i), (.5, .5, .5), mat=m)
+    obj(s, 'front', prim('plane', size=1.6), (-5, 1, 2), (0, 1.2, 0), mat=glow('front', 1.5, 'FRONT')); obj(s, 'weak', prim('plane', size=3.), (5, 1, 2), (0, -1.2, 0), mat=glow('weak', .3)); return [1]
 OPEN_ENDS = ('hair_thick', 'hair_plain_thick')      # on the CPU, Cycles shows the inside of a cut thick strand; on the GPU it does not, and neither does Hayate
-S = dict(sky_bright=sky_bright, sky_large=sky_large, sky_rays=sky_rays, pointiness=pointiness, pointiness_moves=pointiness_moves, covers=covers, collections=collections, no_uv=no_uv, sequences=sequences, animated=animated, simplify=simplify, hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+S = dict(glow_sea=glow_sea, glow_panels=glow_panels, tree_far=tree_far, tree_limit=tree_limit, sky_bright=sky_bright, sky_large=sky_large, sky_rays=sky_rays, pointiness=pointiness, pointiness_moves=pointiness_moves, covers=covers, collections=collections, no_uv=no_uv, sequences=sequences, animated=animated, simplify=simplify, hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

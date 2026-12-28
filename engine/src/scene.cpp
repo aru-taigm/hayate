@@ -14,7 +14,7 @@ std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::strin
 
 void Scene::load() {
   double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); if (j.has("instance_attrs")) ninstattr = (u32)j["instance_attrs"].size(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
-  load_materials(); load_meshes(); upload_geometry(); load_images(); load_world(j["world"]); tables(); env_rule();
+  load_materials(); load_meshes(); has_lamps |= has_glow; upload_geometry(); load_images(); load_world(j["world"]); tables(); env_rule();
   displace_static(); double t1 = now();
   if (has_hair) build_hair(); build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
   for (auto &m : meshes) if (m.kind && !m.dynamic) m.boxes = {};
@@ -51,6 +51,7 @@ void Scene::load_materials() {
     if (x.has("cache") && x["cache"].t == Json::Obj) m.cost = x["cache"]["cost"].f();
     if (o.cache_mb > 0 && x.has("cache") && x["cache"].t == Json::Obj) { m.cache_words = x["cache"]["words"].i(); if (m.cache_words > 6) m.cache_words = 0; if (m.cache_words) f |= MF_CACHE; }
     auto &c = x["cutout"]; std::string k = c["kind"].str(); if (k == "binary") f |= MF_CUTOUT; else if (k == "non_binary") f |= MF_SEMI; else if (k != "none" && k != "always_opaque") fail("material %s: unknown cutout kind '%s'", m.name.c_str(), k.c_str());
+    if (jm[i].has("glow")) { m.glow = jm[i]["glow"]["strength"].f(); m.glow_sides = jm[i]["glow"]["sides"].i(); }
     if (m.emissive) f |= MF_EMISSIVE; if (jm[i].has("transparent_shadow") && !jm[i]["transparent_shadow"].boolean()) f |= MF_NOTSHADOW;
     if (f & MF_CUTOUT) scan_cutout(m, i);
     if (x.has("constant_rgb")) for (auto &n : x["constant_rgb"].a) for (auto &nd : jm[i]["tree"]["nodes"].a) if (nd["name"].str() == n.str() && nd.has("outs")) for (auto &ov : nd["outs"].o) if (ov.second.t == Json::Arr) for (auto &q : ov.second.a) fixed_rgb[m.name + "/" + n.str()].push_back(q.f());
@@ -94,6 +95,12 @@ void Scene::load_meshes() {
     bool sss = false; for (size_t k = 0; k < used.size(); k++) sss |= used[k] && mats[m.mats[k]].sss; if (sss) { has_sss = true; m.local = !m.kind; } if (m.kind) sss = false;   // a path can come out of any face of such an object
     for (size_t k = 0; k < used.size(); k++) if (used[k]) { Material &q = mats[m.mats[k]]; q.used = true; q.sss_exit |= sss || (m.kind && q.sss); if (q.flags & MF_CUTOUT) m.cut = true; if (q.flags & MF_SEMI) m.semi = true; if (q.uses_bevel || q.uses_ao) m.local |= !m.kind; if (q.uses_ao) need_noomm = true; if (q.volume) m.volume = has_volume = true; if (q.vary) { m.vary = has_vary = true; if (q.vary_generated && ((m.dynamic && !m.grids) || !m.has_tex)) fail("mesh %s: the volume varies in space (Generated coordinates of a mesh that changes its shape)", m.name.c_str()); } (q.flags & MF_NOSURF ? m.through : m.surface) = true; }
     if (m.kind) { m.volume = false; m.surface = true; }
+    bool glows = false; for (size_t k = 0; k < used.size(); k++) glows |= used[k] && !m.kind && mats[m.mats[k]].glow > 0;
+    if (glows) {      // only the vertices that are needed; those of a mesh that changes its shape come with each frame
+      auto src = [&](const char *n, u64 b) { auto &d = x["streams"][n]; return file(d["file"].str(), d["offset"].u64_(), b); }; const u32 *ix = (const u32 *)src("idx", u64(m.nt) * 12); const u16 *mt = m.streams.count("mat") ? (const u16 *)src("mat", u64(m.nt) * 2) : nullptr; const float *ps = m.dynamic ? nullptr : (const float *)src("pos", u64(m.nv) * 12);
+      for (u32 t = 0; t < m.nt; t++) { const Material &q = mats[m.mats[mt ? mt[t] : 0]]; if (!(q.glow > 0)) continue; Mesh::Glow g{{ix[t * 3], ix[t * 3 + 1], ix[t * 3 + 2]}, q.glow, q.glow_sides}; if (ps) for (u32 &v : g.v) { m.glow_pos.insert(m.glow_pos.end(), ps + 3 * u64(v), ps + 3 * u64(v) + 3); v = u32(m.glow_pos.size() / 3 - 1); } m.glow.push_back(g); }
+      has_glow = true;
+    }
     if (m.volume && m.mats.size() > 255) fail("mesh %s: volumes on objects with more than 255 materials are not supported", m.name.c_str());
     if (m.move) {
       auto &v = *m.move; auto at = [&](const char *n) { auto &d = x["streams"][n]; return d["offset"].u64_(); }; auto src = [&](const char *n, u64 b) { return file(x["streams"][n]["file"].str(), at(n), b); };
@@ -220,7 +227,7 @@ void Scene::load_world(const Json &w) {
   }
   cb.world_volume = ST_NONE; if (w.has("volume") && !o.clay) { cb.world_volume = w["volume"].u(); if (cb.world_volume >= mats.size() || !mats[cb.world_volume].volume) fail("the volume of the world is not a material with a volume"); if (mats[cb.world_volume].vary) fail("the volume of the world varies in space"); has_volume = true; }
   rayvis = r.has("ray_visibility") && r["ray_visibility"].boolean();
-  auto &b = r["bounces"]; /* Cycles adds one: 0 bounces still has direct light */ cb.max_bounce = b["total"].u() + 1; cb.max_diffuse = b["diffuse"].u() + 1; cb.max_glossy = b["glossy"].u() + 1; cb.max_transmission = b["transmission"].u() + 1; cb.max_transparent = b["transparent"].u() + 1; cb.max_volume = b.has("volume") ? b["volume"].u() + 1 : 1; if (cb.max_bounce > 200 || cb.max_transparent > 200) fail("more than 200 bounces are not supported");
+  auto &b = r["bounces"]; /* Cycles adds one: 0 bounces still has direct light */ cb.max_bounce = b["total"].u() + 1; cb.max_diffuse = b["diffuse"].u() + 1; cb.max_glossy = b["glossy"].u() + 1; cb.max_transmission = b["transmission"].u() + 1; cb.max_transparent = b["transparent"].u(); /* not for this one */ cb.max_volume = b.has("volume") ? b["volume"].u() + 1 : 1; if (cb.max_bounce > 200 || cb.max_transparent > 200) fail("more than 200 bounces are not supported");
   if (!r.get("light_tree", true)) cb.light_flags |= 64;
   cb.clamp_direct = r["clamp_direct"].f() * 3; cb.clamp_indirect = r["clamp_indirect"].f() * 3; float th = (float)r.get("light_sampling_threshold", .01); cb.light_threshold_inv = th > 0 ? 1 / th : 0; cb.widen_scale = o.widen >= 0 ? o.widen : std::clamp((float)r.get("blur_glossy", 0), 0.f, 1.f); if (r.get("shadow_terminator_shading_offset", 0) != 0) fail("shadow terminator shading offset is not supported");
   if (r.has("cycles")) { auto &c = r["cycles"]; if (c.get("min_light_bounces", 0) != 0 || c.get("min_transparent_bounces", 0) != 0) fail("min bounces other than 0 are not supported"); }

@@ -229,9 +229,9 @@ float2 lamp_importance(LampRec l, float3 P, float3 N, bool through) {
   return tree_importance(N, through, to, cu, l.dir, 0.0f, l.p2, dmax, dmin, e * x * x * (3.0f - 2.0f * x));
 }
 // Probability that light_tree_sample() ends at the map (which < 0) or at a lamp. through: some closure transmits light.
-// The branch of the lamps at a place is taken for one node that holds all of them; Cycles splits larger numbers further.
+// The branch of the lamps at a place is taken for one node that holds all of them, and the meshes that glow; Cycles splits larger numbers further.
 float tree_pick(int which, float3 P, float3 N, bool through) {
-  if (F.light_flags & 64u) return 1.0f / float(F.nlamp + (F.light_flags & 1u));      // no light tree: all alike
+  if (F.light_flags & 64u) return (F.light_flags & 128u ? 0.5f : 1.0f) / float(F.nlamp + (F.light_flags & 1u));      // no light tree: all alike, half of the time a triangle that glows
   float2 lo = 0, own = float2(F.env_energy, 0.0f), all_ = 0; float far_ = F.env_energy, smax = F.env_energy, smin = 0; uint n = F.env_energy > 0.0f ? 1 : 0, nl = 0; bool local = false;
   for (uint i = 0; i < F.nlamp; i++) {
     LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (int(i) == which) local = !sun;

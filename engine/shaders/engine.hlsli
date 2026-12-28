@@ -319,13 +319,21 @@ float3x4 hy_world_to_camera() { return m34(F.w2c); }
 
 /* ---- shading context ---- */
 // Follows shader_setup_from_ray(). D: ray direction, dP/dD: compact ray differentials at the origin.
-#ifndef RAY_EPS
-#define RAY_EPS (1.0f / 4194304.0f)
-#endif
+/* How far a new ray has to start from the triangle at P so that the hardware test does not find that triangle again: the largest error of P and of the test, along the normal,
+ * estimated as in NVIDIA's "self-intersection-avoidance". Not more: a larger step passes through leaves that lie close together. Cycles skips the triangle and hardly ever takes a step. */
+float ray_error(ShadeCtx c, float3 a, float3 b, float3 d, float3 Po, float3 no) {
+  const float U = 1.0f / 16777216.0f;      // half a unit in the last place of 1
+  const float3x3 R = (float3x3)c.o2w, I = (float3x3)c.w2o; const float3 T = float3(c.o2w._m03, c.o2w._m13, c.o2w._m23), J = float3(c.w2o._m03, c.w2o._m13, c.w2o._m23);
+  float3 eo = U * (4.0f * max(max(abs(a), abs(b)), abs(d)) + 6.0f * max3(max(max(abs(b - a), abs(d - a)), abs(d - b))));      // interpolation; triangle test, whose error along one axis comes from all three
+  eo += 2.0f * U * (mul(abs(I), abs(c.P)) + abs(J));                          // the ray in object space
+  const float3 ew = U * (3.0f * mul(abs(R), abs(Po)) + 2.0f * abs(T));        // P in the world
+  const float3 nw = mul(no, I); const float l = length(nw);
+  return l > 0.0f ? 2.0f * (dot(eo, abs(no)) + dot(ew, abs(nw))) / l : 0.0f;  // twice, for the step itself and what is done with the ray before it is traced
+}
 #if HY_HAIR
 static float3 g_ray_O;             // where the ray of fill_ctx() starts
 #endif
-static float g_ray_eps = 0.0f;   // offset for rays that leave the current triangle, see ray_offset()
+static float g_ray_eps = 0.0f;   // how far rays that leave the current triangle start from it, see ray_error()
 void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3 D, float dP, float dD) {
   c = (ShadeCtx)0;
   StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; InstRec I = ib[inst];
@@ -342,29 +350,26 @@ void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3
 #endif
   float3 a, b, d; tri_verts(g_mesh.pos, a, b, d);
   float3 e1 = b - a, e2 = d - a;
-  c.P = hy_transform_point(c.o2w, a * (1.0f - bary.x - bary.y) + b * bary.x + d * bary.y);
-  c.Ng = normalize(hy_transform_dir_transposed(c.w2o, normalize(cross(e1, e2))));
+  const float3 Po = a * (1.0f - bary.x - bary.y) + b * bary.x + d * bary.y, no = normalize(cross(e1, e2));
+  c.P = hy_transform_point(c.o2w, Po); g_ray_eps = ray_error(c, a, b, d, Po, no);
+  c.Ng = normalize(hy_transform_dir_transposed(c.w2o, no));
   float3 n = hy_normal_os(c); float l = length(n);
   c.N = l > 0.0f ? normalize(hy_transform_dir_transposed(c.w2o, n / l)) : c.Ng;
   c.backfacing = dot(c.Ng, c.I) < 0.0f;
   if (c.backfacing) { c.Ng = -c.Ng; c.N = -c.N; }
   c.dP = dP + t * dD; c.dI = dD;
   if (g_mesh.island != ST_NONE) c.island = avg3(asfloat(GEO.Load(g_mesh.island + prim * 4u)));   // the Attribute node averages; White Noise hashes the bits
-  e1 = hy_transform_dir(c.o2w, e1); e2 = hy_transform_dir(c.o2w, e2); g_ray_eps = max3(max(abs(e1), abs(e2))) * RAY_EPS;
+  e1 = hy_transform_dir(c.o2w, e1); e2 = hy_transform_dir(c.o2w, e2);
 #if HY_HAIR
   c.dPdu = c.backfacing ? -e1 : e1; c.dPdv = c.backfacing ? -e2 : e2;
 #endif
   hy_ctx_differentials(c, e1, e2);
 }
-float3 ray_offset(float3 p, float3 n) {   // Ray Tracing Gems ch. 6, as Cycles bvh/util.h
+float3 ray_offset(float3 p, float3 n) {
 #if HY_HAIR
   if (mesh_kind()) return p;      // the ray does not see the curve it starts on
 #endif
-  // Cycles skips the triangle a ray starts on, the hardware test cannot. Its error grows with the size of the triangle: above 64 m the usual offset is too small.
-  if (g_ray_eps > 1.0f / 65536.0f) return p + n * max(g_ray_eps, max3(abs(p)) * (1.0f / 65536.0f));
-  int3 of = int3(256.0f * n);
-  float3 pi = asfloat(asint(p) + select(p < 0.0f, -of, of));
-  return select(abs(p) < 1.0f / 32.0f, p + n * (1.0f / 65536.0f), pi);
+  return p + n * g_ray_eps;
 }
 float next_t(float t) { return t == 0.0f ? 1.17549435e-38f : asfloat(asuint(t) + 1u); }
 #endif

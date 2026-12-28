@@ -179,7 +179,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // How often Cycles would pick the map here and not a lamp. Only the MIS weights below that depend on Cycles' own sampling need it.
     float pick_ = 1.0f; uint pick8 = 256u; bool through = false; [unroll] for (uint j = 0; j < HY_SLOTS; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT || hy_cl_hair_transmits(hy_cl_types[j])) && any(s.cl[j].weight != 0.0f);
     tag = F.light_flags & 16u ? lamp_tag(c.N, through) : HY_FLT_MAX;
-    if (F.nlamp && (F.light_flags & 1u)) {
+    if ((F.nlamp || (F.light_flags & 128u)) && (F.light_flags & 1u)) {
       pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { pick8 = uint(pick_ * 255.0f + 0.5f); pick_ = pick8 / 255.0f; }
     }
     float share = F.env_share * pick_, emis = F.env_mis * (F.light_flags & 16u ? pick_ : 1.0f);

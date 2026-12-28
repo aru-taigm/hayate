@@ -126,8 +126,8 @@ def export_surface(ex, w):
     for i, k in enumerate(first[1:], 1): r['maps'].append(dict(env=None, sun=None) if k is None else {a: b for a, b in bake(ex, w, KINDS[keys.index(k)], f'_{i}').items() if a in ('env', 'env_horizon', 'sun', 'check')})
     r['rays'] = [first.index(k) for k in keys]; return r
 
-def estimate(tree):
-    """How strong Cycles takes the shader of the world to be before it looks at it (output_estimate_emission()): colour times strength, 1 for what is linked. Its light tree multiplies the average radiance, which holds the strength already, with this."""
+def estimate(tree, output='OUTPUT_WORLD'):
+    """How strong Cycles takes the shader of the world to be before it looks at it (output_estimate_emission()): colour times strength, 1 for what is linked. Its light tree multiplies the average radiance, which holds the strength already, with this. Materials: glow()."""
     N = {n['name']: n for n in tree['nodes']}; L = {(l[2], l[3]): l[0] for l in tree['links']}
     OP = dict(ADD=np.add, SUBTRACT=np.subtract, MULTIPLY=np.multiply, DIVIDE=lambda a, b: np.where(b == 0, 0, a/np.where(b == 0, 1, b)), POWER=lambda a, b: np.abs(a)**b)
     def const(k):                                                               # Blender works out nodes that only have constants before Cycles sees them
@@ -147,8 +147,14 @@ def estimate(tree):
             i = [x for x in n['in_types'] if n['in_types'][x] == 'SHADER']; a, b = (shader(L.get((k, x))) for x in i); f = next((x for x in n['in_types'] if x not in i), None)
             if f is None or (k, f) in L: return a+b
             f = min(max(float(value(n, f)[0]), 0.), 1.); return a*(1-f)+b*f
-        return np.zeros(3) if n is None else np.ones(3)
-    return float(shader(next((l[0] for l in tree['links'] if N[l[2]]['type'] == 'OUTPUT_WORLD' and l[3] == 'Surface'), None)).mean())
+        if t == 'BSDF_PRINCIPLED': return value(n, 'Emission Color')*value(n, 'Emission Strength')
+        return np.zeros(3) if n is None or output != 'OUTPUT_WORLD' else np.ones(3)
+    r = shader(next((l[0] for l in tree['links'] if N[l[2]]['type'] == output and l[3] == 'Surface' and N[l[2]]['props'].get('is_active_output', True)), None)); return float(r.mean()) if output == 'OUTPUT_WORLD' else r
+def glow(tree, sampling):
+    """A material that Cycles counts among the lights (Shader::estimate_emission()): its strength for the light tree and the sides that shine, or None."""
+    e = np.abs(estimate(tree, 'OUTPUT_MATERIAL'))
+    if not e.any() or sampling == 'NONE' or (sampling == 'AUTO' and e.max() <= .5): return None
+    return dict(strength=float(e.mean()), sides=dict(FRONT=1, BACK=2).get(sampling, 3))
 MAX_WIDTH = 8192
 def map_width(tree, least):
     """Width of the baked map. It must not be coarser than the pictures in the world: a sun of a few texels would fall between the points that are looked up, or count too often."""

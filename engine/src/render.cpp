@@ -37,22 +37,66 @@ static LampRec lamp_record(const Json &x) {
   if (type == "AREA") area = 1 / l.p2; else if (type == "SUN") area = l.radius > 0 ? PI * pow(sin(l.radius), 2) : 1; else area = l.radius > 0 ? PI * double(l.radius) * l.radius : 1;
   l.weight = float(std::max(lum * area, 0.0)); l.flags = f; return l;
 }
-// The root of Cycles' light tree: what all lamps but suns have in common
-static void light_tree_root(FrameCB &c, const std::vector<LampRec> &lamps) {
-  const double PI = 3.14159265358979323846; double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30}, ax[3] = {0, 0, 0}, to = 0, te = 0, en = 0; u32 n = 0;
-  for (auto &l : lamps) {
-    u32 t = l.flags & LF_TYPE; if (t == LAMP_SUN) continue;
-    const float *p = &l.co.x, *u = &l.ax.x, *v = &l.ay.x, *d = &l.dir.x; double o = t == LAMP_POINT ? PI : 0, e = t == LAMP_POINT ? PI / 2 : t == LAMP_AREA ? atan(double(l.p0)) : l.p2;
-    for (int k = 0; k < 3; k++) { double r = t == LAMP_AREA ? .5 * (fabs(double(u[k]) * l.len_u) + fabs(double(v[k]) * l.len_v)) : l.radius; lo[k] = std::min(lo[k], p[k] - r); hi[k] = std::max(hi[k], p[k] + r); }
-    en += l.weight; double b[3] = {d[0], d[1], d[2]}; if (!n++) { for (int k = 0; k < 3; k++) ax[k] = b[k]; to = o; te = e; continue; }
-    te = std::max(te, e); if (o > to) { std::swap(o, to); for (int k = 0; k < 3; k++) std::swap(ax[k], b[k]); }
-    double dot = std::clamp(ax[0] * b[0] + ax[1] * b[1] + ax[2] * b[2], -1., 1.), th = acos(dot); if (to + 5e-4 >= PI || std::min(th + o, PI) <= to) continue;
-    double w = (th + to + o) / 2; if (w >= PI) { to = PI; continue; }   // turn the axis towards the other one
-    double q[3], len = 0; for (int k = 0; k < 3; k++) { q[k] = b[k] - dot * ax[k]; len += q[k] * q[k]; } len = sqrt(len); if (!(len > 1e-12)) { to = PI; continue; }
-    for (int k = 0; k < 3; k++) ax[k] = cos(w - to) * ax[k] + sin(w - to) * q[k] / len; to = w;
+// The root of Cycles' light tree: what all lamps but suns and all glowing meshes have in common. Ported from scene/light_tree.cpp; how cones merge depends on the order, so the buckets are repeated too.
+namespace {
+struct V3 { double x = 0, y = 0, z = 0; double operator[](int k) const { return k == 0 ? x : k == 1 ? y : z; } V3 operator+(V3 o) const { return {x + o.x, y + o.y, z + o.z}; } V3 operator-(V3 o) const { return {x - o.x, y - o.y, z - o.z}; } V3 operator*(double f) const { return {x * f, y * f, z * f}; } };
+double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+V3 unit(V3 a) { double l = sqrt(dot(a, a)); return l > 0 ? a * (1 / l) : V3{}; }
+V3 place(const float *m, V3 p, double w) { return {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3] * w, m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7] * w, m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11] * w}; }
+const double kPi = 3.14159265358979323846;
+struct Measure {
+  V3 lo{1e30, 1e30, 1e30}, hi{-1e30, -1e30, -1e30}, axis; double to = 0, te = 0, energy = 0;
+  void grow(V3 p) { lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)}; hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)}; }
+  void cone(V3 bx, double bo, double be) {
+    if (dot(bx, bx) == 0) return; if (dot(axis, axis) == 0) { axis = bx; to = bo; te = be; return; }
+    te = std::max(te, be); if (bo > to) { std::swap(bo, to); std::swap(bx, axis); }
+    const double c = dot(axis, bx), d = acos(std::clamp(c, -1., 1.)); if (to + 5e-4 >= std::min(kPi, d + bo)) return;
+    const double o = (d + to + bo) / 2; if (o >= kPi) { to = kPi; return; }
+    if (c < -.9995) axis = unit(axis.x != axis.y || axis.x != axis.z ? V3{axis.z - axis.y, axis.x - axis.z, axis.y - axis.x} : V3{axis.z - axis.y, axis.x + axis.z, -axis.y - axis.x});
+    else axis = axis * cos(o - to) + unit(bx - axis * c) * sin(o - to);
+    to = o;
   }
-  c.lt_count = n; if (!n) return;
-  c.lt_min = {float(lo[0]), float(lo[1]), float(lo[2])}; c.lt_max = {float(hi[0]), float(hi[1]), float(hi[2])}; c.lt_axis = {float(ax[0]), float(ax[1]), float(ax[2])}; c.lt_o = float(to); c.lt_e = float(te); c.lt_energy = float(en);
+  void add(const Measure &m) { if (m.energy == 0) return; if (energy == 0) { *this = m; return; } grow(m.lo); grow(m.hi); cone(m.axis, m.to, m.te); energy += m.energy; }
+};
+struct Emitter { V3 at; Measure m; };
+Measure measure_node(const std::vector<Emitter> &e) {
+  if (e.size() == 1) return e[0].m; double lo = 1e30, hi = -1e30; for (auto &x : e) lo = std::min(lo, x.at.x), hi = std::max(hi, x.at.x);
+  Measure b[12], r; for (auto &x : e) b[hi > lo ? std::clamp(int(12 * (x.at.x - lo) / (hi - lo)), 0, 11) : 0].add(x.m); for (auto &x : b) r.add(x); return r;
+}
+Emitter glow_triangle(const Mesh::Glow &g, const float *pos, const float *o2w, bool flip) {
+  V3 p[3]; for (int k = 0; k < 3; k++) { const float *q = pos + 3 * size_t(g.v[k]); p[k] = {q[0], q[1], q[2]}; if (o2w) p[k] = place(o2w, p[k], 1); }
+  Emitter e; const V3 n = cross(p[1] - p[0], p[2] - p[0]); e.at = (p[0] + p[1] + p[2]) * (1 / 3.); for (auto &x : p) e.m.grow(x); e.m.energy = .5 * sqrt(dot(n, n)) * g.strength; e.m.te = kPi / 2;
+  if (g.sides == 3) { e.m.axis = unit(p[0] - p[1]); e.m.to = kPi / 2; } else e.m.axis = unit(n) * ((g.sides == 2) != flip ? -1. : 1.); return e;
+}
+}
+void Renderer::light_tree_root(FrameCB &c, FrameData &d) {
+  std::vector<Emitter> all; u32 lamps = 0, glows = 0;
+  for (auto &l : d.lamps) {
+    const u32 t = l.flags & LF_TYPE; if (t == LAMP_SUN) continue; Emitter e; e.at = {l.co.x, l.co.y, l.co.z}; const V3 u{l.ax.x, l.ax.y, l.ax.z}, v{l.ay.x, l.ay.y, l.ay.z}; lamps++;
+    if (t == LAMP_AREA) { for (int k = 0; k < 4; k++) e.m.grow(e.at + u * (l.len_u * (k & 1 ? .5 : -.5)) + v * (l.len_v * (k & 2 ? .5 : -.5))); } else { const double r = l.radius; e.m.grow(e.at + V3{r, r, r}); e.m.grow(e.at - V3{r, r, r}); }
+    e.m.axis = {l.dir.x, l.dir.y, l.dir.z}; e.m.to = t == LAMP_POINT ? kPi : 0; e.m.te = t == LAMP_POINT ? kPi / 2 : t == LAMP_AREA ? atan(double(l.p0)) : l.p2; e.m.energy = l.weight; if (t == LAMP_POINT && dot(e.m.axis, e.m.axis) == 0) e.m.axis = {0, 0, 1}; all.push_back(e);
+  }
+  if (S.has_glow) {
+    std::vector<u32> users(S.meshes.size(), 0); const u8 *src = d.bin->p; for (u32 i = 0; i < d.ninst; i++) { u32 k; memcpy(&k, src + u64(i) * 136, 4); users[k]++; }
+    for (u32 i = 0; i < d.ninst; i++) {
+      const u8 *q = src + u64(i) * 136; u32 k, hidden; memcpy(&k, q, 4); memcpy(&hidden, q + 128, 4); Mesh &me = S.meshes[k]; if (me.glow.empty() || (~hidden & 30) == 0) continue;      // no scattered ray sees it: HY_VIS_TRANSMIT, DIFFUSE, GLOSSY, VOLUME_SCATTER
+      float m[12]; memcpy(m, q + 28, 48); const float *pos = me.glow_pos.data(); if (me.dynamic) for (auto &y : d.dyn) if (y.mesh == k) pos = (const float *)y.pos;
+      const V3 x{m[0], m[4], m[8]}, y{m[1], m[5], m[9]}, z{m[2], m[6], m[10]}; const bool flip = dot(cross(x, y), z) < 0; const double s = dot(x, x); Emitter e; glows++;
+      auto world = [&](bool buckets) { std::vector<Emitter> t; t.reserve(me.glow.size()); for (auto &g : me.glow) t.push_back(glow_triangle(g, pos, m, flip)); if (buckets) return measure_node(t); Measure r; for (auto &g : t) r.add(g.m); return r; };
+      const bool even = fabs(dot(y, y) - s) < 1e-6 && fabs(dot(z, z) - s) < 1e-6 && fabs(dot(x, y)) < 1e-6 && fabs(dot(x, z)) < 1e-6 && fabs(dot(y, z)) < 1e-6;
+      if (users[k] > 1 && even) {      // Cycles moves what the mesh has in common, with a new box around the old one
+        if (me.dynamic || !me.glow_known) { std::vector<Emitter> t; t.reserve(me.glow.size()); for (auto &g : me.glow) t.push_back(glow_triangle(g, pos, nullptr, false)); const Measure r = measure_node(t); const double v[] = {r.lo.x, r.lo.y, r.lo.z, r.hi.x, r.hi.y, r.hi.z, r.axis.x, r.axis.y, r.axis.z, r.to, r.te, r.energy}; memcpy(me.glow_all, v, sizeof v); me.glow_known = true; }
+        const double *v = me.glow_all; for (int j = 0; j < 8; j++) e.m.grow(place(m, {v[j & 1 ? 3 : 0], v[j & 2 ? 4 : 1], v[j & 4 ? 5 : 2]}, 1)); e.m.axis = unit(place(m, {v[6], v[7], v[8]}, 0)); e.m.to = v[9]; e.m.te = v[10]; e.m.energy = v[11] * s;
+      }
+      else if (!me.dynamic && me.glow_known && users[k] == 1 && !memcmp(me.glow_at, m, 48)) { const double *v = me.glow_all; e.m.lo = {v[0], v[1], v[2]}; e.m.hi = {v[3], v[4], v[5]}; e.m.axis = {v[6], v[7], v[8]}; e.m.to = v[9]; e.m.te = v[10]; e.m.energy = v[11]; }
+      else { e.m = world(users[k] == 1); if (users[k] == 1) { const double v[] = {e.m.lo.x, e.m.lo.y, e.m.lo.z, e.m.hi.x, e.m.hi.y, e.m.hi.z, e.m.axis.x, e.m.axis.y, e.m.axis.z, e.m.to, e.m.te, e.m.energy}; memcpy(me.glow_all, v, sizeof v); memcpy(me.glow_at, m, 48); me.glow_known = true; } }
+      const float *b = me.bounds; e.at = place(m, {(b[0] + b[3]) * .5, (b[1] + b[4]) * .5, (b[2] + b[5]) * .5}, 1); all.push_back(e);
+    }
+  }
+  c.lt_count = glows ? std::max(lamps + glows, 2u) : lamps; if (glows) c.light_flags |= 128; if (all.empty()) return;      // one lamp alone is weighed as a lamp, a mesh always as a node
+  const Measure r = measure_node(all); auto f = [](V3 a) { return hy::float3{float(a.x), float(a.y), float(a.z)}; };
+  c.lt_min = f(r.lo); c.lt_max = f(r.hi); c.lt_axis = f(r.axis); c.lt_o = float(r.to); c.lt_e = float(r.te); c.lt_energy = float(r.energy);
 }
 std::unique_ptr<FrameData> Scene::load_frame(int f) {
   double t0 = now(); auto d = std::make_unique<FrameData>(); d->frame = f; std::string p = o.pkg + fmt("/frames/%04d", f), js = p + ".json"; double t = now(); bool told = false;
@@ -79,7 +123,7 @@ std::unique_ptr<FrameData> Scene::load_frame(int f) {
     u32 n = x["count"].u(), st = x["steps"].u(); u64 a = x["rows"].u64_(), b = x["tfm"].u64_(); need(a, n * 4ull); need(b, u64(n) * st * 48); if (st < 3) fail("frame %d: motion with %u steps", f, st);
     for (u32 i = 0; i < n; i++) { u32 r; memcpy(&r, d->bin->p + a + 4ull * i, 4); if (r >= d->ninst) fail("frame %d: motion of instance %u", f, r); d->movers.push_back({r, st, (const float *)(d->bin->p + b) + u64(i) * st * 12}); } }
   if (ninstattr) { u64 a = d->j["instance_attrs"].u64_(); need(a, u64(d->ninst) * ninstattr * 16); d->instattr = d->bin->p + a; }
-  if (has_lamps) { for (auto &x : d->j["lamps"].a) { LampRec l = lamp_record(x); if (l.weight > 0) d->lamps.push_back(l); } if (d->lamps.size() > HY_MAX_LAMPS) fail("frame %d: %zu lamps, more than %d are not supported yet", f, d->lamps.size(), HY_MAX_LAMPS);
+  if (has_lamps && d->j.has("lamps")) { for (auto &x : d->j["lamps"].a) { LampRec l = lamp_record(x); if (l.weight > 0) d->lamps.push_back(l); } if (d->lamps.size() > HY_MAX_LAMPS) fail("frame %d: %zu lamps, more than %d are not supported yet", f, d->lamps.size(), HY_MAX_LAMPS);
     // Cycles looks for lamps on rays only if one of them has an extent and MIS (use_light_mis): otherwise the camera does not see any either
     bool any = false; for (auto &l : d->lamps) any |= (l.flags & LF_MIS) && (l.flags & LF_TYPE) != LAMP_SUN && ((l.flags & LF_TYPE) == LAMP_AREA || l.radius > 0); if (!any) for (auto &l : d->lamps) if ((l.flags & LF_TYPE) != LAMP_SUN) l.flags &= ~LF_CAMERA; }
   d->t_load = now() - t0; return d;
@@ -216,8 +260,7 @@ void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
   if (S.ninstattr && n) { u64 z = u64(n) * S.ninstattr * 16; if (!instattr || instattr.size < z) { G.flush(); instattr = G.buffer(z + z / 4, L"instance attributes", false); G.srv_struct(H_INSTATTR, instattr, 16); } copy(instattr, 0, d.instattr, z); }
   if (!d.lamps.empty()) copy(lamps, 0, d.lamps.data(), d.lamps.size() * sizeof(LampRec));
   FrameCB c = S.cb; c.w = w; c.h = h; c.full_w = full_w; c.full_h = full_h; c.crop_x = (float)x0; c.crop_y = (float)y0; c.spp = o.amin ? o.amin : o.spp; c.sample_base = u32((o.spf_offset >= 0 ? o.spf_offset : d.frame) * u64(o.amin ? o.amax : o.spp) & 0xfffff); c.nslots = nslots; c.slots_per_pixel = per_pixel; u32 sd = (u32)o.seed; sd = (sd ^ 61) ^ (sd >> 16); c.seed = o.seed ? sd * 0x27d4eb2d : 0; c.viewplane = {d.cam.vp[0], d.cam.vp[1], d.cam.vp[2], d.cam.vp[3]}; c.cam_near = d.cam.clip[0]; c.cam_far = d.cam.clip[1]; c.focus = d.cam.focus; c.aperture = d.cam.aperture; c.blade_rot = d.cam.rotation; c.blade_ratio = d.cam.ratio; c.cache_p1 = o.cache_p1; c.cache_p2 = o.cache_p2; c.cache_q1 = o.cache_q1; c.cache_q2 = o.cache_q2; c.cache_age = uploads & 15u; c.blades = d.cam.blades; c.cam_steps = u32(d.cam.steps.size() / 8); c.frame = d.frame; c.flags = (o.aov_on ? FF_AOV : 0) | (o.no_cutout ? FF_NO_CUTOUT : 0) | (S.rayvis ? FF_RAYVIS : 0);
-  c.ninstattr = S.ninstattr; c.nlamp = (u32)d.lamps.size(); if (c.nlamp) c.light_flags |= 8; else c.light_flags &= ~16u;   // no lamp to choose instead of the map
-  light_tree_root(c, d.lamps);
+  c.ninstattr = S.ninstattr; c.nlamp = (u32)d.lamps.size(); if (c.nlamp) c.light_flags |= 8; light_tree_root(c, d); if (!c.nlamp && !(c.light_flags & 128)) c.light_flags &= ~16u;   // nothing to choose instead of the map
   frame_camera(c, d.cam); s.cb_at = take(sizeof c); memcpy(s.up.map + s.cb_at, &c, sizeof c); s.cb = c; last_frame = d.frame; last_id = cur; uploads++;
 }
 // The next frame's upload buffer is filled on another thread while the GPU traces this one. Nothing the GPU uses is touched: when a buffer would have to grow, render() does it later.
