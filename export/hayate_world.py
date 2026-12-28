@@ -149,6 +149,18 @@ def estimate(tree):
             f = min(max(float(value(n, f)[0]), 0.), 1.); return a*(1-f)+b*f
         return np.zeros(3) if n is None else np.ones(3)
     return float(shader(next((l[0] for l in tree['links'] if N[l[2]]['type'] == 'OUTPUT_WORLD' and l[3] == 'Surface'), None)).mean())
+MAX_WIDTH = 8192
+def map_width(tree, least):
+    """Width of the baked map. It must not be coarser than the pictures in the world: a sun of a few texels would fall between the points that are looked up, or count too often."""
+    k = [n['img']['size'][0] for n in tree['nodes'] if n['type'] == 'TEX_ENVIRONMENT' and n.get('img')]; k = [2**math.ceil(math.log2(x)) for x in k if x > 0]; return min(max([least]+k), 2*MAX_WIDTH)
+def sampling_size(w, tree):
+    """Size of the map from which Cycles samples the world (LightManager::device_update_background)."""
+    if getattr(w.cycles, 'sampling_method', 'AUTOMATIC') == 'MANUAL': n = w.cycles.sample_map_resolution; return n, n//2
+    k = [n['img']['size'] for n in tree['nodes'] if n['type'] == 'TEX_ENVIRONMENT' and n.get('img')]+[(512, 256) for n in tree['nodes'] if n['type'] == 'TEX_SKY' and n['props'].get('sun_disc')]
+    return (max(x for x, _ in k), max(y for _, y in k)) if k and min(map(min, k)) > 0 else (1024, 512)
+def panorama(st, n):
+    """The map, n texels wide; above MAX_WIDTH every 2 x 2 texels become their mean."""
+    a = st.pano(n, n//2); return a if n <= MAX_WIDTH else (a[::2, ::2]+a[1::2, ::2]+a[::2, 1::2]+a[1::2, 1::2])*.25
 def bake(ex, w, kind, tag):
     """One map: the world as the given kind of ray sees it."""
     ex.world_tree = None
@@ -165,9 +177,12 @@ def bake(ex, w, kind, tag):
         if sky:
             if any(l.is_valid for l in sky[0].inputs[0].links): raise H.Unsupported('world: the Sky vector is linked')
             sun, _ = measure_sun(st, sky[0]); sky[0].sun_disc = False
-        pre = getattr(ex, 'world_prefix', ''); N = ex.a.env_width; env = st.pano(N, N//2); env.astype('<f4').tofile(os.path.join(ex.out, f'{pre}env{tag}.bin')); r = dict(tree=t.tree, env=dict(file=f'{pre}env{tag}.bin', w=N, h=N//2), sun=sun)
+        pre = getattr(ex, 'world_prefix', ''); N = map_width(t.tree, ex.a.env_width); env = panorama(st, N); N = env.shape[1]; env.astype('<f4').tofile(os.path.join(ex.out, f'{pre}env{tag}.bin')); r = dict(tree=t.tree, env=dict(file=f'{pre}env{tag}.bin', w=N, h=N//2), sun=sun)
         if any(n['type'] == 'TEX_SKY' for n in t.tree['nodes']):                 # the sky changes fast next to the horizon
             la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, f'{pre}env_horizon{tag}.bin')); r['env_horizon'] = dict(file=f'{pre}env_horizon{tag}.bin', w=4096, h=512, elev_min=-la, elev_max=la)
+        if not tag:                                                              # the engine needs it where the picture depends on how the world is sampled
+            a, b = sampling_size(w, t.tree); r['mis'] = dict(w=a, h=b)
+            if (a, b) != (N, N//2) and a <= MAX_WIDTH and (kind is not None or any(n['type'] == 'TEX_ENVIRONMENT' for n in t.tree['nodes'])): st.pano(a, b).astype('<f4').tofile(os.path.join(ex.out, f'{pre}env_mis.bin')); r['mis']['file'] = f'{pre}env_mis.bin'
         r['estimate'] = estimate(t.tree); r['sampled'] = getattr(w.cycles, 'sampling_method', 'AUTOMATIC') != 'NONE'
         if not ex.a.no_world_check and not pre: r['check'] = check(st, env, sun, sky[0] if sky else None)
     finally:

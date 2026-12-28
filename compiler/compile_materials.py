@@ -1576,7 +1576,7 @@ def compile_one(index, name, tree, opt):
                 values=[dict(index=i, **opt['values'][i]) for i in m.values], constant_rgb=m.rgb, cutout=dict(kind=kind), emissive=emissive, transparent=kind == 'non_binary',
                 uses_hair=bool(m.flags & HAIR_FLAGS), uses_ao='ao' in m.flags, subsurface='sss' in m.flags, thin='thin' in m.flags, uses_bevel='bevel' in m.flags, uses_island='island' in m.flags, uses_object_random='object_random' in m.flags,
                 uses_object_color='object_color' in m.flags, displaces=bool(move), max_closures=len(types), closure_types=types,
-                cache=dict(words=words, cost=scost, fields=[k for _, k in fields]) if cut3 else None)
+                cache=dict(words=words, cost=int(scost), fields=[k for _, k in fields]) if cut3 else None)
     if vol: meta['volume'] = dict(phases=vol[1], by_ray=vol[2], varies=bool(vol[3]) or bool(m.grids), grids=[opt['grid_names'].index(x) for x in m.grids if x != '*velocity'], moves='*velocity' in m.grids, exact='*velocity' not in m.grids and vol[3] == {'gw'} and vol[0].count('hy_grid_f(') == 1 and 'hy_grid_rgb' not in vol[0] and not opt['grid_cubic'].get(name), generated='Pg' in vol[3], emits='v.emission' in vol[0] or 'hy_vol_glow' in vol[0], own=bool(re.search(r'\bc\.(P|o2w|w2o|obj_\w+|particle|inst)\b|hy_inst_attr|hy_\w*particle\w*\(c', vol[0])), surface=m.linked(m.output(), 'Surface'), code=volume)
     if cut:
         meta['cut_table_bytes'] = cut_bytes

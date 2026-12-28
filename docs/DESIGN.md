@@ -136,6 +136,11 @@ Compiled only into materials that need it (`HY_GLASS`). Three closure types: `HY
 - Where a shadow ray and a scattered ray see different things (such objects; clear thin glass without caustics), the two estimates disagree and the picture depends on their weights. `env_mis` then gives the environment map the share it has in Cycles.
 - With lamps this also holds for them (`light_flags & 16`): a scattered ray carries the normal it left from in place of its endless length (`lamp_tag()`), so that a lamp it hits can be weighted with `tree_pick()`, how often Cycles' light tree picks this lamp there. Next event estimation uses the same number for the weight, not for its own choice. The share of the environment (`goal`, upper 8 bits) belongs to the last scattering: passing through a transparent surface must not change it. Test scene: `covers`.
 
+## Photographed skies
+- The baked map is at least as wide as the widest picture in the world (4096 to 8192; wider pictures are averaged down). A map that is coarser looks up only some of the texels, and a sun of a few texels then counts too often or not at all.
+- It is stored as half floats, or as 32 bit floats if anything is brighter than 65504: the sun of an unclipped panorama often is. Test scenes: `sky_bright`, `sky_large`.
+- Where the picture depends on how the world is sampled (a world that looks different to some rays, objects hidden from some rays, ...), the density of the map decides how bright a small sun appears. `world.mis` gives the size of Cycles' own map (that of the picture, 512 x 256 for a sky with a sun disc, 1024 x 512 otherwise, or the setting of the world), and the engine builds the same one: the same points, no floor. Elsewhere it uses 512 x 256 with a floor, which has less noise next to a sharp sun. Test scene: `sky_rays`.
+
 ## Known differences
 - Inside a glass object that is hidden from shadow rays, brightness depends on how lights are chosen, in Cycles too: in the test file switching the light tree off changed it by -5 %, switching off MIS of the lamps by +11 %. Hayate came out at +4.5 %.
 - Clamping of indirect light cuts bright paths at a slightly different level: +.3 % on sunlit water, nothing without clamping.

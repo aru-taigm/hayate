@@ -22,10 +22,15 @@ void Scene::load() {
   LOG("[scene] %zu meshes, %.2fM triangles, %zu materials, load %.2f s, acceleration structures %.2f s", meshes.size(), tris / 1e6, mats.size(), t1 - t0, now() - t1);
   LOG("[vram] geometry %.0f MB, textures %.0f MB, BLAS %.0f MB, OMM %.0f MB; process uses %.0f MB of %.0f MB budget", mem_geo / 1e6, mem_tex / 1e6, mem_blas / 1e6, mem_omm / 1e6, u / 1e6, b / 1e6); files.clear();
 }
-void Scene::env_rule() {
-  // Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; volumes that depend on the kind of ray; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
-  { bool differ = rayvis || (cb.light_flags & 32); if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) differ |= m.used && m.thin; for (size_t i = 0; i < mats.size(); i++) differ |= mats[i].volume_by_ray && (mats[i].used || i == cb.world_volume); for (auto &m : meshes) differ |= m.kind && m.semi;      /* shadows of curves are grey, paths through them are coloured */ cb.env_mis = differ ? cb.env_share : 1.f; if (differ && has_lamps) cb.light_flags |= 16; }
+// Where a shadow ray and a scattered ray can see different things (objects hidden from some rays; worlds and volumes that depend on the kind of ray; clear thin glass without caustics), the picture depends on how the two are weighted: use the weights of Cycles
+bool Scene::views_differ(const Json &w) {
+  bool d = w.has("rays") || (j["render"].has("ray_visibility") && j["render"]["ray_visibility"].boolean()); const size_t wv = w.has("volume") && !o.clay ? w["volume"].u() : size_t(-1);
+  if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) d |= m.used && m.thin;
+  for (size_t i = 0; i < mats.size(); i++) d |= mats[i].volume_by_ray && (mats[i].used || i == wv);
+  for (auto &m : meshes) d |= m.kind && m.semi;      // shadows of curves are grey, paths through them are coloured
+  return d;
 }
+void Scene::env_rule() { cb.env_mis = env_differ ? cb.env_share : 1.f; if (env_differ && has_lamps) cb.light_flags |= 16; }
 // Which inputs does hy_cutout_<i> read?  A micromap can only hold functions of the triangle's own attributes.
 void Scene::scan_cutout(Material &m, size_t i) {
   static std::string t; if (t.empty()) t = read_text(mat_dir + "/cutout.hlsli"); size_t a = t.find(fmt("bool hy_cutout_%zu(ShadeCtx c)", i)); if (a == t.npos) fail("cutout.hlsli has no function for material %s", m.name.c_str()); size_t e = t.find("\n}", a); std::string b = t.substr(a, e - a);
@@ -169,10 +174,17 @@ void Scene::frame_world(const FrameData &d) {
   bool own = d.j.has("world"); if (!own && world_base) return; u64 z = mem_tex; sky_tex.clear(); load_world(own ? d.j["world"] : j["world"]); env_rule(); G.put_flush(); files.clear(); mem_tex = z; world_base = !own;
 }
 void Scene::load_world(const Json &w) {
-  auto &r = j["render"]; cb.light_flags = 0; std::vector<float> cdf; u32 cw = 512, ch = 256;
+  auto &r = j["render"]; cb.light_flags = 0; std::vector<float> cdf; u32 cw = 512, ch = 256; env_differ = views_differ(w);
   if (w.has("env")) {
-    auto &e = w["env"]; u32 W = e["w"].u(), H = e["h"].u(); const float *p = (const float *)file(e["file"].str(), 0, u64(W) * H * 12); cw = std::min(cw, W); ch = std::min(ch, H); cb.env_tex_w = W; cb.env_tex_h = H;
-    auto up = [&](const float *q, u32 a, u32 b, Com<ID3D12Resource> &t, u32 slot) { t = make_tex(a, b, DXGI_FORMAT_R16G16B16A16_FLOAT, mem_tex); G.put_texture(t.Get(), 0, a, b, 8, [=](u32 y, u8 *d) { const float *s = q + u64(y) * a * 3; u16 *o_ = (u16 *)d; for (u32 x = 0; x < a; x++) { alignas(16) float v[4] = {std::min(s[x * 3], 65504.f), std::min(s[x * 3 + 1], 65504.f), std::min(s[x * 3 + 2], 65504.f), 1}; _mm_storel_epi64((__m128i *)(o_ + x * 4), _mm_cvtps_ph(_mm_load_ps(v), 0)); } }); tex_srv(slot, t.Get()); };
+    auto &e = w["env"]; u32 W = e["w"].u(), H = e["h"].u(); const float *p = (const float *)file(e["file"].str(), 0, u64(W) * H * 12); const bool same = env_differ && w.has("mis"); if (same) cw = w["mis"]["w"].u(), ch = w["mis"]["h"].u(); cw = std::min(cw, W); ch = std::min(ch, H); cb.env_tex_w = W; cb.env_tex_h = H;
+    auto up = [&](const float *q, u32 a, u32 b, Com<ID3D12Resource> &t, u32 slot) {      // half floats, unless something is brighter than they can hold (the sun in a photographed sky)
+      std::atomic<bool> bright{false}; parallel(b, 16, [&](i64 y0, i64 y1) { const float *s = q + u64(y0) * a * 3, *e = q + u64(y1) * a * 3; for (; s < e; s++) if (*s > 65504.f) { bright = true; break; } }); const bool full = bright; t = make_tex(a, b, full ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, mem_tex);
+      G.put_texture(t.Get(), 0, a, b, full ? 16 : 8, [=](u32 y, u8 *d) {
+        const float *s = q + u64(y) * a * 3; float *f = (float *)d; u16 *o_ = (u16 *)d;
+        for (u32 x = 0; x < a; x++) { alignas(16) float v[4] = {s[x * 3], s[x * 3 + 1], s[x * 3 + 2], 1}; if (full) memcpy(f + x * 4, v, 16); else _mm_storel_epi64((__m128i *)(o_ + x * 4), _mm_cvtps_ph(_mm_load_ps(v), 0)); }
+      });
+      tex_srv(slot, t.Get());
+    };
     up(p, W, H, env_tex, H_ENV);
     if (w.has("env_horizon")) { auto &z = w["env_horizon"]; u32 a = z["w"].u(), b = z["h"].u(); up((const float *)file(z["file"].str(), 0, u64(a) * b * 12), a, b, env_hor, H_ENVHOR); cb.hor_min = z["elev_min"].f(); cb.hor_max = z["elev_max"].f(); cb.light_flags |= 4; }
     // Cycles does not sample a world of one colour; next to a sun disc in the sky the map gets one sample in five
@@ -189,13 +201,14 @@ void Scene::load_world(const Json &w) {
       }
       for (size_t i = 0; i < of.size(); i++) of[i] = sk.at(w["rays"][i].u()); skies = G.buffer(of.size() * sizeof(SkyRec), L"skies", false); G.put(skies, 0, of.data(), of.size() * sizeof(SkyRec)); G.srv_struct(H_WORLDS, skies, sizeof(SkyRec));
     }
-    // importance map: mean luminance per cell times the solid angle
+    // importance map: mean luminance per cell times the solid angle. If the picture depends on it (same), the one of Cycles: its size, its points, nothing added
+    if (same && w["mis"].has("file")) { W = cw; H = ch; p = (const float *)file(w["mis"]["file"].str(), 0, u64(W) * H * 12); }
     std::vector<double> c(size_t(cw) * ch, 0); double tot = 0;
     parallel(ch, 4, [&](i64 a, i64 b) { for (i64 y = a; y < b; y++) for (u32 x = 0; x < cw; x++) { u32 x0 = u32(u64(x) * W / cw), x1 = std::max(x0 + 1, u32(u64(x + 1) * W / cw)), y0 = u32(u64(y) * H / ch), y1 = std::max(y0 + 1, u32(u64(y + 1) * H / ch)); double s = 0; for (u32 v = y0; v < y1; v++) for (u32 u = x0; u < x1; u++) { const float *q = p + (u64(v) * W + u) * 3; s += (double)q[0] + q[1] + q[2]; } c[y * cw + x] = s / ((x1 - x0) * (y1 - y0)) * sin(3.14159265358979 * (y + .5) / ch); } });
     for (double v : c) { if (!std::isfinite(v) || v < 0) fail("the environment map has negative or non finite values"); tot += v; } cb.env_energy = float(tot / (3. * cw * ch) * 3.14159265358979 * 3.14159265358979 / 2);   // average radiance times pi
     if (w.has("sun")) { const Json &e = w["sun"]["irradiance_normal"]; cb.env_energy += float((e[0].f() + e[1].f() + e[2].f()) / 3); }      // Cycles counts the sun of the sky texture as part of the map
     cb.env_energy *= (float)w.get("estimate", 1.);      // of the shader, see hayate_world.py
-    if (tot > 0) { double floor_ = 0.02 * tot / c.size(); for (u32 y = 0; y < ch; y++) for (u32 x = 0; x < cw; x++) c[y * cw + x] += floor_ * sin(3.14159265358979 * (y + .5) / ch);
+    if (tot > 0) { double floor_ = same ? 0. : 0.02 * tot / c.size(); for (u32 y = 0; y < ch; y++) for (u32 x = 0; x < cw; x++) c[y * cw + x] += floor_ * sin(3.14159265358979 * (y + .5) / ch);
       cdf.assign((ch + 1) + size_t(ch) * (cw + 1), 0); double T = 0; for (double v : c) T += v; double m = 0; for (u32 y = 0; y < ch; y++) { double row = 0, a = 0; for (u32 x = 0; x < cw; x++) row += c[y * cw + x]; cdf[y] = float(m / T); m += row; float *q = &cdf[(ch + 1) + size_t(y) * (cw + 1)]; for (u32 x = 0; x < cw; x++) { q[x] = float(a / row); a += c[y * cw + x]; } q[cw] = 1; } cdf[ch] = 1; cb.light_flags |= 1; }
   }
   // guide tables: for u in [i/n, (i+1)/n) the cell lies in guide[i] .. guide[i+1], which replaces most of the binary search (same result)

@@ -16,6 +16,7 @@ if set(ask)-set(REF): sys.exit(f'no reference for {sorted(set(ask)-set(REF))}: r
 if not names: sys.exit('no references: run tests/scenes/make_scenes.py first')
 
 
+MORE = {'sky_large': 16}      # times as many samples, for scenes with more noise
 WORST = {'lamps_sky': .011, 'covers': .008}   # largest tile, for scenes whose subject is a small difference
 
 def read(p):
@@ -29,7 +30,7 @@ def tiles(a, n=32): h, w = a.shape[0]//n*n, a.shape[1]//n*n; return a[:h, :w].me
 bad = 0
 for n in names:
     out = os.path.join(ROOT, 'out', 'tests', n); fr = REF[n]
-    cmd = [sys.executable, os.path.join(ROOT, 'hayate_render.py'), os.path.join(HERE, 'scenes', f'test_{n}.blend'), '--out', out, '--frames', ','.join(map(str, fr)), '--spp', str(spp), '--denoise', 'none', '--overwrite']
+    cmd = [sys.executable, os.path.join(ROOT, 'hayate_render.py'), os.path.join(HERE, 'scenes', f'test_{n}.blend'), '--out', out, '--frames', ','.join(map(str, fr)), '--spp', str(spp*MORE.get(n, 1)), '--denoise', 'none', '--overwrite']
     r = subprocess.run(cmd+(['--engine-arg=--warp'] if warp else []), capture_output=True, text=True, encoding='utf-8', errors='replace')
     if r.returncode: bad += 1; print(f'{n}: FAILED\n{(r.stdout+r.stderr)[-3000:]}'); continue
     for f in fr:

@@ -15,7 +15,7 @@ The format is Contract 1 in docs/DESIGN.md. The .blend is never saved. `build.ba
 | `--dynamic a,b` | mesh names known to deform. Not needed normally |
 | `--probe N` | frames looked at before the export starts to find deforming meshes (default 4, 0 = off) |
 | `--static-only` | no frames |
-| `--env-width N` | width of the baked sky (default 4096, height N/2) |
+| `--env-width N` | least width of the baked sky (default 4096, height N/2); wider pictures in the world raise it, up to 8192 |
 | `--static-tangents` | do not write new tangents for deforming meshes (24 bytes per triangle and frame less) |
 | `--no-prev` | do not evaluate frame f-1 for the first frame of a run (prev_transform = transform there) |
 | `--allow-object-motion` | leave out the motion blur of objects; only the camera is blurred then |
