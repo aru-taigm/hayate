@@ -96,7 +96,7 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - Shadow catchers, holdouts, light linking, transparent film, orthographic and panoramic cameras, material override
 - On hair and point clouds: volumes, displacement other than bump, Principled Hair on points, attributes of the emitter other than UV maps and colours; point clouds with uneven scale
 - Gabor Texture, IES Texture, the other outputs of Particle Info
-- Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, UDIM textures, packed movies, animated node settings other than inputs (such as the stops of a colour ramp)
+- Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, UDIM textures, packed movies, Pointiness together with adaptive subdivision (Cycles 5.2 itself gives other values in every render there), animated node settings other than inputs (such as the stops of a colour ramp)
 - Viewport rendering
 
 ## Tests
@@ -106,7 +106,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds 48 small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (568 node setups against Cycles) and [export](export/README.md).
+This builds 50 small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (568 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 

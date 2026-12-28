@@ -7,8 +7,8 @@ import hayate_export as H
 OUT = sys.argv[sys.argv.index('--')+1]; os.makedirs(OUT, exist_ok=True)
 
 def mat(name, value=None):
-    """Uses UV tangents (Normal Map) and, if asked, an animated Value node."""
-    m = bpy.data.materials.new(name); m.use_nodes = True; t = m.node_tree; t.nodes.clear(); L = t.links.new; b = t.nodes.new('ShaderNodeBsdfPrincipled'); n = t.nodes.new('ShaderNodeNormalMap'); n.uv_map = 'UVMap'; n.inputs[1].default_value = (.6, .4, .9, 1); L(n.outputs[0], b.inputs['Normal']); L(b.outputs[0], t.nodes.new('ShaderNodeOutputMaterial').inputs[0])
+    """Uses UV tangents (Normal Map), Pointiness and, if asked, an animated Value node."""
+    m = bpy.data.materials.new(name); m.use_nodes = True; t = m.node_tree; t.nodes.clear(); L = t.links.new; b = t.nodes.new('ShaderNodeBsdfPrincipled'); n = t.nodes.new('ShaderNodeNormalMap'); n.uv_map = 'UVMap'; n.inputs[1].default_value = (.6, .4, .9, 1); L(n.outputs[0], b.inputs['Normal']); L(t.nodes.new('ShaderNodeNewGeometry').outputs['Pointiness'], b.inputs['Specular IOR Level']); L(b.outputs[0], t.nodes.new('ShaderNodeOutputMaterial').inputs[0])
     if value: v = t.nodes.new('ShaderNodeValue'); v.name = 'wave'; L(v.outputs[0], b.inputs['Roughness']); [(setattr(v.outputs[0], 'default_value', x), v.outputs[0].keyframe_insert('default_value', frame=f)) for f, x in value]
     return m
 def scene():
@@ -21,12 +21,12 @@ def scene():
     ops.primitive_torus_add(); o = fin('moving', A, 9); [(setattr(o.location, 'z', v), o.keyframe_insert('location', frame=f)) for f, v in ((1, 0), (8, 2))]
     s.camera = bpy.data.objects.new('c', bpy.data.cameras.new('c')); s.collection.objects.link(s.camera); s.camera.location = (3, -14, 0); s.camera.rotation_euler = (math.pi/2, 0, 0); s.render.use_motion_blur = False; return s
 def oct(a): p = a[:, :2].astype('f8')/32767; z = 1-np.abs(p[:, 0])-np.abs(p[:, 1]); q = np.maximum(-z, 0); v = np.stack([p[:, 0]-np.copysign(q, p[:, 0]), p[:, 1]-np.copysign(q, p[:, 1]), z], -1); return v/np.linalg.norm(v, axis=-1, keepdims=True)
-FMT = {'u32x3': ('u4', 3), 'f32x3': ('f4', 3), 'snorm16x2': ('i2', 2), 'snorm16x4': ('i2', 4)}
+FMT = {'f32': ('f4', 1), 'u32x3': ('u4', 3), 'f32x3': ('f4', 3), 'snorm16x2': ('i2', 2), 'snorm16x4': ('i2', 4)}
 def streams(d, f=None):
     """{mesh: {pos, nrm, tan}} at frame f (dynamic streams replace the static ones)."""
     J = json.load(open(d+'/scene.json', encoding='utf-8')); geo = open(d+'/geometry.bin', 'rb').read(); R = {}
     for i, m in enumerate(J['meshes']):
-        n = dict(idx=(m['ntris'], 'idx'), pos=(m['nverts'], 'pos'), nrm=(m['ntris']*3, 'nrm'), tan=(m['ntris']*3, 'tan:UVMap')); q = {}
+        n = dict(idx=(m['ntris'], 'idx'), pos=(m['nverts'], 'pos'), nrm=(m['ntris']*3, 'nrm'), tan=(m['ntris']*3, 'tan:UVMap'), point=(m['nverts'], 'attr:pointiness')); q = {}
         for k, (c, s) in n.items():
             if s not in m['streams']: continue
             t, w = FMT[m['streams'][s]['format']]; c = c if m['streams'][s]['domain'] != 'TRI' else m['ntris']; q[k] = np.frombuffer(geo, t, c*w, m['streams'][s]['offset']).reshape(c, w)
@@ -35,6 +35,7 @@ def streams(d, f=None):
     F = json.load(open(f'{d}/frames/{f:04d}.json', encoding='utf-8')); b = open(f'{d}/frames/{f:04d}.bin', 'rb').read()
     for e in F['dynamic']:
         m = J['meshes'][e['mesh']]; q = R[m['name']]; q['pos'] = np.frombuffer(b, 'f4', m['nverts']*3, e['pos']).reshape(-1, 3); q['nrm'] = np.frombuffer(b, 'i2', m['ntris']*6, e['nrm']).reshape(-1, 2)
+        for u, off in e.get('attr', {}).items(): q['point'] = np.frombuffer(b, 'f4', m['nverts'], off).reshape(-1, 1)
         for u, off in e.get('tan', {}).items(): q['tan'] = np.frombuffer(b, 'i2', m['ntris']*12, off).reshape(-1, 4)
     return R, F
 def ok(name, c, *x): print('[dyn]', 'ok ' if c else 'BAD', name, *x, flush=True)
@@ -47,11 +48,11 @@ for f in (1, 5, 8):
     s.frame_set(f); B = f'{OUT}/s{f}'; H.run(['--out', B, '--static-only', *base]); a, F = streams(A, f); b, _ = streams(B); w = {}
     fl = {}; near = [0]
     for m in b:
-        same = (a[m]['idx'] == b[m]['idx']).all(1); hot = np.zeros(len(a[m]['pos']), bool); hot[a[m]['idx'][~same]] = True; c = np.repeat(same, 3) & ~hot[a[m]['idx'].ravel()]; near[0] += int((np.repeat(same, 3) & ~c).sum()); fl[m] = int((~same).sum()); w['pos'] = max(w.get('pos', 0), float(np.abs(a[m]['pos']-b[m]['pos']).max()))
+        same = (a[m]['idx'] == b[m]['idx']).all(1); hot = np.zeros(len(a[m]['pos']), bool); hot[a[m]['idx'][~same]] = True; c = np.repeat(same, 3) & ~hot[a[m]['idx'].ravel()]; near[0] += int((np.repeat(same, 3) & ~c).sum()); fl[m] = int((~same).sum()); w['pos'] = max(w.get('pos', 0), float(np.abs(a[m]['pos']-b[m]['pos']).max())); w['point'] = max(w.get('point', 0), float(np.abs(a[m]['point']-b[m]['point']).max()))
         for k in ('nrm', 'tan'):
             d = np.degrees(2*np.arcsin(np.minimum(np.linalg.norm(oct(a[m][k])-oct(b[m][k]), axis=1)/2, 1)))[c]; w[k] = max(w.get(k, 0), float(d.max())); w[k+' p99'] = max(w.get(k+' p99', 0), float(np.quantile(d, .99)))
         w['sign'] = w.get('sign', 0)+int((a[m]['tan'][c, 2] != b[m]['tan'][c, 2]).sum())
-    ok(f'frame {f} equals a fresh static export', w['pos'] == 0 and w['nrm'] < .01 and w['tan'] < .02 and w['sign'] == 0, 'largest difference (m, degrees)', {k: float(f'{v:.3g}') for k, v in w.items()}, 'triangles split differently (left out, with the corners around them)', fl, near[0], 'value', F['values'])
+    ok(f'frame {f} equals a fresh static export', w['pos'] == 0 and w['point'] == 0 and w['nrm'] < .01 and w['tan'] < .02 and w['sign'] == 0, 'largest difference (m, degrees)', {k: float(f'{v:.3g}') for k, v in w.items()}, 'triangles split differently (left out, with the corners around them)', fl, near[0], 'value', F['values'])
 P = [np.fromfile(f'{A}/frames/{f:04d}.bin', H.INST, json.load(open(f'{A}/frames/{f:04d}.json'))['instances']['count']) for f in (3, 4)]; ok('previous transforms', np.array_equal(P[1]['prev'], P[0]['tfm']) and not np.array_equal(P[1]['prev'], P[1]['tfm']))
 C = OUT+'/p'; H.run(['--out', C, '--frames', '1-8', '--ahead', '0', *base]); ok('probe finds the ones that move at both ends', all(m['dynamic'] for m in json.load(open(C+'/scene.json'))['meshes'] if m['name'] in ('early', 'bones')))
 seen = []; most = [0]; stop = [False]; D = OUT+'/ring'; shutil.rmtree(D, ignore_errors=True)
@@ -103,4 +104,5 @@ M = OUT+'/m2'; H.run(['--out', M, '--frames', '1-8', '--probe', '0', *base]); Q 
 refused('ring: object that starts to move later and was not announced', '*motion*', ['--out', OUT+'/r8', '--frames', '1-8', '--ahead', '50', '--probe', '0', *base])
 M = OUT+'/m3'; H.run(['--out', M, '--frames', '5', '--allow-object-motion', *base]); Q = steps(M, 5); ok('--allow-object-motion leaves the blur out', not Q[0] and not Q[1] and 'motion' not in Q[2])
 hook = OUT+'/hook.py'; open(hook, 'w').write('def set_frame(f): pass\n'); refused('hook and objects that move', 'move inside the shutter', ['--out', OUT+'/r6', '--frames', '5', '--hook', hook, *base])
+s = scene(); m = bpy.data.objects['still'].modifiers.new('d', 'SUBSURF'); m.use_adaptive_subdivision = True; refused('Pointiness with adaptive subdivision', 'Pointiness with adaptive subdivision', ['--out', OUT+'/r9', '--frames', '2', *base])
 s = scene(); s.render.film_transparent = True; refused('transparent film', 'Transparent', ['--out', OUT+'/r7', '--frames', '2', *base])

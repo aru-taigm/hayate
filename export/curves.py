@@ -45,7 +45,7 @@ def velocity(D, n):
 def attributes(s, D, need, per_curve, missing):
     """Attributes of a Curves or PointCloud datablock that the materials read."""
     for q in sorted(need):
-        if q in s.streams or q.startswith('attr:*') or q in ('island', 'nrm'): continue
+        if q in s.streams or q.startswith('attr:*') or q in ('island', 'nrm', 'attr:pointiness'): continue      # Cycles has no Pointiness here: 0
         if q == 'attr:generated': continue      # Cycles has none here and takes the position in the object, hy_generated()
         kind, nm = q.split(':', 1)
         if kind == 'tan': missing(q); continue
@@ -79,7 +79,7 @@ def from_particles(ob, need, shape, nslots, missing):
     """ObtainCacheParticleData() and ExportCurveSegments(): strands of all hair systems of an object, in its own space."""
     s = Strands(); s.kind = SHAPE[shape]; s.streams = {}; inv = np.array(ob.matrix_world.inverted(), 'f8'); me = ob.data; K = []; C = []; mat = []; uv = {}; lay = {}
     for q in sorted(need):
-        if q in ('island', 'attr:generated', 'nrm') or q.startswith('attr:*'): continue
+        if q in ('island', 'attr:generated', 'nrm', 'attr:pointiness') or q.startswith('attr:*'): continue
         kind, nm = q.split(':', 1)
         if kind == 'tan': missing(q); continue
         U = me.uv_layers; k = (next((i for i, l in enumerate(U) if l.active_render), None) if not nm else U.find(nm)) if len(U) else None

@@ -24,7 +24,7 @@ struct Mesh {
 };
 struct Camera { std::vector<float> steps; float vp[4], clip[2], focus, aperture, rotation, ratio; int blades; float center[12]; };
 struct FrameData {
-  int frame = 0; Json j; std::unique_ptr<MappedFile> bin; std::string base; Camera cam; u32 ninst = 0; struct Dyn { u32 mesh; std::unique_ptr<Grids> grids; const u8 *pos, *nrm, *dnrm = nullptr; std::vector<std::pair<std::string, const u8 *>> tan; std::unique_ptr<Moved> moved; std::vector<std::pair<const u8 *, const u8 *>> steps; };   // steps: positions and normals over the shutter, empty if the mesh keeps its shape
+  int frame = 0; Json j; std::unique_ptr<MappedFile> bin; std::string base; Camera cam; u32 ninst = 0; struct Dyn { u32 mesh; std::unique_ptr<Grids> grids; const u8 *pos, *nrm, *dnrm = nullptr; std::vector<std::pair<std::string, const u8 *>> tan /* and attributes that change with the shape */; std::unique_ptr<Moved> moved; std::vector<std::pair<const u8 *, const u8 *>> steps; };   // steps: positions and normals over the shutter, empty if the mesh keeps its shape
   const u8 *instattr = nullptr;   // float4 [instances][Scene::ninstattr]
   struct Mover { u32 inst, steps; const float *tfm; }; std::vector<Mover> movers;   // instances whose transform changes while the shutter is open
   std::vector<Dyn> dyn; std::vector<float> values; std::vector<LampRec> lamps; double t_load = 0;

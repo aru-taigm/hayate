@@ -96,7 +96,7 @@ python hayate_render.py 場面.blend --frames 1-250 --out C:\renders\shot1
 - シャドウキャッチャー、ホールドアウト、ライトリンク、透明な背景、平行投影とパノラマのカメラ、マテリアルオーバーライド
 - 髪と点群では、ボリューム、形を変えるディスプレイスメント（バンプは可）、点群へのプリンシプルヘアー BSDF、発生元の属性のうち UV マップと色以外。縦横で違う倍率に拡大縮小した点群
 - ガボールテクスチャ、IES テクスチャ、パーティクル情報のそのほかの出力
-- `--hook` のスクリプトで動かす場面での物体のモーションブラー（その場合はカメラだけ）、頂点の数が変わるメッシュ、UDIM、パックされた動画、入力以外のノード設定のアニメーション（カラーランプの位置など）
+- `--hook` のスクリプトで動かす場面での物体のモーションブラー（その場合はカメラだけ）、頂点の数が変わるメッシュ、UDIM、パックされた動画、適応サブディビジョンをした物体での Pointiness（Cycles 5.2 でも描くたびに値が変わります）、入力以外のノード設定のアニメーション（カラーランプの位置など）
 - ビューポートでの表示
 
 ## テスト
@@ -106,7 +106,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-小さい場面を48個作り、Cycles と Hayate で描いて比べます。ほかに、`compiler/check`（ノードの組み合わせ 568 通りを Cycles と比較）と [export](export/README.md) のテストがあります。
+小さい場面を50個作り、Cycles と Hayate で描いて比べます。ほかに、`compiler/check`（ノードの組み合わせ 568 通りを Cycles と比較）と [export](export/README.md) のテストがあります。
 
 ## しくみ
 

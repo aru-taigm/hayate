@@ -34,7 +34,7 @@ class NormalSrc(ctypes.Structure):
 
 def load_dll():
     d = ctypes.CDLL(os.path.join(HERE, 'hyexp.dll')); N = ctypes.POINTER(NormalSrc)
-    for n, r, a in (('hy_hash', ctypes.c_uint64, [P, I64]), ('hy_hash_many', None, [P, P, I64, P]), ('hy_islands', None, [P, I64, I64, P, P, I64, P]), ('hy_tri_index', None, [P, P, I64, P]), ('hy_tri_mat', I64, [P, P, I64, ctypes.c_int, P]), ('hy_tris_from_index', I64, [P, P, P, P, I64, P]),
+    for n, r, a in (('hy_hash', ctypes.c_uint64, [P, I64]), ('hy_hash_many', None, [P, P, I64, P]), ('hy_islands', None, [P, I64, I64, P, P, I64, P]), ('hy_pointiness', None, [P, P, I64, P, I64, P]), ('hy_tri_index', None, [P, P, I64, P]), ('hy_tri_mat', I64, [P, P, I64, ctypes.c_int, P]), ('hy_tris_from_index', I64, [P, P, P, P, I64, P]),
                     ('hy_bounds', None, [P, I64, P]), ('hy_gather_corner', None, [P, I64, I64, P, I64, P]), ('hy_gather_face', None, [P, I64, I64, P, I64, P]), ('hy_normals', None, [N, I64, P]), ('hy_tan_new', P, [N, I64, P]), ('hy_tan_eval', None, [P, N, P]), ('hy_tan_free', None, [P]), ('hy_copy', None, [P, P, I64]), ('hy_hash_uint2', ctypes.c_uint32, [ctypes.c_uint32, ctypes.c_uint32])):
         f = getattr(d, n); f.restype = r; f.argtypes = a
     return d
@@ -257,7 +257,7 @@ def needs(tree, name):
         elif t == 'TANGENT': S.add('tan:'+p['uv_map'] if p['direction_type'] == 'UV_MAP' else 'attr:generated')
         elif t == 'NEW_GEOMETRY':
             if 'Random Per Island' in u: S.add('island')
-            if 'Pointiness' in u: raise Unsupported(f'{name}/{k}: Pointiness')
+            if 'Pointiness' in u: S.add('attr:pointiness')      # an Attribute node with this name reads the same in Cycles
             if 'Tangent' in u: S.add('attr:generated')
         elif t == 'HAIR_INFO': S |= {'attr:*curve_'+x.lower() for x in ('Intercept', 'Length', 'Random') if x in u}
         elif t == 'BSDF_HAIR_PRINCIPLED':
@@ -453,6 +453,10 @@ def uv_name(me, n):
 def color_name(me, n):
     if n: return n if n in me.attributes else None
     i = me.color_attributes.render_color_index; return me.color_attributes[i].name if 0 <= i < len(me.color_attributes) else None
+
+def pointiness(me):
+    """Geometry > Pointiness of every vertex."""
+    n = len(me.vertices); r = np.zeros(n, 'f4'); D.hy_pointiness(ptr(me.vertices), ptr(me.vertex_normals), n, ptr(me.edges), len(me.edges), cp(r)); return r
 
 def normal_src(me, tris, tri_face, mode, pos=None):
     s = NormalSrc(); s.pos = pos or ptr(me.vertices); s.cv = ptr(me.loops); s.tris = tris; s.tri_face = tri_face; s.all_flat = mode == 'FACE'
@@ -868,6 +872,10 @@ class Exporter:
         for q in sorted(need-{'nrm'}):
             if q == 'island':
                 v = np.empty(nt, 'f'); D.hy_islands(ptr(me.edges), len(me.edges), nv, cv, tris, nt, cp(v)); o.put(m, 'island', v, 'f32', 'TRI'); continue
+            if q == 'attr:pointiness':
+                if g[0] == 'ad': raise Unsupported(f'{name}: Pointiness with adaptive subdivision')      # Cycles 5.2 reads memory that it has not written yet: other values in every render
+                if 'vol' not in lv: o.put(m, q, pointiness(me), 'f32', 'POINT')
+                continue
             if q == 'attr:generated' and 'vol' in lv: continue                       # only inside of the volume: a transform, not an attribute
             if q == 'attr:generated': o.put(m, q, o.generated(lv, me), 'f32x3', 'POINT'); continue
             kind, nm = q.split(':', 1)
@@ -1038,7 +1046,11 @@ class Exporter:
         me, tmp = o.open_mesh(live[m.key]); me.calc_loop_triangles(); s = m.streams['idx']; idx = np.fromfile(os.path.join(o.out, 'geometry.bin'), 'u4', m.nt*3, offset=s['offset']); m.tri_face = np.array(view(ptr(me.loop_triangle_polygons), 'i4', m.nt)); start = np.empty(m.npoly, 'i4'); me.polygons.foreach_get('loop_start', start); start = np.append(start, m.nl).astype('i4'); m.tris = np.empty(m.nt*3, 'i4')
         bad = D.hy_tris_from_index(cp(idx), ptr(me.loops), cp(start), cp(m.tri_face), m.nt, cp(m.tris))
         if bad: raise Unsupported(f'mesh {m.name}: {bad} triangles do not match the static topology')
-        m.bufs = [{'pos': np.empty(m.nv*3, 'f4'), 'nrm': np.empty(m.nt*6, 'i2'), 'n': None if m.mode == 'FACE' else np.empty((m.nl if m.mode == 'CORNER' else m.nv)*3, 'f4'), 'sharp': np.empty(m.npoly, 'u1'), **{('tan', nm): np.empty(m.nt*12, 'i2') for nm, _ in m.tans}} for _ in range(2)]; m.cv = np.array(view(ptr(me.loops), 'i4', m.nl))
+        m.bufs = [{'pos': np.empty(m.nv*3, 'f4'), 'nrm': np.empty(m.nt*6, 'i2'), 'n': None if m.mode == 'FACE' else np.empty((m.nl if m.mode == 'CORNER' else m.nv)*3, 'f4'), 'sharp': np.empty(m.npoly, 'u1'), **{('tan', nm): np.empty(m.nt*12, 'i2') for nm, _ in m.tans}} for _ in range(2)]
+        if 'attr:pointiness' in m.streams:
+            m.edges = np.array(view(ptr(me.edges), 'i4', len(me.edges)*2))
+            for B in m.bufs: B['vn'] = np.empty(m.nv*3, 'f4'); B['point'] = np.empty(m.nv, 'f4')
+        m.cv = np.array(view(ptr(me.loops), 'i4', m.nl))
         if m.disp: s = m.streams['dvtx']; m.dcorner = np.fromfile(os.path.join(o.out, 'geometry.bin'), 'u4', m.nv, offset=s['offset'])
         if m.tans:
             src = normal_src(me, cp(m.tris), cp(m.tri_face), m.mode)
@@ -1280,6 +1292,9 @@ class Exporter:
             if q.cn or q.vn: D.hy_copy(cp(B['n']), q.cn or q.vn, B['n'].nbytes); setattr(src, 'cn' if q.cn else 'vn', cp(B['n']))
             jobs.append(('hy_normals', src, m.nt, cp(nb))); t = o.tick('copy', t); e = dict(mesh=m.index); L = [('pos', pb), ('nrm', nb)]
             if m.disp: L.append(('dnrm', displace_normals(me, m.mode, m.tris.ctypes.data, m.dcorner)))
+            if 'attr:pointiness' in m.streams:                                # made from the vertices, so it changes with them
+                z = B['point']; D.hy_copy(cp(B['vn']), ptr(me.vertex_normals), B['vn'].nbytes); jobs.append(('hy_pointiness', cp(pb), cp(B['vn']), m.nv, cp(m.edges), len(m.edges)//2, cp(z)))
+                L.append((('attr', 'attr:pointiness'), z))
             if m.tan and not o.a.static_tangents:
                 for k, h in m.tan.items(): jobs.append(('hy_tan_eval', h, src, cp(B['tan', k])) if h else (ball_tangents, m, src, pb, B['tan', k])); L.append((('tan', k), B['tan', k]))
             if m.grids is not None:
@@ -1288,7 +1303,7 @@ class Exporter:
                     p = off; bufs.append(a); off += a.nbytes+(-a.nbytes % 16); return p
                 e['grids'] = o.grid_table(o.volbox[me.as_pointer()], add_grid)
             for k, a in L:
-                if isinstance(k, tuple): e.setdefault('tan', {})[k[1]] = off
+                if isinstance(k, tuple): e.setdefault(k[0], {})[k[1]] = off
                 else: e[k] = off
                 bufs.append(a); off += a.nbytes+(-a.nbytes % 16)
             out.append(e); tmp and tmp.to_mesh_clear()

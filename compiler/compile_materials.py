@@ -729,6 +729,7 @@ class Mat:
         if s == 'Random Per Island':
             self.flags.add('island')
             return self.mk('f', 'c.island', cost=0, reads=('island',), tags=('unit',)), 'f'
+        if s == 'Pointiness': return (self.c(0), 'f') if self.mode == 'volume' else self.any_attr(n, 'pointiness', 'Fac', var)
         self.bad(n, f'output {s}')
 
     def n_HAIR_INFO(self, n, p, s, var):

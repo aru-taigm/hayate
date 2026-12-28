@@ -37,7 +37,7 @@ The format is Contract 1 in docs/DESIGN.md. The .blend is never saved. `build.ba
 - Worlds that use the `Is ... Ray` outputs of Light Path are rendered once for every kind of ray that differs (`KINDS` in hayate_world.py), with these outputs replaced by constants. Light sampling uses the picture where all of them are 0, as Cycles does.
 - Adaptive subdivision (hayate_dice.py): the mesh is cut into triangles until every edge is about one dicing step long, seen from all cameras of the exported frames together, so the cuts stay the same during an animation. Whether an edge is cut depends on that edge alone, so there are no gaps. Catmull-Clark meshes are first subdivided by Blender to a fixed fine level. Cycles cuts in another pattern: silhouettes and flat shaded facets differ by about a pixel. At most 12 million triangles per scene; beyond that the steps get larger, with a note in the log. Objects that move are measured where they are on the first frame.
 - Lamps (only when the scene has any): `lamps` true in `scene.json`, and a `lamps` list in every frame's json (matrix, size, shape, strength, switches). Refused with an error, not approximated: lamp nodes other than a constant Emission / Blackbody, portals, holdout, shadow catchers, light linking, film transparent, non-perspective cameras, object motion inside the shutter with a hook,
-  Pointiness, attributes on edges, UDIM images, packed movies, world shaders that depend on the length or the depth of a ray.
+  Pointiness with adaptive subdivision, attributes on edges, UDIM images, packed movies, world shaders that depend on the length or the depth of a ray.
 - Volumes from grids (VDB files, geometry nodes, gas simulations): the mesh is a box of eight corners, and `grids` of the mesh, or of the frame if they change, lists 3D blocks: name (empty: where the volume is filled, one byte per 8x8x8 leaf), size, 3x4 matrix from object space to texture coordinates, format (`u8`, `f16`, `f32`), channels, offset. `*velocity` is the way in object space while the shutter is open.
 
 ## Known differences and limits
@@ -54,7 +54,7 @@ All of them run in Blender on the CPU: `blender -b --factory-startup -P export/t
 
 | script | what it compares |
 |---|---|
-| `verify_package.py OUT` | 14 quantities (normals, UVs, tangents, Normal Map, Random Per Island, Object Random and Color, attributes, Generated, ...) on awkward meshes: package + ray cast in numpy against a Cycles render |
+| `verify_package.py OUT` | 16 quantities (normals, UVs, tangents, Normal Map, Random Per Island, Pointiness, Object Random and Color, attributes, Generated, ...) on awkward meshes: package + ray cast in numpy against a Cycles render |
 | `verify_tangents.py x` | hyexp mikktspace against Blender's |
 | `verify_tree.py OUT` | 144 random node trees with nested groups, reroutes and muted nodes against Cycles (`SEED=n`) |
 | `verify_images.py OUT` | image files, packed and external, against Blender's pixels |

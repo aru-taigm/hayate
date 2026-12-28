@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2011 Morten S. Mikkelsen (tangents)
-// SPDX-FileCopyrightText: 2011-2026 Blender Foundation (hashes, islands)
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation (hashes, islands, pointiness)
 // SPDX-FileCopyrightText: 2026 Hayate authors
 // SPDX-License-Identifier: Apache-2.0 AND Zlib
 // Native helpers for hayate_export.py: reads Blender mesh arrays in place, writes package streams.
@@ -71,6 +71,28 @@ API void hy_islands(const int *edges, i64 ne, i64 nv, const int *cv, const i3 *t
   auto find = [&](u32 x) { u32 r = x; while (par_[r] != r) r = par_[r]; while (par_[x] != r) { u32 p = par_[x]; par_[x] = r; x = p; } return r; };
   for (i64 i = 0; i < ne; i++) { u32 x = find(edges[2*i]), y = find(edges[2*i+1]); if (x == y) continue; if (rank[x] < rank[y]) std::swap(x, y); par_[y] = x; if (rank[x] == rank[y]) rank[x]++; }
   for (i64 i = 0; i < nt; i++) out[i] = float(hash_uint(find(cv[tris[i].a[0]])))*(1.0f/float(0xFFFFFFFFu));
+}
+
+// ---- Geometry > Pointiness: attr_create_pointiness() of Cycles' blender/mesh.cpp. The angle between the vertex normal and the mean direction of the edges, then the mean with the neighbours ----
+API void hy_pointiness(const f3 *p, const f3 *vn, i64 nv, const int *edges, i64 ne, float *out) {
+  // Vertices in the same place count as one. The order of the sort is no strict one for different places with the same sum; std::sort then decides which vertex stands for the others, as in Cycles.
+  std::vector<float> sum(nv); for (i64 i = 0; i < nv; i++) sum[i] = p[i].x+p[i].y+p[i].z;
+  std::vector<int> at(nv), org(nv); std::iota(at.begin(), at.end(), 0);
+  std::sort(at.begin(), at.end(), [&](int a, int b) { if (p[a].x == p[b].x && p[a].y == p[b].y && p[a].z == p[b].z) return a > b; return sum[a] < sum[b]; });
+  par(nv, 4096, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) {
+    int v = at[i]; org[v] = v;
+    for (i64 j = i+1; j < nv; j++) { int w = at[j]; if (sum[w]-sum[v] > 3*FLT_EPSILON) break; f3 d = p[w]-p[v]; if (dot(d, d) < FLT_EPSILON) { org[v] = w; break; } } } });
+  for (i64 i = nv; i-- > 0;) org[at[i]] = org[org[at[i]]];                  // the next one always stands later in the order
+  std::vector<f3> n(nv, f3{0, 0, 0}), dir(nv, f3{0, 0, 0}); std::vector<int> cnt(nv, 0); std::vector<float> raw(nv, 0.f);
+  for (i64 i = 0; i < nv; i++) n[org[i]] = n[org[i]]+vn[i];
+  // every pair of places once, the first edge decides the direction
+  std::vector<std::pair<int, int>> E; E.reserve(ne); u64 cap = 16; while (cap < u64(ne)*2) cap <<= 1; { std::vector<u64> tab(cap, ~0ull); for (i64 i = 0; i < ne; i++) { int a = org[edges[2*i]], b = org[edges[2*i+1]]; u64 k = u64(u32(std::min(a, b))) << 32 | u32(std::max(a, b)), h = (k*0x9E3779B185EBCA87ull >> 20) & (cap-1); while (tab[h] != ~0ull && tab[h] != k) h = (h+1) & (cap-1); if (tab[h] == k) continue; tab[h] = k; E.push_back({a, b}); } }
+  for (auto [a, b] : E) { f3 d = p[b]-p[a]; float l = len(d); if (l != 0) d = (1.f/l)*d; dir[a] = dir[a]+d; dir[b] = dir[b]-d; cnt[a]++; cnt[b]++; }
+  par(nv, 16384, [&](i64 a, i64 b) { for (i64 i = a; i < b; i++) if (org[i] == i && cnt[i] > 0) {
+    float l = len(n[i]), c = float(cnt[i]), q = dot({n[i].x/l, n[i].y/l, n[i].z/l}, {dir[i].x/c, dir[i].y/c, dir[i].z/c}); q = q > -1.f ? q : -1.f; raw[i] = std::acos(q < 1.f ? q : 1.f)*0.318309886183790671537767526745028724f; } });      // no normal (NaN, two sides of a sheet): counts as -1
+  memcpy(out, raw.data(), nv*sizeof(float)); for (auto [a, b] : E) { out[a] += raw[b]; out[b] += raw[a]; }
+  for (i64 i = 0; i < nv; i++) if (org[i] == i) out[i] /= float(cnt[i]+1);
+  for (i64 i = 0; i < nv; i++) if (org[i] != i) out[i] = out[org[i]];
 }
 
 // ---- topology ----

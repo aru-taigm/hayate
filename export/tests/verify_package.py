@@ -29,6 +29,12 @@ def build():
     c = bpy.data.curves.new('curve', 'CURVE'); c.dimensions = '3D'; c.bevel_depth = .18; c.use_fill_caps = True; sp = c.splines.new('BEZIER'); sp.bezier_points.add(2)
     for i, p in enumerate(sp.bezier_points): p.co = (i-1, 0, .6*(-1)**i); p.handle_left_type = p.handle_right_type = 'AUTO'
     a = bpy.data.objects.new('curve', c); s.collection.objects.link(a); add(a, 1, 0)
+    v, f = [], []                                                             # vertices in the same or nearly the same place; two pyramids tip to tip, whose normals cancel out
+    for i in range(6):
+        for j in range(6):
+            b = len(v); z = lambda x, y: .25*math.sin(x*1.7)*math.cos(y*2.1); v += [(x*.3-.9+g.uniform(-1, 1)*1e-4*(i > 2), y*.3-.9, z(x, y)) for x, y in ((i, j), (i+1, j), (i+1, j+1), (i, j+1))]; f.append((b, b+1, b+2, b+3))
+    for z in (.25, -.25): b = len(v); v += [(0, 0, .7), *((x, y, .7+z) for x, y in ((-.4, -.3), (.4, -.3), (.4, .3), (-.4, .3)))]; f += [(b, b+1+i, b+1+(i+1) % 4) if z < 0 else (b, b+1+(i+1) % 4, b+1+i) for i in range(4)]
+    me = bpy.data.meshes.new('doubles'); me.from_pydata(v, [(0, 40), (7, 90)], f); a = bpy.data.objects.new('doubles', me); s.collection.objects.link(a); add(a, -3, 1)
     co = bpy.data.collections.new('col'); q = prim('torus', 'in collection', major_radius=.45, minor_radius=.2, major_segments=16, minor_segments=8); [x.objects.unlink(q) for x in q.users_collection]; co.objects.link(q); smooth(q, np.ones(len(q.data.polygons))); obs.append(q)
     for i in range(2): e = bpy.data.objects.new(f'empty{i}', None); e.instance_type = 'COLLECTION'; e.instance_collection = co; e.location = (4.4+i*1.0, 0, -.5+i); e.rotation_euler = (1.1, i, 0); s.collection.objects.link(e)
     c = bpy.data.curves.new('text', 'FONT'); c.body = 'Ab'; c.extrude = .15; c.size = 1.6; a = bpy.data.objects.new('text', c); s.collection.objects.link(a); add(a, 3, 1); a.rotation_euler = (1.4, 0, .2)
@@ -38,7 +44,7 @@ def build():
         o.color = (*g.random(3), 1)
         if o.type == 'MESH':
             me = o.data
-            if 'fv' not in me.attributes: me.attributes.new('fv', 'FLOAT', 'POINT').data.foreach_set('value', g.random(len(me.vertices)).astype('f')); me.attributes.new('ff', 'FLOAT_VECTOR', 'FACE').data.foreach_set('vector', g.random(len(me.polygons)*3).astype('f')); ca = me.color_attributes.new('bc', 'BYTE_COLOR', 'CORNER'); ca.data.foreach_set('color_srgb', g.random(len(me.loops)*4).astype('f')); me.color_attributes.render_color_index = 0
+            if 'fv' not in me.attributes: me.attributes.new('fv', 'FLOAT', 'POINT').data.foreach_set('value', g.random(len(me.vertices)).astype('f')); me.attributes.new('pointiness', 'FLOAT', 'POINT').data.foreach_set('value', g.random(len(me.vertices)).astype('f')); me.attributes.new('ff', 'FLOAT_VECTOR', 'FACE').data.foreach_set('vector', g.random(len(me.polygons)*3).astype('f')); ca = me.color_attributes.new('bc', 'BYTE_COLOR', 'CORNER'); ca.data.foreach_set('color_srgb', g.random(len(me.loops)*4).astype('f')); me.color_attributes.render_color_index = 0
     cd = bpy.data.cameras.new('c'); cam = bpy.data.objects.new('c', cd); s.collection.objects.link(cam); s.camera = cam; cam.location = (1.2, -14, 1.2); cam.rotation_euler = (math.pi/2, 0, 0); cd.lens = 32; r = s.render; r.resolution_x, r.resolution_y, r.resolution_percentage = N, N//2, 100
     c = s.cycles; c.device = 'CPU'; c.samples = 1; c.use_adaptive_sampling = False; c.use_denoising = False; c.pixel_filter_type = 'BLACKMAN_HARRIS'; c.filter_width = .01; i = r.image_settings; i.media_type = 'IMAGE'; i.file_format = 'OPEN_EXR'; i.color_mode = 'RGB'; i.color_depth = '32'; r.use_file_extension = False; r.use_motion_blur = False; return obs
 
@@ -52,6 +58,8 @@ def material(k):
     elif k == 'tangent': s = half(n('Tangent', direction_type='UV_MAP', uv_map='UVMap').outputs[0])
     elif k == 'normal_map': q = n('NormalMap', uv_map='UVMap'); q.inputs['Color'].default_value = (.8, .35, .85, 1); s = half(q.outputs[0])
     elif k == 'island': s = n('NewGeometry').outputs['Random Per Island']
+    elif k == 'pointiness': s = n('NewGeometry').outputs['Pointiness']
+    elif k == 'pointiness_name': s = n('Attribute', attribute_name='pointiness').outputs['Color']      # Cycles' own one, whatever the mesh has
     elif k == 'obj_random': s = n('ObjectInfo').outputs['Random']
     elif k == 'obj_color': s = n('ObjectInfo').outputs['Color']
     elif k == 'generated': s = n('TexCoord').outputs['Generated']
@@ -59,7 +67,7 @@ def material(k):
     elif k in ('fv', 'ff'): s = n('Attribute', attribute_name=k).outputs['Color']
     elif k == 'bc': s = n('VertexColor', layer_name='').outputs['Color']
     L(s, e.inputs[0]); return m
-PROBES = ['normal', 'true_normal', 'uv', 'uv_default', 'tangent', 'normal_map', 'island', 'obj_random', 'obj_color', 'object', 'fv', 'ff', 'bc', 'generated']
+PROBES = ['normal', 'true_normal', 'uv', 'uv_default', 'tangent', 'normal_map', 'island', 'pointiness', 'pointiness_name', 'obj_random', 'obj_color', 'object', 'fv', 'ff', 'bc', 'generated']
 
 def oct(a): p = a.astype('f8')/32767; z = 1-np.abs(p[..., 0])-np.abs(p[..., 1]); t = np.maximum(-z, 0); x = p[..., 0]-np.copysign(t, p[..., 0]); y = p[..., 1]-np.copysign(t, p[..., 1]); v = np.stack([x, y, z], -1); return v/np.linalg.norm(v, axis=-1, keepdims=True)
 nrm = lambda v: v/np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-30)
@@ -107,6 +115,7 @@ def picture(P, k):
             else: n1 = nrm(no); q = nrm(nrm(cc[0]*ta[:, :3]+cc[1]*ta[:, 3:]*np.cross(n1, ta[:, :3])+cc[2]*n1)@NM.T); q[back] *= -1  # Cycles 5.2 normalises the normal here, not the tangent
             o = q*.5+.5
         elif k == 'island': o = np.repeat(get('island'), 3, 1)
+        elif k[:10] == 'pointiness': o = np.repeat(get('attr:pointiness'), 3, 1)
         elif k == 'obj_random': o = np.full((len(z), 3), I['random'])
         elif k == 'obj_color': o = np.repeat(I['color'][None, :3], len(z), 0)
         elif k == 'generated': o = get('attr:generated')

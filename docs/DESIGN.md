@@ -36,7 +36,7 @@ Streams: pos f32x3 POINT; idx u32x3 TRI; mat u16 TRI (slot); nrm: snorm16x2 octa
  Cycles details to reproduce and VERIFY against real Cycles renders: Random Per Island = hash_uint_to_float(root) of a union-find by rank joined over mesh edges in edge order; Object Info Random = hash of object name (random_id).
 frames/NNNN.json + NNNN.bin (per frame): {cam:{matrix samples over shutter: >=3 4x4 world matrices + times, lens->fov/sensor data, clip, focus, fstop, blades, rotation, ratio, shutter}, 
  instances:{file:NNNN.bin offset,count, record: mesh u32, object_index u32, random f32, color f32x4, transform f32x12 (row major 3x4), prev_transform f32x12(previous frame)},
- dynamic:[{mesh, pos offset, nrm offset}] (absolute new pos/nrm), values:{ "<material>/<node>": float or [..] } for Value-type nodes whose default changes per frame}
+ dynamic:[{mesh, pos offset, nrm offset}] (absolute new pos/nrm; `attr`: {stream: offset} for vertex attributes that follow the shape), values:{ "<material>/<node>": float or [..] } for Value-type nodes whose default changes per frame}
  A frame is complete only when NNNN.json exists (write .bin first, then rename json into place) so export can run concurrently with rendering (ring: exporter keeps at most K frames ahead, engine deletes consumed ones with --consume).
  The engine reads exactly these keys:
   frame json "cam": {"samples":[{"t":0..1 (0=shutter open,1=close; uniform steps, odd count),"m":[16 floats row major, Blender camera world matrix (looks along -Z, NOT flipped)]}],
@@ -162,6 +162,15 @@ Compiled only with `HY_MOTION=1` (`"motion": true` in scene.json), so other scen
 - The viewport list of instances also holds the original of vertex and face instances, a render does not; the exporter leaves it out.
 - Deforming meshes keep the triangulation of the first exported frame (see export/README.md).
 - Rays that start on a very large triangle (edges above about 64 m) hit it again, because the error of the hardware test grows with the triangle; an 800 m floor came out 5 % too dark. Cycles skips the starting triangle, a ray query cannot. `ray_offset()` therefore grows with the triangle (`g_ray_eps`); smaller triangles are not affected. Test scene: `bigfloor`.
+
+## Pointiness
+
+Geometry > Pointiness is a stream of the mesh, `attr:pointiness`, one number per vertex. `hy_pointiness()` in `export/hyexp.cpp` makes it as Cycles does: the angle between the vertex normal and the mean direction of the edges, divided by pi, then the mean with the direct neighbours. Vertices in the same place count as one.
+- It comes from the vertices before displacement, in object space. Meshes that deform get it again with every frame (`attr` in `dynamic`), from the shape in the middle of the shutter. Cut-outs that read it are not baked into micromaps on such meshes.
+- An Attribute node with the name `pointiness` reads the same numbers in Cycles, whatever attribute of that name the mesh has. Hair, point clouds and volumes have none: 0.
+- Bump made of it has a derivative, as with Attribute nodes.
+- With adaptive subdivision Cycles 5.2 compares positions that it has not written yet (`attr_create_pointiness()` reads `mesh->attributes`, the positions are in `subd_attributes`). The same render gave .59 and .68 in a row. There is nothing to agree with, so the exporter refuses it.
+- Test scenes: `pointiness`, `pointiness_moves`.
 
 ## Subsurface scattering
 
