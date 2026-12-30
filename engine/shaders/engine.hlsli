@@ -100,6 +100,12 @@ float3 rng3(uint dim) { return rng3_at(g_sample, g_dim + dim); }
 
 /* ---- slots and pixels ---- */
 // slot -> pixel in 8x8 tiles so that neighbouring slots are neighbouring pixels
+// Time of a sample, 0 .. 1 over the shutter, as camera_sample() makes it from a random number. y: line of the full picture
+float shutter_time(float u, uint y) {
+  if (F.flags & FF_SHUTTER) { StructuredBuffer<float> f = ResourceDescriptorHeap[H_FILTER]; float x = saturate(u) * (SHUTTER_N - 1); uint i = min(uint(x), SHUTTER_N - 1u), j = min(i + 1u, SHUTTER_N - 1u); u = lerp(f[F.filter_n + i], f[F.filter_n + j], x - i); }
+  if (F.flags & FF_ROLLING) { float line_ = (y + 1.0f) / F.full_h; u = F.rolling != 0.0f ? (u - 0.5f) * F.rolling + (line_ - 0.5f) * (1.0f - F.rolling) + 0.5f : line_; }
+  return u;
+}
 uint2 slot_pixel(uint slot) {
   uint i = slot / F.slots_per_pixel;
   uint rowpix = F.w * 8u, ty = i / rowpix;             // rows of 8 pixels

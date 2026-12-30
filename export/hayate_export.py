@@ -577,17 +577,21 @@ class Exporter:
                 q.simplify_subdivision = q.simplify_subdivision_render = 6
             Images.limit = 0 if c.texture_limit_render == 'OFF' else int(c.texture_limit_render)
             if c.use_camera_cull or c.use_distance_cull and c.distance_cull_margin: o.culls = (c.camera_cull_margin if c.use_camera_cull else None, c.distance_cull_margin if c.use_distance_cull and c.distance_cull_margin else None)
-        if vl.material_override: raise Unsupported('view layer material override')
         if n: log('visibility: matched', n, 'viewport settings to the render settings')
         o.nobj = len(s.objects)
+    def apply_layer(o):
+        """What the view layer changes, done to the scene (in memory only). Its material override: see live()."""
+        s = o.s; vl = bpy.context.view_layer; o.override = vl.material_override
+        if vl.world_override: s.world = vl.world_override
+        if not vl.use_sky: s.world = None
+        if not vl.use_motion_blur: s.render.use_motion_blur = False
+        o.without = {k for k, v in dict(solid=vl.use_solid, hair=vl.use_strand, volume=vl.use_volumes).items() if not v}
     def check_scene(o):
-        s = o.s; bad = []
+        s = o.s; bad = []; o.apply_layer()
         if s.render.use_multiview: bad.append('stereo (multiview)')
-        if s.cycles.rolling_shutter_type != 'NONE': bad.append('rolling shutter')
         if s.cycles.use_fast_gi: bad.append('fast GI')
-        if s.render.motion_blur_position != 'CENTER': bad.append('shutter position '+s.render.motion_blur_position)
         if s.render.use_border: log('note: the render border of the scene is ignored')
-        if s.render.use_motion_blur and any(abs(c-1) > 1e-6 for c in o.shutter_curve()): bad.append('shutter curve')
+        if o.hook and o.offset(): bad.append('shutter position '+s.render.motion_blur_position+' with a hook')
         w = s.world
         if w:
             v = w.cycles_visibility
@@ -644,11 +648,21 @@ class Exporter:
             if L.type == 'SUN': d['angle'] = L.angle
             out.append(d)
         return out
-    def shutter_curve(o):
-        c = o.s.render.motion_blur_shutter_curve; c.initialize(); return [c.evaluate(c.curves[0], i/16) for i in range(17)]
-    def set_frame(o, f):
-        t = time.perf_counter(); r = o.s.render; m = (r.use_motion_blur, r.motion_blur_shutter)
+    def shutter_table(o):
+        """Camera::device_update(): from a random number to a time, for a shutter that opens and closes gradually. None if it does not."""
+        c = o.s.render.motion_blur_shutter_curve; c.initialize(); y = [c.evaluate(c.curves[0], i/256) for i in range(257)]
+        if all(abs(v-1) <= 1e-6 for v in y): return None
+        def at(x): x = min(max(x, 0), 1)*257-1; i = int(x); return y[256] if i >= 256 else (0. if i < 0 else y[i])+(x-i)*(y[i+1]-(0. if i < 0 else y[i]))
+        a = np.cumsum([0.]+[abs(at(i/254)) for i in range(255)]); a = a/a[-1] if a[-1] else a; a[-1] = 1.; T = []
+        for i in range(256): x = (i+.5)/256; k = int(np.searchsorted(a, x, 'right'))-1; T.append((k+(x-a[k])/(a[k+1]-a[k]))/256 if k < 255 else 1.)
+        return T
+    def offset(o):
+        """From the frame to the middle of the shutter. Cycles puts everything that has a place there, but takes materials, the world and the settings of the camera from the frame itself."""
+        r = o.s.render; return dict(START=.5, END=-.5).get(r.motion_blur_position, 0.)*r.motion_blur_shutter if r.use_motion_blur else 0.
+    def set_frame(o, f, middle=True):
+        t = time.perf_counter(); q = o.offset() if middle else 0.
         if o.hook: o.hook.set_frame(f)
+        elif q: w = math.floor(f+q); o.s.frame_set(int(w), subframe=float(f+q-w))
         else: o.s.frame_set(f)
         t = o.tick('set_frame', t); n = len(o.s.objects); a = np.empty(n, bool); b = np.empty(n, bool); o.s.objects.foreach_get('hide_render', a); o.s.objects.foreach_get('hide_viewport', b)
         for i in np.flatnonzero(a != b) if (a != b).any() else ():
@@ -719,7 +733,7 @@ class Exporter:
         n = 0; R = np.zeros(o.cap if hasattr(o, 'cap') else 1024, INST); live = {}; keys = []; M = np.empty((len(R), 3, 4), 'f'); mi = []; pi = []; par = []; hid = []; rnd = []; col = []; frame_seen = {}; lamps = []
         def one(i, ob, ty, hair):
             nonlocal n, M, dupli
-            if ty in NOT_DRAWN: return
+            if ty in NOT_DRAWN or o.without and o.left_out(ob, ty, hair): return
             inst = i.is_instance; dupli |= inst; k = ob.original.session_uid
             if not inst and ob.parent and ob.parent.instance_type in ('VERTS', 'FACES'): dupli = True; return      # the original of such copies is not in a render
             if inst:
@@ -750,6 +764,8 @@ class Exporter:
         if not dupli and not hidden and not o.culls:
             w = {x: j for j, x in enumerate(st[2])}; o.quick = dict(state=st if len(o.objmat) == no else o.object_state(), at=np.array([w[k] for k in keys], 'i8'), R=R.copy(), mi=mi, keys=keys, first=first, lamps=[x[0] for x in lamps])
         return R, mi, keys, live
+    override = None; without = ()
+    def left_out(o, ob, ty, hair): return ('hair' if hair or ty == 'CURVES' else 'volume' if ty == 'VOLUME' or VG.smoke_modifier(ob) else 'solid' if ty in ('MESH', 'META') else '') in o.without
     def culled(o, cam, c):
         """BlenderObjectCulling::test(): the instances that Simplify leaves out, by their boxes in the picture and their distance."""
         kind = c.get('lens_kind', 0)
@@ -771,6 +787,7 @@ class Exporter:
         if g[0] in ('hair', 'curves'): L['me'] = None; L['hair'] = ob.original if g[0] == 'hair' else ob.data; L['name'] += ' (hair)'*(g[0] == 'hair')
         if g not in o.key2mesh:
             sl = ob.material_slots; dm = ob.data.materials; L['slots'] = [sl[i].material if i < len(sl) and (sl[i].link == 'OBJECT' or i >= len(dm)) else dm[i] for i in range(max(len(sl), len(dm)))] or [None]
+            if o.override: L['slots'] = [o.override]*len(L['slots'])
         if g[0] == 'vol': L['me'] = L['ob'] = None; L['vol'] = o.volume(g, ob, L)
         return L
     def volume(o, g, ob, L):
@@ -1091,6 +1108,9 @@ class Exporter:
         ren = dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, light_tree=bool(c.use_light_tree), filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
         ren['ray_visibility'] = any(o.ray_hidden(x) & ~HOLDOUT for x in bpy.data.objects if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.alpha = clear or o.cuts_out()
+        if r.use_motion_blur:
+            if (T := o.shutter_table()): ren['shutter'] = T
+            if c.rolling_shutter_type != 'NONE': ren['rolling'] = c.rolling_shutter_duration
         if o.alpha: ren.update(alpha=True, clear=clear, clear_glass=c.film_transparent_roughness**4 if clear and c.film_transparent_glass else -1)      # the picture has an alpha channel; the background is left out of it; glass up to this roughness (alpha squared) too
         return ren
     def write_scene_json(o):
@@ -1117,22 +1137,30 @@ class Exporter:
     def clean(m):
         m = np.array(m, 'f8'); m[:3, :3] /= np.linalg.norm(m[:3, :3], axis=0); return m
     def camera_samples(o, f, sh):
-        """Same times as Cycles: object motion steps give 2^n+1 samples over the shutter (centre position)."""
-        n = 2**max(1, o.s.camera.cycles.motion_steps)+1; return [(i/(n-1), o.cam_matrix(f, (i/(n-1)-.5)*sh)) for i in range(n)]
+        """Same times as Cycles: object motion steps give 2^n+1 samples over the shutter."""
+        n = 2**max(1, o.s.camera.cycles.motion_steps)+1; q = o.offset(); return [(i/(n-1), o.cam_matrix(f, (i/(n-1)-.5)*sh+q)) for i in range(n)]
+    def zoom(o, f, d, sh):
+        """Size of the view plane when the shutter opens, in its middle and when it closes, against the frame itself."""
+        size = lambda d: (d.sensor_height if d.sensor_fit == 'VERTICAL' else d.sensor_width)/d.lens; q = o.offset(); r = []
+        for t in (q-sh/2, q, q+sh/2): o.cam_matrix(f, t); r.append(size(o.s.camera.evaluated_get(o.camscene.view_layers[0].depsgraph).data)/size(d))
+        return r
     def camera(o, f, S, sh):
         s = o.s; c = s.camera.evaluated_get(o.dg); d = c.data; m = o.clean(c.matrix_world); r = s.render; w, h = int(r.resolution_x*r.resolution_percentage/100), int(r.resolution_y*r.resolution_percentage/100)
         if S:
             mid = S[len(S)//2][1]
-            if np.abs(mid-m).max() > 1e-4: raise Unsupported(f'camera at frame {f}: the isolated camera differs from the scene camera (max {np.abs(mid-m).max():.2e}); it depends on things a hook changed')
+            if not o.offset() and np.abs(mid-m).max() > 1e-4: raise Unsupported(f'camera at frame {f}: the isolated camera differs from the scene camera (max {np.abs(mid-m).max():.2e}); it depends on things a hook changed')
         else: S = [(0.5, m)]
         if d.type not in ('PERSP', 'ORTHO', 'PANO'): raise Unsupported(f'camera type {d.type}')
         kind, lens = lens_of(d, w*r.pixel_aspect_x, h*r.pixel_aspect_y)
         if kind > 1: vp = [d.shift_x, 1+d.shift_x, d.shift_y, 1+d.shift_y]
         else: K = np.array(c.calc_matrix_camera(o.dg, x=w, y=h, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)); vp = [(q-K[k, 3] if kind else q+K[k, 2])/K[k, k] for k, q in ((0, -1), (0, 1), (1, -1), (1, 1))]
+        Z = o.zoom(f, d, sh) if S and not kind else (1, 1, 1); more = {}
+        if max(abs(x-1) for x in Z) > 1e-6: vp = [x*Z[1] for x in vp]; more['zoom'] = [Z[0]/Z[1], Z[2]/Z[1]]
         z = d.dof; dist = z.focus_distance; on = z.use_dof
         if on and z.focus_object: v = np.array(z.focus_object.evaluated_get(o.dg).matrix_world.translation)-m[:3, 3]; dist = abs(float(v@m[:3, 2]))
         ap = (1 if kind == 1 else d.lens*1e-3)/(2*max(z.aperture_fstop, 1e-5)) if on else 0.0
-        return dict(**(dict(lens_kind=kind, lens_values=lens) if kind else {}), samples=[dict(t=t, m=[float(x) for x in q.ravel()]) for t, q in S], viewplane=vp, clip=[d.clip_start, d.clip_end], focus=dist, aperture_radius=ap, blades=z.aperture_blades if z.aperture_blades >= 3 else 0, rotation=z.aperture_rotation, ratio=z.aperture_ratio, shutter=sh, type=d.type, fov_x=math.atan(vp[1])-math.atan(vp[0]), fov_y=math.atan(vp[3])-math.atan(vp[2]), lens=d.lens, sensor_width=d.sensor_width, sensor_height=d.sensor_height, sensor_fit=d.sensor_fit, shift_x=d.shift_x, shift_y=d.shift_y, focus_distance=dist, fstop=z.aperture_fstop, frame=f)
+        if kind: more.update(lens_kind=kind, lens_values=lens)
+        return dict(**more, samples=[dict(t=t, m=[float(x) for x in q.ravel()]) for t, q in S], viewplane=vp, clip=[d.clip_start, d.clip_end], focus=dist, aperture_radius=ap, blades=z.aperture_blades if z.aperture_blades >= 3 else 0, rotation=z.aperture_rotation, ratio=z.aperture_ratio, shutter=sh, type=d.type, fov_x=math.atan(vp[1])-math.atan(vp[0]), fov_y=math.atan(vp[3])-math.atan(vp[2]), lens=d.lens, sensor_width=d.sensor_width, sensor_height=d.sensor_height, sensor_fit=d.sensor_fit, shift_x=d.shift_x, shift_y=d.shift_y, focus_distance=dist, fstop=z.aperture_fstop, frame=f)
     def motion_check(o, f):
         """With a hook only the camera may move inside the shutter: the hook is not asked for the time between two frames. Compares the scene at the shutter centre and end, without the hook."""
         r = o.s.render
@@ -1249,7 +1277,7 @@ class Exporter:
             for j in range(s):
                 if j != s//2: at.setdefault(j/(s-1), []).append((s, j))
         for t in sorted(at):
-            q = f+(t-.5)*sh; w = math.floor(q); same &= not o.step_to(int(w), float(q-w))
+            q = f+o.offset()+(t-.5)*sh; w = math.floor(q); same &= not o.step_to(int(w), float(q-w))
             if same: [X.__setitem__(x, C) for x in at[t]]; continue
             R2, mi2, keys2, live2 = o.scan(); M = R2['tfm']
             if keys2 != keys: e = dict(zip(keys2, range(len(keys2)))); z = np.array([e.get(k, -1) for k in keys], 'i8'); M = np.where((z >= 0)[:, None], M[np.maximum(z, 0)] if len(M) else C, C)
@@ -1303,7 +1331,9 @@ class Exporter:
         else:
             T1 = T0
             if o.prev_frame != f-1: o.prev = None
-        o.set_frame(f); sky = o.frame_world(f); t = time.perf_counter(); sh = r.motion_blur_shutter if r.use_motion_blur else 0.0; S = o.camera_samples(f, sh) if sh > 0 else None; cam = o.camera(f, S, sh); t = o.tick('camera', t)
+        off = o.offset(); o.set_frame(f, middle=False); sky = o.frame_world(f); t = time.perf_counter(); sh = r.motion_blur_shutter if r.use_motion_blur else 0.0; S = o.camera_samples(f, sh) if sh > 0 else None; cam = o.camera(f, S, sh); t = o.tick('camera', t)
+        V = None
+        if off: V = o.animated_values(f); o.set_frame(f); t = time.perf_counter()
         R, mi, keys, live = o.scan(); t = o.tick('instances', t)
         for g in live:
             if g not in o.key2mesh: raise Unsupported(f'{live[g]["name"]}: its geometry appears at frame {f} but was not there in the static export')
@@ -1318,7 +1348,8 @@ class Exporter:
         late = [m for m in o.compare(live) if not m.dynamic]; t = time.perf_counter()
         lamps = o.lamp_records() if o.has_lamps else []
         if late: raise LateDynamic([m.name for m in late])
-        V = o.animated_values(f); t = o.tick('values', t); out = []; jobs = []; bufs = [R]; off = -R.nbytes % 16+R.nbytes
+        if V is None: V = o.animated_values(f)
+        ia = o.instance_attributes(keys)[ok] if o.inst_attrs else None; t = o.tick('values', t); out = []; jobs = []; bufs = [R]; off = -R.nbytes % 16+R.nbytes
         for m in o.meshes:
             if not m.dynamic or m.key not in live: continue
             if m.kind: a = o.strands(m, live[m.key]).keys; out.append(dict(mesh=m.index, pos=off)); bufs.append(a); off += a.nbytes+(-a.nbytes % 16); continue
@@ -1364,7 +1395,7 @@ class Exporter:
         own = [x['file'] for x in J.get('images', ())]+[y['file'] for m in ([sky]+sky.get('maps', []) if sky else ()) for k in ('env', 'env_horizon') for y in [m.get(k)] if y]
         if own: J['files'] = own
         if moving: J['motion'] = moving
-        if o.inst_attrs: J['instance_attrs'] = off; bufs.append(o.instance_attributes(keys)[ok])
+        if o.inst_attrs: J['instance_attrs'] = off; bufs.append(ia)
         o.writer = threading.Thread(target=o.write_frame, args=(f, bufs, J, jobs)); o.writer.start(); o.written.append(f); o.flip ^= 1
         o.T['total'] = time.perf_counter()-T1-wait; o.T['MB'] = sum(a.nbytes for a in bufs)/1e6; o.frame_log.append((f, dict(o.T))); log(f'frame {f}: '+'  '.join(f'{k} {v:.3f}' for k, v in o.T.items()))
     def write_frame(o, f, bufs, J, jobs):

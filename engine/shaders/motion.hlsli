@@ -12,7 +12,7 @@ static float g_time = 0.5f;                  // 0 .. 1 over the shutter
 static uint g_def_a, g_def_b; static float g_def_t = 0.0f;   // vertex steps around g_time of the mesh of load_tri(); g_def: ST_NONE or bytes from positions to normals
 void motion_time(uint slot, uint k) {        // the time prepare.hlsl gave the camera ray of this sample
   uint2 p = slot_pixel(slot) + uint2(F.crop_x, F.crop_y); uint seed = hash_iqnt2d(p.x, p.y) ^ F.seed ^ hash_hp(DIM_LENS), i = sobol_index(F.sample_base + k * F.slots_per_pixel + slot % F.slots_per_pixel, seed ^ 0xcaa726acu);
-  g_time = u2f(reversebits(rev_owen(sobol_rev(i, 0), seed ^ 0x9e78e391u)));
+  g_time = shutter_time(u2f(reversebits(rev_owen(sobol_rev(i, 0), seed ^ 0x9e78e391u))), p.y);
 }
 uint motion_step(uint steps, out float t) { int m = int(steps) - 1, i = min(int(g_time * m), m - 1); t = g_time * m - i; return uint(i); }
 uint motion_mesh_record(uint mesh) { ByteAddressBuffer b = ResourceDescriptorHeap[H_MOTION]; return b.Load(4u + mesh * 4u); }

@@ -23,7 +23,7 @@ struct Mesh {
   D3D12_GPU_VIRTUAL_ADDRESS blas = 0; Buffer blas_dyn; u64 scratch = 0, update_scratch = 0; Buffer omm, omm_index, boxes, box_blas; struct Glow { u32 v[3]; float strength; int sides; }; std::vector<Glow> glow; std::vector<float> glow_pos; double glow_all[12]; float glow_at[12]; bool glow_known = false;   // triangles that Cycles counts among the lights, see light_tree_root()
   float bounds[6] = {}, tex[6] = {}; bool has_tex = false, vary = false; void set_bounds(const float *p); int age = 0; u64 blas_size = 0;
 };
-struct Camera { std::vector<float> steps; float vp[4], clip[2], focus, aperture, rotation, ratio; int blades; float center[12]; u32 type = 0; float lens[8] = {}; };      // type and lens: see lens.hlsli
+struct Camera { std::vector<float> steps; float vp[4], clip[2], focus, aperture, rotation, ratio; int blades; float center[12]; u32 type = 0; float lens[8] = {}, zoom[2] = {1, 1}; };      // type and lens: see lens.hlsli
 struct FrameData {
   int frame = 0; Json j; std::unique_ptr<MappedFile> bin; std::string base; Camera cam; u32 ninst = 0; struct Dyn { u32 mesh; std::unique_ptr<Grids> grids; const u8 *pos, *nrm, *dnrm = nullptr; std::vector<std::pair<std::string, const u8 *>> tan /* and attributes that change with the shape */; std::unique_ptr<Moved> moved; std::vector<std::pair<const u8 *, const u8 *>> steps; };   // steps: positions and normals over the shutter, empty if the mesh keeps its shape
   const u8 *instattr = nullptr;   // float4 [instances][Scene::ninstattr]
@@ -39,7 +39,7 @@ struct Scene {
   std::vector<Buffer> geo, blas_heaps; std::vector<Com<ID3D12Resource>> textures; Buffer img_info, env_cdf, bind, stream, matflag, mesh_buf, sobol, filter; Com<ID3D12Resource> env_tex, env_hor; std::vector<Com<ID3D12Resource>> sky_tex; Buffer skies; std::vector<MeshRec> mesh_rec;
   std::vector<std::string> grid_names; u32 ngridmesh = 0; std::unique_ptr<Grids> read_grids(const Json &x, const std::string &who, const std::function<const u8 *(u64, u64)> &at);
   u32 ninstattr = 0;   // Attribute nodes of the types object, instancer and view layer: values per instance
-  FrameCB cb{}; bool has_lamps = false, has_glow = false, has_semi = false, has_cut = false, need_noomm = false, rayvis = false, alpha = false, clear = false, env_differ = false; float clear_glass = -1; std::string mat_dir; u64 mem_geo = 0, mem_tex = 0, mem_blas = 0, mem_omm = 0; u64 tris = 0, hairs = 0;
+  FrameCB cb{}; bool has_lamps = false, has_glow = false, has_semi = false, has_cut = false, need_noomm = false, rayvis = false, alpha = false, clear = false, env_differ = false; float clear_glass = -1, rolling = -1; bool shutter = false; std::string mat_dir; u64 mem_geo = 0, mem_tex = 0, mem_blas = 0, mem_omm = 0; u64 tris = 0, hairs = 0;
   Buffer dyn_scratch, tlas_scratch, tlas, tlas_noomm, local_tlas, local_desc; u64 tlas_size = 0; u32 max_inst = 0; std::vector<u32> local_list; u64 local_rs = 0, local_ss = 0;
   std::vector<std::string> common_defs(bool frame = true); bool motion = false, has_sss = false, has_volume = false, has_vary = false; Buffer box_blas; std::vector<D3D12_RAYTRACING_INSTANCE_DESC> local_de; void build_motion(); const u32 *index_of(u32 mesh); bool has_hair = false; void hair_boxes(u32 mesh, const std::vector<const float *> &keys, float *o, float *bounds); void build_hair();
   explicit Scene(Options &op) : o(op) {}

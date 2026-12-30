@@ -245,7 +245,9 @@ void Scene::load_world(const Json &w) {
   // inverse CDF as util_cdf_inverted() builds it: N is even, so the last entry stays 0
   const int N = 1024; std::vector<double> c(N + 1, 0); double rg = fw * .5; for (int i = 0; i < N; i++) c[i + 1] = c[i] + fabs(fn((i + .5) / (N - 1) * rg)); for (double &v : c) v /= c[N]; std::vector<float> tab(N, 0.f); const int H = (N - 1) / 2;
   for (int i = 0; i <= H; i++) { double x = i / (double)H; int k = int(std::upper_bound(c.begin(), c.end(), x) - c.begin()); double t = 0; if (k < N) t = (x - c[k]) / (c[k + 1] - c[k]); else k = N; double y = (k + t) / (N - 1) * 2 * rg; tab[H + i] = float(.5 * (1 + y)); tab[H - i] = float(.5 * (1 - y)); }
-  filter = G.buffer(N * 4, L"filter", false); G.put(filter, 0, tab.data(), N * 4); G.srv_struct(H_FILTER, filter, 4); cb.filter_n = N; G.put_flush();
+  if (r.has("shutter")) { auto &t = r["shutter"]; if (t.size() != SHUTTER_N) fail("the table of the shutter must have %d entries", SHUTTER_N); shutter = true; for (auto &x : t.a) tab.push_back(x.f()); }
+  if (r.has("rolling")) rolling = r["rolling"].f(); cb.rolling = rolling;
+  filter = G.buffer(tab.size() * 4, L"filter", false); G.put(filter, 0, tab.data(), tab.size() * 4); G.srv_struct(H_FILTER, filter, 4); cb.filter_n = N; G.put_flush();
 }
 void Scene::tables() {
   std::vector<u32> bd, st, mf; mesh_rec.resize(meshes.size()); std::map<std::pair<u32, std::vector<u32>>, u32> seen;
@@ -338,7 +340,7 @@ double inst_record(const u8 *q, InstRec &r) {   // record of the exporter -> Ins
 void frame_camera(FrameCB &c, const Camera &cam) {
   // rows of world -> camera: which axis of the Blender camera, and its sign. Panoramas look along +X with Z up, mirror balls along -Y (blender_camera_matrix())
   static const int ax[3][3] = {{0, 1, 2}, {2, 0, 1}, {0, 2, 1}}; static const float sgn[3][3] = {{1, 1, -1}, {-1, -1, 1}, {1, 1, 1}}; const int u = cam.type < 2 ? 0 : cam.type == 4 ? 2 : 1;
-  c.cam_type = cam.type; memcpy(&c.lens_a, cam.lens, 32); const float *M = cam.center; for (int k = 0; k < 3; k++) { float sg = sgn[u][k]; float *q = (float *)&c.w2c[k]; for (int r = 0; r < 3; r++) q[r] = sg * M[r * 4 + ax[u][k]]; q[3] = -(q[0] * M[3] + q[1] * M[7] + q[2] * M[11]); } c.cam_pos = {M[3], M[7], M[11], 1};
+  c.cam_type = cam.type; memcpy(&c.lens_a, cam.lens, 32); c.zoom_open = cam.zoom[0]; c.zoom_close = cam.zoom[1]; const float *M = cam.center; for (int k = 0; k < 3; k++) { float sg = sgn[u][k]; float *q = (float *)&c.w2c[k]; for (int r = 0; r < 3; r++) q[r] = sg * M[r * 4 + ax[u][k]]; q[3] = -(q[0] * M[3] + q[1] * M[7] + q[2] * M[11]); } c.cam_pos = {M[3], M[7], M[11], 1};
 }
 std::unique_ptr<Moved> Scene::move_mesh(u32 mi, const float *pos, const int16_t *nrm, const float *dnrm, const std::function<const u8 *(const std::string &)> &stream, const FrameData &d) {
   Mesh &m = meshes[mi]; auto r = std::make_unique<Moved>(); auto bytes = [](const auto &v) { const u8 *p = (const u8 *)v.data(); return std::vector<u8>(p, p + v.size() * sizeof(v[0])); };

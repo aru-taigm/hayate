@@ -252,13 +252,17 @@ struct FrameCB {
   float cache_q2; uint cache_age; float env_mis, env_energy;   // env_mis: factor of the map's pdf in the MIS weights, see Scene::init; cell size after a bounce / width of the lobe; running frame number
   // all lamps but suns as one node of Cycles' light tree: box, cone of the directions they shine in (axis, half angle, how far beyond it), power; see env_pick()
   float3 lt_min; float lt_energy; float3 lt_max; float lt_o; float3 lt_axis; float lt_e; uint lt_count, ninstattr, world_volume, max_volume;   // material that fills the world or ST_NONE
-  float clear_alpha2; uint cam_type; float _p0, _p1;   // glass up to this roughness (alpha squared) counts as a hole in the picture, < 0: none does. cam_type and lens: see lens.hlsli
-  float4 lens_a, lens_b;
+  float clear_alpha2; uint cam_type; float zoom_open, zoom_close;   // glass up to this roughness (alpha squared) counts as a hole in the picture, < 0: none does. cam_type and lens: see lens.hlsli
+  float4 lens_a, lens_b;                            // zoom: size of the view plane when the shutter opens and closes, 1 in the middle
+  float rolling; uint _q0, _q1, _q2;                // rolling shutter: how long one line of the picture sees, of the time of the whole picture
 };
 #define FF_AOV        1
 #define FF_NO_CUTOUT  2
 #define FF_PIXEL_ORDER_LINEAR 4
 #define FF_RAYVIS     8   // some objects are hidden from some kinds of rays (instance mask = HY_VIS_* bits that see it)
+#define FF_SHUTTER    32  // the shutter opens and closes gradually: its table lies behind the pixel filter
+#define FF_ROLLING    64
+#define SHUTTER_N     256
 #define FF_CLEAR      16  // the background is left out of the picture
 struct PassCB { uint a, b, c, d; };
 #ifdef __cplusplus

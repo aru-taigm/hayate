@@ -55,10 +55,11 @@ bool lens_ray(float2 v, float2 ps, float2 l, out float3 P0, out float3 D, out fl
 }
 bool start_path(uint slot, uint k) {
   rng_setup(slot, k); g_dim = 0;
-  float2 fu = rng2(DIM_FILTER); float3 tl = rng3(DIM_LENS);
+  float2 fu = rng2(DIM_FILTER); float3 tl = rng3(DIM_LENS); tl.x = shutter_time(tl.x, slot_pixel(slot).y + uint(F.crop_y));
   float2 px = float2(slot_pixel(slot)) + float2(F.crop_x, F.crop_y) + float2(filter_at(fu.x), filter_at(fu.y));
   float2 ps = float2(F.viewplane.y - F.viewplane.x, F.viewplane.w - F.viewplane.z) / float2(F.full_w, F.full_h);
   float2 v = float2(F.viewplane.x + px.x * ps.x, F.viewplane.w - px.y * ps.y);
+  if (F.zoom_open != 1.0f || F.zoom_close != 1.0f) v *= tl.x < 0.5f ? lerp(F.zoom_open, 1.0f, tl.x * 2.0f) : lerp(1.0f, F.zoom_close, tl.x * 2.0f - 1.0f);
   float3 c = float3(v, 1.0f), P0 = 0, D = normalize(c);        // camera space, +z forward
   float zinv = length(c);                                       // 1 / normalize(c).z
   float dD = 0.5f * (length(normalize(c + float3(ps.x, 0, 0)) - D) + length(normalize(c + float3(0, ps.y, 0)) - D));
