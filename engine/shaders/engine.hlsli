@@ -155,6 +155,11 @@ uint mesh_kind() { return g_mesh.kind & 15u; }
 #else
 uint mesh_kind() { return 0; }
 #endif
+// The instance and triangle (or curve) a ray starts on. As in Cycles the ray does not see it and starts right on it: a step off the surface, however small, would jump over what lies next to it
+static uint2 g_self = uint2(ST_NONE, 0);
+bool is_self(uint inst, uint prim) { return prim == g_self.y && inst == g_self.x; }
+void self_load(uint slot) { RWStructuredBuffer<uint2> b = ResourceDescriptorHeap[U_SELF]; g_self = b[slot]; }
+void self_store(uint slot, uint inst) { RWStructuredBuffer<uint2> b = ResourceDescriptorHeap[U_SELF]; b[slot] = uint2(inst, mesh_kind() ? g_vi.y : g_prim); }      // after load_tri()
 float2 sn2(uint v) { return max(float2(int2(v << 16, v) >> 16) / 32767.0f, -1.0f); }
 #if HY_MOTION
 static uint g_def = ST_NONE; float3 motion_vert(uint i); float3 motion_nrm(uint corner); void motion_mesh(uint mesh); void load_tri(uint mesh, uint prim);
@@ -274,7 +279,7 @@ float3 hy_normal_os(ShadeCtx c) {
 }
 void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d) { tri_verts(g_mesh.pos, a, b, d); }
 float3 srgb_to_linear(float3 c) { return select(c < 0.04045f, max(c, 0.0f) * (1.0f / 12.92f), pow((c + 0.055f) * (1.0f / 1.055f), 2.4f)); }
-// image flags live in the upper bits of the per image word of H_IMGINFO: 1 sRGB, 2 premultiplied storage
+// flags of an image (H_NULL): 1 sRGB, 2 premultiplied storage
 float4 hy_tex_linear(Texture2D<float4> t, float2 uv, uint extension) {
   [branch] switch (extension) {
     case 0: return t.SampleLevel(S_lin_wrap, frac(uv), 0);
@@ -283,7 +288,9 @@ float4 hy_tex_linear(Texture2D<float4> t, float2 uv, uint extension) {
     default: return t.SampleLevel(S_lin_mirror, uv, 0);
   }
 }
+// extension + 4: the Alpha output of the picture is used too. Only then Cycles divides the colour by the alpha again; without it a picture with an alpha of its own stays dark where it is transparent.
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
+  const bool divide = (extension & 4u) != 0u; extension &= 3u;
   Texture2D<float4> t = ResourceDescriptorHeap[H_IMAGES + image];
   StructuredBuffer<uint> info = ResourceDescriptorHeap[H_NULL];
   uint fl = info[image];
@@ -304,7 +311,7 @@ float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
     case 6: r = t.SampleLevel(S_lin_zero, uv, 0); break;
     default: r = t.SampleLevel(S_lin_mirror, uv, 0); break;
   }
-  if ((fl & 2u) && r.a != 1.0f && r.a != 0.0f) r.rgb /= r.a;
+  if (divide && (fl & 2u) && r.a != 1.0f && r.a != 0.0f) r.rgb /= r.a;
   if (fl & 1u) r.rgb = srgb_to_linear(r.rgb);
   return r;
 }
@@ -333,7 +340,7 @@ float ray_error(ShadeCtx c, float3 a, float3 b, float3 d, float3 Po, float3 no) 
 #if HY_HAIR
 static float3 g_ray_O;             // where the ray of fill_ctx() starts
 #endif
-static float g_ray_eps = 0.0f;   // how far rays that leave the current triangle start from it, see ray_error()
+static float g_ray_eps = 0.0f;   // how far rays inside a material node (AO, bevel) start from the current triangle, see ray_error()
 void fill_ctx(out ShadeCtx c, uint inst, uint prim, float2 bary, float t, float3 D, float dP, float dD) {
   c = (ShadeCtx)0;
   StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; InstRec I = ib[inst];

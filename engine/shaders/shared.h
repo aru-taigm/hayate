@@ -79,7 +79,8 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_VGCELL      (U_DOUT + 47)
 #define U_VGTMP       (U_DOUT + 48)
 #define U_VOLQ        (U_DOUT + 50)       // rays that pass through a volume: slots of paths, later entries of U_SHADOW
-#define U_SELF        (U_DOUT + 51)       // uint2 per slot: instance and curve the ray starts on, only with hair
+#define SEES_SELF     0x80000000u         // sign of tmin of a shadow ray that is meant to hit the triangle it starts on
+#define U_SELF        (U_DOUT + 51)       // uint2 per slot: instance and triangle (or curve) the ray starts on
 #define H_GRID        (U_DOUT + 49)       // GridRec of the meshes that stand for volumes with grids
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096

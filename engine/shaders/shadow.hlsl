@@ -21,9 +21,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
   RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec s = sb[slot];
 #if HY_VOLUME
-  const uint rec = slot; const bool of_volume = rec >= F.nslots; slot = rec % F.nslots;
+  const uint rec = slot; const bool of_volume = rec >= F.nslots; slot = rec % F.nslots; if (!of_volume)
 #endif
-  RayDesc d; d.Origin = s.P; d.TMin = s.tmin; d.Direction = s.D; d.TMax = HY_FLT_MAX;
+  if (!(asuint(s.tmin) & SEES_SELF)) self_load(slot);
+  RayDesc d; d.Origin = s.P; d.TMin = abs(s.tmin); d.Direction = s.D; d.TMax = HY_FLT_MAX;
 #if HY_LAMPS
   d.TMax = asfloat(s.pad); int bounce = int(s.tbounce >> 16);   // the free word holds the end of the ray, the bounce moved up
 #else
@@ -37,39 +38,47 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #else
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
-  RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq; rq.TraceRayInline(as, 0, HY_VIS_SHADOW, d);
+  RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
   HitRec h; h.t = HY_FLT_MAX; h.u = h.v = 0; h.inst = h.prim = 0; uint mat = 0;
 #if HY_MOTION
   { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
 #endif
 #if HY_HAIR
 #if HY_VOLUME
-  const uint at_ = rec; if (!of_volume)
+  const uint at_ = rec;
 #else
   const uint at_ = slot;
 #endif
-  self_load(slot);
-  if (F.has_semi && s.tmin > 0.0f) {
+  if (F.has_semi && d.TMin > 0.0f) {
     RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; const HitRec last = hb[at_]; StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST];
     load_tri(ib[last.inst].mesh, last.prim); if (mesh_kind()) g_last = uint2(last.inst, last.prim);
   }
 #endif
+  // The ray does not see the triangle it starts on, see trace.hlsl. An opaque one ends the search: then what lies behind it, and at last what lies before it
+  bool blocked = false; float at_self = -1.0f;
+  RayDesc e = d; [loop] for (uint go = 0; go < 3; go++) {
+  rq.TraceRayInline(as, go == 2 ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_NONE, HY_VIS_SHADOW, e);
   while (rq.Proceed()) {
 #if HY_HAIR
     if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && rq.CandidateInstanceContributionToHitGroupIndex() == HIT_BOXES) {
-      HitRec g; uint gm; uint k = hair_classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateObjectRayOrigin(), rq.CandidateObjectRayDirection(), s.tmin, rq.CommittedRayT(), true, g, gm);
+      HitRec g; uint gm; uint k = hair_classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateObjectRayOrigin(), rq.CandidateObjectRayDirection(), e.TMin, rq.CommittedRayT(), true, g, gm);
       if (k == 1) rq.CommitProceduralPrimitiveHit(g.t); else if (k == 2 && g.t < h.t) { h = g; mat = gm; }
       continue;
     }
 #endif
 #if HY_MOTION
-    if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { HitRec g; if (motion_trace(rq.CandidateInstanceID(), s.P, s.D, s.tmin, rq.CommittedRayT(), true, g, h, mat)) rq.CommitProceduralPrimitiveHit(g.t); continue; }
+    if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { HitRec g; if (motion_trace(rq.CandidateInstanceID(), s.P, s.D, e.TMin, rq.CommittedRayT(), true, g, h, mat)) rq.CommitProceduralPrimitiveHit(g.t); continue; }
 #endif
+    if (is_self(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex())) continue;
     uint m; float t = rq.CandidateTriangleRayT(); uint k = classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), t, s.D, true, m);
     if (k == 1) rq.CommitNonOpaqueTriangleHit();
     else if (k == 2 && t < h.t) { h.t = t; h.inst = rq.CandidateInstanceID(); h.prim = rq.CandidatePrimitiveIndex(); float2 b = rq.CandidateTriangleBarycentrics(); h.u = b.x; h.v = b.y; mat = m; }
   }
-  bool blocked = rq.CommittedStatus() != COMMITTED_NOTHING;
+  blocked = rq.CommittedStatus() != COMMITTED_NOTHING;
+  if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT && is_self(rq.CommittedInstanceID(), rq.CommittedPrimitiveIndex())) { blocked = false; at_self = rq.CommittedRayT(); e.TMin = next_t(at_self); }
+  else if (!blocked && at_self > 0.0f && go == 1) { e.TMin = d.TMin; e.TMax = next_t(at_self); }
+  else break;
+  }
 #endif
 #if HY_VOLUME
   RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; const uint bit = of_volume ? KEY_NOWAIT2 : KEY_NOWAIT; uint was; bool on = !blocked;
@@ -80,11 +89,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     VStack st = vs_load(F.nslots + rec);
 #if ENTRY == 0
-    vx_find(s.P, s.D, s.tmin, min(h.t, d.TMax), r.vis);
+    vx_find(s.P, s.D, d.TMin, min(h.t, d.TMax), r.vis);
     if (vx_n > 0 || st.e[0] != VS_NONE) { if (F.has_semi) { RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; hb[rec] = h; } vol_queue(rec); return; }
 #else
     if (h.t < HY_FLT_MAX) { StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND]; g_mesh = mb[ib[h.inst].mesh]; mat = bb[g_mesh.bind + tri_slot(h.prim)].x; }
-    s.L *= vol_transmittance(s.P, s.D, s.tmin, min(h.t, d.TMax), r, st); on = max3(s.L) > 0.0f;
+    s.L *= vol_transmittance(s.P, s.D, d.TMin, min(h.t, d.TMax), r, st); on = max3(s.L) > 0.0f;
     if (on && h.t < HY_FLT_MAX) { sb[rec].L = s.L; vs_store(F.nslots + rec, st); }
 #endif
   }

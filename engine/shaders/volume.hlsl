@@ -92,7 +92,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   RWStructuredBuffer<float4> ray = ResourceDescriptorHeap[U_RAY]; RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_HIT]; RWStructuredBuffer<VolRec> vb = ResourceDescriptorHeap[U_VREC];
   const uint m = key[slot], k = p.sample - 1; const bool hit = m != F.nmat; const HitRec h = hb[slot]; VolRec vr = vb[slot];
   const float3 O = ray[slot * 2].xyz, D = ray[slot * 2 + 1].xyz; const uint bounce = p.b0 & 255u, trb = p.b1 & 255u, vis = (p.b1 >> 8) & 255u, part = vr.state >> 8;
-  g_t0 = ray[slot * 2].w; g_st = vs_load(slot); g_vr.vis = vis; g_vr.flags = fl; g_vr.b0 = p.b0; g_vr.transparent = trb;
+  self_load(slot); g_t0 = ray[slot * 2].w; g_st = vs_load(slot); g_vr.vis = vis; g_vr.flags = fl; g_vr.b0 = p.b0; g_vr.transparent = trb;
   motion_time(slot, k); rng_setup(slot, k); g_dim = (bounce + trb + 1u) * DIM_BOUNCE + part * (1u << 22);
 
   // Russian roulette before anything is absorbed; shade_template.hlsl takes the decision from here
@@ -155,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID) {
               if (w > 0.0f && !straight) { W += w; if (vt_rand() * W < w) { sel.t0 = t0; sel.t1 = t1; sel.s = s; wsel = w; sel_pt = true; sel_t = t; sel_c = T * ss / mu; sel_m = ma; sel_tau = tau; } }
               T *= max(1.0f - (v.sigma_t - c.c) / mu, 0.0f);
             }
-            const float d = max(c.t1 - t, 0.0f); left -= mu * d; T *= exp(-m * d); tau += ma * d; t = c.t1;
+            const float d = max(c.t1 - t, 0.0f); left -= mu * d; if (left < 0.0f) left = vt_step(); T *= exp(-m * d); tau += ma * d; t = c.t1;
           }
           const float mt = max3(abs(T)); if (mt < 1e-3f) { if (!(mt > 0.0f) || vt_rand() < 0.5f) { T = 0.0f; break; } T *= 2.0f; }
         }
@@ -275,9 +275,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         p.thr = beta / (ps * prob); p.dP += tx * p.dD; p.dD = max(p.dD, F.widen_scale * rough); p.mis_pdf = f; p.min_pdf = min(p.min_pdf, f); p.goal = (p.goal & 0xffffffu) | (q8 << 24);
         fl &= ~(PF_REFLECT | PF_SINGULAR | PF_TRANSPARENT | PF_MIS_SKIP); const uint b = bounce + 1u, n = (vr.state & 255u) + 1u; if (b >= F.max_bounce || n >= F.max_volume) fl |= PF_TERM_AFTER_TR;
         p.b0 = (p.b0 & ~255u) | b; p.b1 = trb | (HY_VIS_VOLUME_SCATTER << 8) | (fl << 16); vr.state = min(n, 255u); g_st = sel.s;
-#if HY_HAIR
         { RWStructuredBuffer<uint2> sf = ResourceDescriptorHeap[U_SELF]; sf[slot] = uint2(ST_NONE, 0); }
-#endif
         ray[slot * 2] = float4(X, 0.0f); ray[slot * 2 + 1] = float4(wi, HY_FLT_MAX);
         if (!(f > 0.0f)) p.thr = 0;
       }

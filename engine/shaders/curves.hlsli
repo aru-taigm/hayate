@@ -10,10 +10,7 @@
  * As in Cycles, a ray that starts on a curve does not see this curve at all: nothing is moved off the surface. */
 #ifndef HY_CURVES_HLSLI
 #define HY_CURVES_HLSLI
-static uint2 g_self = uint2(ST_NONE, 0);      // instance and curve the ray starts on
 static uint2 g_last = uint2(ST_NONE, 0);      // of a shadow ray: instance and segment that has dimmed it last. A segment counts once, also if several of its boxes report a hit
-void self_load(uint slot) { RWStructuredBuffer<uint2> b = ResourceDescriptorHeap[U_SELF]; g_self = b[slot]; }
-void self_store(uint slot, uint inst) { RWStructuredBuffer<uint2> b = ResourceDescriptorHeap[U_SELF]; b[slot] = mesh_kind() ? uint2(inst, g_vi.y) : uint2(ST_NONE, 0); }      // after load_tri()
 
 float4 hair_key_at(uint base, uint i) { return asfloat(GEO.Load4(base + i * 16u)); }
 float4 hair_key(uint i) {
@@ -160,7 +157,8 @@ void hair_ctx(inout ShadeCtx c, float t, float3 D) {      // c.P: on the ray
 }
 // For the shadow of a curve Cycles looks at the material once per key, from the side: shader_setup_from_curve()
 void hair_ctx_key(inout ShadeCtx c, float u) {
-  float4 k[4]; hair_keys(k); c.bary = float2(u, 0.0f); c.curve_v = 0.0f; c.P = hy_transform_point(c.o2w, cr_eval(k, u).xyz); c.dPdu = hy_transform_dir(c.o2w, cr_deriv(k, u).xyz);
+  float4 k[4]; hair_keys(k); c.bary = float2(u, 0.0f); c.curve_v = 0.0f; const bool straight = (g_mesh.kind & 15u) == HY_KIND_LINEAR;
+  c.P = hy_transform_point(c.o2w, (straight ? lerp(k[1], k[2], u) : cr_eval(k, u)).xyz); c.dPdu = hy_transform_dir(c.o2w, (straight ? k[2] - k[1] : cr_deriv(k, u)).xyz);
   const float3 w = normalize(cross(float3(0, 1, 0), c.dPdu)); c.I = c.N = c.Ng = w; c.dPdv = cross(c.dPdu, w); c.ray_length = 0.0f; c.dP = c.dI = 0.0f; c.dPdx = c.dPdy = 0.0f;
   c.curve_radius = lerp(k[1].w, k[2].w, u); c.curve_thickness = 2.0f * c.curve_radius * length(hy_transform_dir(c.o2w, 0.57735027f)); c.curve_normal = hair_normal(u);
 }

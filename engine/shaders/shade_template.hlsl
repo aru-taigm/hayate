@@ -47,18 +47,30 @@ float3 smooth_offset(ShadeCtx c, float3 Ng) {   // shadow_ray_smooth_surface_off
   }
   return n * h;
 }
-float3 shadow_origin(ShadeCtx c, float3 L) {   // shadow_ray_offset()
+// integrate_surface_ray_offset(): where rounding could take the ray past the edge of its own triangle, to a neighbour, Cycles starts it 256 to 512 steps of a float off the surface: 8 to 16 mm a kilometre from the origin
+float3 ray_start(ShadeCtx c, float3 P, float3 D) {
+#if HY_HAIR
+  if (mesh_kind()) return P;
+#endif
+  const float3 O = hy_transform_point(c.w2o, P), d = hy_transform_dir(c.w2o, D); float3 a, b, e; tri_verts(g_mesh.pos, a, b, e);
+  precise float3 v0 = a - O, v1 = b - O, v2 = e - O, e0 = v2 - v0, e1 = v0 - v1, e2 = v1 - v2;
+  precise float U = dot(cross(v2 + v0, e0), d), V = dot(cross(v0 + v1, e1), d), W = dot(cross(v1 + v2, e2), d), eps = 1.1920929e-7f * abs(U + V + W);
+  if (min(U, min(V, W)) >= eps || max(U, max(V, W)) <= -eps) return P;
+  const int3 n = int3(256.0f * c.Ng); const float3 q = asfloat(asint(P) + select(P < 0.0f, -n, n));
+  return select(abs(P) < 1.0f / 32.0f, P + c.Ng / 65536.0f, q);
+}
+float3 shadow_origin(ShadeCtx c, float3 L, out bool sees_self) {   // shadow_ray_offset()
+  sees_self = false;
 #if HY_HAIR
   if (mesh_kind()) return c.P;
 #endif
-  float3 P = c.P; float cut = HY_TERMINATOR_OFFSET; bool self = false;
+  float3 P = c.P; const float cut = HY_TERMINATOR_OFFSET;
   float NL = dot(c.N, L); bool tr = NL < 0.0f; NL = abs(NL); float3 Ng = tr ? -c.Ng : c.Ng; float NgL = dot(Ng, L);
   if (cut > 0.0f && !tri_flat(g_prim)) {   // only for smooth faces: a flat one never blocks its own rays
     float am = NL < cut ? clamp(2.0f - (NgL + NL) / cut, 0.0f, 1.0f) : clamp(1.0f - NgL / cut, 0.0f, 1.0f);
-    if (am > 0.0f) { P += smooth_offset(c, Ng) * am; self = !(NgL > 0.0f); }
+    if (am > 0.0f) { P += smooth_offset(c, Ng) * am; sees_self = !(NgL > 0.0f); }      // behind the horizon of the face the ray is meant to end at this triangle
   }
-  // self: the ray is meant to hit this surface, so start on its far side
-  return ray_offset(P, self ? Ng : (dot(c.Ng, L) < 0.0f ? -c.Ng : c.Ng));
+  return sees_self ? P : ray_start(c, P, L);
 }
 void aov_hit(uint slot, ShadeCtx c) {   // position and object of the first visible surface, majority vote over the samples
   RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; AovRec a = aov[slot];
@@ -93,9 +105,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   g_ray_O = r0.xyz;
 #endif
   ShadeCtx c; fill_ctx(c, h.inst, h.prim, float2(h.u, h.v), h.t, r1.xyz, p.dP, p.dD);
-#if HY_HAIR
   self_store(slot, h.inst);
-#endif
   uint2 bn = tri_binding(h.prim);
 #if HY_SHARED
   bind_material(bn); bind_params(bn.x);
@@ -233,14 +243,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (at > 0.0f && isfinite(at)) {
       float ps = as_ / at; bool sun = ul.z < ps; float3 L = sun ? Ls / ps : Le / (1.0f - ps), D = sun ? Ds : De;
 #if HY_LAMPS
-      float pa = al / at; bool lamp = ul.z >= 1.0f - pa;
+      float pa = al / at; bool lamp = ul.z >= 1.0f - pa || !(sun || ae > 0.0f);      // rounding can leave a gap between the two
       if (!sun) L = Le / (ae / at); if (lamp) { L = Ll / pa; D = Dl; }
 #endif
       // weak contributions are dropped at random, without bias
       float keep = F.light_threshold_inv > 0.0f ? min(max3(L) * F.light_threshold_inv, 1.0f) : 1.0f;
       if (keep >= 1.0f || rng1(DIM_LIGHT_TERM) < keep) {
         RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr;
-        sr.P = shadow_origin(c, D); sr.tmin = 0.0f; sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce;
+        bool sees; sr.P = shadow_origin(c, D, sees); sr.tmin = asfloat(sees ? SEES_SELF : 0u); sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce;
 #if HY_LAMPS
         float tmax = HY_FLT_MAX; if (lamp && tl < HY_FLT_MAX) { float3 v = Pl - sr.P; tmax = length(v); sr.D = v / tmax; }
         sr.tbounce |= c.bounce << 16; sr.pad = asuint(tmax);
@@ -294,7 +304,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (label & HY_LABEL_SINGULAR) fl |= PF_SINGULAR | PF_MIS_SKIP;
     p.mis_pdf = pdf; p.min_pdf = min(p.min_pdf, pdf);
     wi = normalize(wi);
-    ray[slot * 2] = float4(ray_offset(c.P, dot(c.Ng, wi) < 0.0f ? -c.Ng : c.Ng), 0.0f); ray[slot * 2 + 1] = float4(wi, tag);
+    ray[slot * 2] = float4(ray_start(c, c.P, wi), 0.0f); ray[slot * 2 + 1] = float4(wi, tag);
     p.dP = c.dP; p.dD = max(p.dD, F.widen_scale * sqrt(rough));
   }
   p.b0 = b | (db << 8) | (gb << 16) | (tb << 24); p.b1 = trb | (vis << 8) | (fl << 16);
@@ -340,7 +350,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float a = 0.0f; [loop] for (uint e = 0; e < 2; e++) { hair_ctx_key(c, float(e)); a += saturate(avg3(material_transparency(c))) * (e ? h.u : 1.0f - h.u); } sr.L *= a;
   } else
 #endif
-  sr.L *= material_transparency(c); sr.tmin = next_t(h.t);
+  sr.L *= material_transparency(c); sr.tmin = asfloat(asuint(next_t(h.t)) | (asuint(sr.tmin) & SEES_SELF));
 #if HY_LAMPS
   sr.tbounce |= depth << 16;
 #endif

@@ -49,6 +49,7 @@ float spline(int k, float a)
 }
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation)
 {
+  extension &= 3u;
   float2 p = uv * float2(24.0f, 16.0f);
   float4 r;
   if (interpolation == 0u) {

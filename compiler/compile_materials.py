@@ -106,7 +106,7 @@ class Mat:
             if (c, d) in self.src:
                 raise Unsupported(f'{name}/{c}: several links into {d}')
             self.src[c, d] = (a, b)
-        self.memo, self.mode = {}, 'surface'
+        self.memo, self.mode, self.alphas, self.within, self.merged, self.kinds = {}, 'surface', {}, None, {}, {}
         self.grids = opt.get('grids', {}).get(name, ())          # attributes that are grids of a volume
         if self.grids:                                           # a node of its own for every reader, see linear()
             for i, (k, (a, b)) in enumerate(list(self.src.items())):
@@ -117,6 +117,53 @@ class Mat:
 
     def bad(self, n, why):
         raise Unsupported(f'material "{self.name}", node "{n["name"]}" ({n["type"]}): {why}')
+
+    def alpha_read(self, n):
+        """Is the Alpha output of a picture connected to something that reaches the output? Only then Cycles divides the colour by the alpha of the picture
+        (ImageTextureNode::compile). It first cuts off what a mix with a fixed factor never shows, and merges equal nodes, so an equal node counts too. Samples of
+        a bump height come from a copy of the nodes in front of the height, where only links among them count (self.within, see n_BUMP)."""
+        if self.within not in self.alphas:
+            seen, todo = set(), [self.within] if self.within else [x['name'] for x in self.nodes.values() if x['type'] == 'OUTPUT_MATERIAL']; into, found = {}, set()
+            for (c, d), (a, b) in self.src.items(): into.setdefault(c, []).append((d, a, b))
+            while todo:
+                k = todo.pop()
+                if k in seen: continue
+                seen.add(k); off = self.unseen(self.nodes[k])
+                for d, a, b in into.get(k, ()):
+                    if d in off: continue
+                    todo.append(a)
+                    if self.nodes[a]['type'] == 'TEX_IMAGE' and b == 'Alpha': found.add(self.same(a))
+            self.alphas[self.within] = found
+        return self.same(n['name']) in self.alphas[self.within]
+
+    def unseen(self, n):
+        """Inputs of a mix that never show because its factor is not linked and 0 or 1 (ConstantFolder::fold_mix and MixClosureNode::constant_fold in Cycles)."""
+        t, p = n['type'], n['props']; kind = p.get('blend_type', 'MIX')
+        if t == 'MIX_SHADER': f, a, b, kind = 'Fac', 'Shader', 'Shader_001', 'MIX'
+        elif t == 'MIX_RGB': f, a, b = 'Fac', 'Color1', 'Color2'
+        elif t == 'MIX':
+            q = {'FLOAT': 'Float', 'VECTOR': 'Vector', 'RGBA': 'Color'}.get(p['data_type'])
+            if q is None or q == 'Vector' and p.get('factor_mode', 'UNIFORM') != 'UNIFORM': return ()
+            f, a, b = 'Factor_Float', 'A_' + q, 'B_' + q
+            if q != 'Color': kind = 'MIX'
+        else: return ()
+        if self.linked(n, f): return ()
+        v = n['ins'][f]
+        if t != 'MIX' or p.get('clamp_factor', True): v = min(max(v, 0.0), 1.0)
+        if v == 0.0 and kind not in ('LIGHTEN', 'DODGE', 'BURN'): return (b,)
+        return (a,) if v == 1.0 and kind == 'MIX' else ()
+
+    def same(self, k):
+        """A number that is the same for nodes that Cycles merges: equal settings, and inputs that are equal or come from the same output of nodes that are merged."""
+        todo = [k]
+        while todo:
+            k = todo[-1]; n = self.nodes[k]; more = [self.src[k, i][0] for i in n['in_types'] if (k, i) in self.src and self.src[k, i][0] not in self.merged]
+            if more and k not in self.merged: todo += more; continue
+            todo.pop()
+            if k in self.merged: continue
+            I = [(i, (self.merged[self.src[k, i][0]], self.src[k, i][1]) if (k, i) in self.src else repr(n['ins'].get(i))) for i in sorted(n['in_types'])]
+            self.merged[k] = self.kinds.setdefault(repr((I, sorted((a, repr(b)) for a, b in n.items() if a not in ('name', 'mute', 'ins', 'in_types', 'out_types')))), len(self.kinds))
+        return self.merged[k]
 
     # ---- helpers -------------------------------------------------------------------------
     def c(self, v): return self.ir.const(v)
@@ -227,6 +274,13 @@ class Mat:
             return self.conv((self.c(v[:3]), 'c' if len(v) == 4 else 'v'), want)
         return self.conv((self.c(float(v)), 'f'), want)
 
+    def copied(self, n, s, want, var, copy):
+        """An input as Cycles computes it for a bump sample: from a copy of the nodes in front of it, see alpha_read()."""
+        old = self.within; l = self.src.get((n['name'], s))
+        if copy and l: self.within = l[0]
+        try: return self.inp(n, s, want, var)
+        finally: self.within = old
+
     def normal(self, n, s, var):
         return self.inp(n, s, 'v', var) if self.linked(n, s) else self.N()
 
@@ -265,7 +319,7 @@ class Mat:
 
     # ---- evaluation -------------------------------------------------------------------------
     def ev(self, name, sock, var=None):
-        k = (name, sock, var, self.mode)
+        k = (name, sock, var, self.mode, self.within)
         r = self.memo.get(k)
         if r is None:
             self.memo[k] = 'busy'
@@ -653,6 +707,7 @@ class Mat:
         if it is None: self.bad(n, f'interpolation {p["interpolation"]}')
         if ex is None: self.bad(n, f'extension {p["extension"]}')
         self.slot(self.images, i)
+        if self.alpha_read(n): ex |= 4
         lk = self.linked(n, 'Vector')
         if p['projection'] == 'FLAT':
             if lk:
@@ -710,7 +765,7 @@ class Mat:
         fw = self.inp(n, 'Filter Width', 'f', None) if 'Filter Width' in n['ins'] or self.linked(n, 'Filter Width') else self.c(.1)
         if fw.v is None: self.bad(n, 'Filter Width must be constant')
         w = float(fw.v)
-        h = [self.inp(n, 'Height', 'f', v) for v in (None, (0, w), (1, w))]
+        h = [self.copied(n, 'Height', 'f', v, v is not None) for v in (None, (0, w), (1, w))]
         st, d = self.inp(n, 'Strength', 'f', None), self.inp(n, 'Distance', 'f', None)
         if h[0] is h[1] is h[2] or self.isv(st, 0) or self.isv(d, 0): return N, 'v'
         return self.mk('v', 'hy_bump(c, {0}, {1}, {2}, {3}, {4}, {5}, %s, %s)' % (fnum(w), str(bool(p['invert'])).lower()), *h, N, d, st, cost=45, reads=('N', 'Ng')), 'v'
@@ -867,7 +922,7 @@ class Mat:
         saved = self.ir, self.memo, self.mode
         self.ir, self.memo, self.mode = IR(), {}, 'surface'
         w = .1
-        h = [self.mk('f', 'dot({0}, {1})', self.inp(o, 'Displacement', 'v', v), self.N(), cost=3) for v in (None, (0, w), (1, w))]
+        h = [self.mk('f', 'dot({0}, {1})', self.copied(o, 'Displacement', 'v', v, True), self.N(), cost=3) for v in (None, (0, w), (1, w))]
         r = self.mk('v', ('hy_bump_object(c, hy_ux, hy_uy, {0}, {1}, {2}, %s)' if method == 'BOTH' else 'hy_bump(c, {0}, {1}, {2}, c.N, 1.0f, 1.0f, %s, false)') % fnum(w), *h, cost=45, reads=('N', 'Ng'))
         body, cost = emit(self.ir, [Stmt('c.N = {0};', (r,))]), sum(x.cost for x in reach([r]) if x.v is None)
         self.ir, self.memo, self.mode = saved

@@ -143,7 +143,7 @@ void Renderer::init() {
   if (o.cache_mb > 0) { // material cache; the number of buckets is odd so that any hash bit counts
     u64 nb = (u64(o.cache_mb) << 20) / 64; nb = (nb - 1) | 1; S.cb.cache_buckets = (u32)nb; G.zeroed = true; cache = G.buffer(nb * 64, L"material cache"); G.zeroed = false; G.uav_struct(U_CACHE, cache, 16); ub(U_MISSQ, missq, 4, n); ub(U_MISSN, missn, 4, S.mats.size() * 10 + 2); if (o.stats_mat) rb_missn = G.readback(S.mats.size() * 40, L"cache statistics"); matkey = G.buffer(S.mats.size() * 4, L"material keys", false); G.srv_struct(H_MATKEY, matkey, 4); }
   if (S.has_lamps) { lamps = G.buffer(u64(HY_MAX_LAMPS) * sizeof(LampRec), L"lamps", false); G.srv_struct(H_LAMPS, lamps, sizeof(LampRec)); }
-  if (S.has_hair) ub(U_SELF, selfb, 8, n);
+  ub(U_SELF, selfb, 8, n);
   if (S.has_sss) { ub(U_SSS, sss, sizeof(SssRec), n); ub(U_WALKQ, walkq, 4, n); }
   // output layers
   u64 px = np; auto layer = [&](const char *nm, const char *f, int ch, u32 bpp, const char *ff) { Layer l; l.name = nm; l.off = out_size; l.bpp = bpp; l.channels = ch; l.format = ff; out_size += (px * bpp + 15) & ~15ull; layers.push_back(l); (void)f; };

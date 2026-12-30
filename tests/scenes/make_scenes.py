@@ -730,6 +730,33 @@ def foliage(at=(0, 0), limit=32):
 def tree_far():
     """Foliage 600 m from the origin: rays must not step over leaves that lie close to the one they start on."""
     return foliage(at=(534, 297))
+def leaf_pairs():
+    """Leaves in pairs, .1 to 1 mm apart, a kilometre from the origin: light must not get in between without passing the outer one."""
+    r = foliage(at=(890, 640)); me = bpy.data.meshes['foliage']; n = len(me.vertices); V = np.empty(n*3, 'f'); me.vertices.foreach_get('co', V); V = V.reshape(-1, 3); N = np.empty(n*3, 'f'); me.vertices.foreach_get('normal', N); F = [tuple(p.vertices) for p in me.polygons]
+    U = np.empty(len(me.loops)*2, 'f'); me.uv_layers[0].uv.foreach_get('vector', U); gap = np.repeat(np.random.default_rng(4).uniform(.0001, .001, n//9), 9)[:, None]; two = bpy.data.meshes.new('pairs')
+    two.from_pydata(np.concatenate([V, V-N.reshape(-1, 3)*gap]).tolist(), [], F+[tuple(i+n for i in f) for f in F]); two.uv_layers.new(name='UVMap').uv.foreach_set('vector', np.concatenate([U, U])); shade(two, True); two.materials.append(me.materials[0]); bpy.data.objects['foliage'].data = two; return r
+def picture_alpha():
+    """Pictures with an alpha of their own, in files of 8 and 16 bits. Cycles divides the colour by the alpha only where the Alpha output is used too: alone, connected to nothing that counts, as a mask, on a second equal node, projected as a box, as a mask next to a bump of the colour, on a second node that is equal up to the nodes in front of it, or only where a mix never shows it."""
+    import OpenImageIO as oiio
+    s = reset(420, 200); cam(s, (0, -8, 3.2), (0, 0, 1.3), 29); g = M('ground'); obj(s, 'ground', prim('plane', size=40), mat=g.end(g.pbr(Base_Color=(.3, .3, .3, 1), Roughness=.9).outputs[0])); n = 64; Y, X = np.mgrid[0:n, 0:n]/(n-1.)
+    a = np.clip(1.3-2.4*np.hypot(X-.5, Y-.5)+.5*smooth_noise(n, 7), 0, 1); a[:, :8] = 0; a[:6] = .02; p = np.stack([.5+.4*smooth_noise(n, 5), .7-.4*Y, .3+.3*X, a], -1).astype('f'); I = []
+    for b in ('uint8', 'uint16'):
+        q = os.path.join(TEX, f'alpha_{b}.png'); o = oiio.ImageOutput.create(q); d = oiio.ImageSpec(n, n, 4, b); d.attribute('oiio:UnassociatedAlpha', 1); o.open(q, d); o.write_image(p); o.close(); im = bpy.data.images.load(q); im.alpha_mode = 'STRAIGHT'; I.append(im)
+    def tex(q, k, **o): t = q.n('TexImage', {'Vector': q.n('TexCoord').outputs['Generated' if o else 'UV']}, **o); t.image = I[k]; return t
+    def alone(q, k): return tex(q, k).outputs[0]
+    def dangling(q, k): t = tex(q, k); q.n('Math', {0: t.outputs[1]}); return t.outputs[0]
+    def mask(q, k): t = tex(q, k); return q.n('MixRGB', {0: t.outputs[1], 1: (.05, .1, .4, 1), 2: t.outputs[0]}).outputs[0]
+    def twice(q, k): c = q.n('TexCoord').outputs['UV']; t, u = (q.n('TexImage', {'Vector': c}) for _ in 'ab'); t.image = u.image = I[k]; return q.n('MixRGB', {0: u.outputs[1], 1: (.05, .1, .4, 1), 2: t.outputs[0]}).outputs[0]
+    def box(q, k): return tex(q, k, projection='BOX', projection_blend=.3).outputs[0]
+    def bumped(q, k): t = tex(q, k); q.up = q.n('Bump', {'Height': t.outputs[0], 'Distance': .1}).outputs[0]; return q.n('MixRGB', {0: t.outputs[1], 1: (.4, .4, .4, 1), 2: (.6, .5, .3, 1)}).outputs[0]
+    def mapped(q, k):
+        t, u = (q.n('TexImage', {'Vector': q.n('Mapping', {'Vector': q.n('TexCoord').outputs['UV'], 'Scale': (.8, .9, 1)}).outputs[0]}) for _ in 'ab'); t.image = u.image = I[k]
+        return q.n('MixRGB', {0: u.outputs[1], 1: (.05, .1, .4, 1), 2: t.outputs[0]}).outputs[0]
+    def unseen(q, k): t = tex(q, k); return q.n('MixRGB', {0: 0., 1: t.outputs[0], 2: t.outputs[1]}).outputs[0]
+    for k in range(2):
+        for i, h in enumerate((alone, dangling, mask, twice, mapped, unseen, box, bumped)):
+            q = M(f'{h.__name__}{k}'); q.up = None; c = h(q, k); d = q.n('BsdfDiffuse', {'Color': c, **({'Normal': q.up} if q.up else {})}); obj(s, q.m.name, prim('cube' if h is box else 'plane', size=1.1), (i*1.25-4.4, .5-k, .75+1.5*(1-k)), (1.2, 0, 0), mat=q.end(d.outputs[0]))
+    return [1]
 def tree_limit():
     """Paths through more transparent surfaces than allowed."""
     return foliage(limit=8)
@@ -753,7 +780,7 @@ def glow_panels():
     for i in range(4): obj(s, f'small{i}', me, (i*2.6-3.9, -1.8, .3), (.9, 0, .5*i), (.5, .5, .5), mat=m)
     obj(s, 'front', prim('plane', size=1.6), (-5, 1, 2), (0, 1.2, 0), mat=glow('front', 1.5, 'FRONT')); obj(s, 'weak', prim('plane', size=3.), (5, 1, 2), (0, -1.2, 0), mat=glow('weak', .3)); return [1]
 OPEN_ENDS = ('hair_thick', 'hair_plain_thick')      # on the CPU, Cycles shows the inside of a cut thick strand; on the GPU it does not, and neither does Hayate
-S = dict(glow_sea=glow_sea, glow_panels=glow_panels, tree_far=tree_far, tree_limit=tree_limit, sky_bright=sky_bright, sky_large=sky_large, sky_rays=sky_rays, pointiness=pointiness, pointiness_moves=pointiness_moves, covers=covers, collections=collections, no_uv=no_uv, sequences=sequences, animated=animated, simplify=simplify, hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+S = dict(glow_sea=glow_sea, glow_panels=glow_panels, tree_far=tree_far, leaf_pairs=leaf_pairs, picture_alpha=picture_alpha, tree_limit=tree_limit, sky_bright=sky_bright, sky_large=sky_large, sky_rays=sky_rays, pointiness=pointiness, pointiness_moves=pointiness_moves, covers=covers, collections=collections, no_uv=no_uv, sequences=sequences, animated=animated, simplify=simplify, hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

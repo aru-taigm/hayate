@@ -34,27 +34,31 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_VOLUME
   mask &= ~VOLUME_MASK;
 #endif
-  RayQuery<RAY_FLAG_NONE> rq; rq.TraceRayInline(as, 0, mask, d); uint m;
-#if HY_HAIR
-  self_load(slot);
-#endif
+  RayQuery<RAY_FLAG_NONE> rq; uint m; self_load(slot);
 #if HY_MOTION || HY_HAIR
   HitRec mv = (HitRec)0;
 #endif
 #if HY_MOTION
   { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; motion_time(slot, pr[slot].sample - 1); }
 #endif
+  // The ray does not see the triangle it starts on. Opaque ones are not reported before they count as a hit: then once more, from behind it
+  [loop] for (uint go = 0; go < 2; go++) {
+  rq.TraceRayInline(as, 0, mask, d);
   while (rq.Proceed()) {
 #if HY_HAIR
     if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE && rq.CandidateInstanceContributionToHitGroupIndex() == HIT_BOXES) {
-      HitRec g; if (hair_classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateObjectRayOrigin(), rq.CandidateObjectRayDirection(), r0.w, rq.CommittedRayT(), false, g, m) != 0) { mv = g; rq.CommitProceduralPrimitiveHit(g.t); }
+      HitRec g; if (hair_classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateObjectRayOrigin(), rq.CandidateObjectRayDirection(), d.TMin, rq.CommittedRayT(), false, g, m) != 0) { mv = g; rq.CommitProceduralPrimitiveHit(g.t); }
       continue;
     }
 #endif
 #if HY_MOTION
-    if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { HitRec g, no = (HitRec)0; uint nm = 0; if (motion_trace(rq.CandidateInstanceID(), r0.xyz, r1.xyz, r0.w, rq.CommittedRayT(), false, g, no, nm)) { mv = g; rq.CommitProceduralPrimitiveHit(g.t); } continue; }
+    if (rq.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { HitRec g, no = (HitRec)0; uint nm = 0; if (motion_trace(rq.CandidateInstanceID(), r0.xyz, r1.xyz, d.TMin, rq.CommittedRayT(), false, g, no, nm)) { mv = g; rq.CommitProceduralPrimitiveHit(g.t); } continue; }
 #endif
+    if (is_self(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex())) continue;
     if (classify(rq.CandidateInstanceID(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleRayT(), r1.xyz, false, m) != 0) rq.CommitNonOpaqueTriangleHit();
+  }
+  if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT || !is_self(rq.CommittedInstanceID(), rq.CommittedPrimitiveIndex())) break;
+  d.TMin = next_t(rq.CommittedRayT());
   }
   uint k = F.nmat, direct = 0;
 #if HY_LAMPS && !HY_VOLUME

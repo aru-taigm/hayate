@@ -53,7 +53,7 @@ void vx_moving(uint inst, uint mesh, float3 O, float3 D, float tmin, float tmax)
   RayDesc r; r.Origin = hy_transform_point(w2o, O); r.Direction = hy_transform_dir(w2o, D); r.TMin = tmin; r.TMax = tmax; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND];
   RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q; q.TraceRayInline(motion_tlas(mesh), 0, 0xff, r);
   while (q.Proceed()) {
-    const uint prim = q.CandidatePrimitiveIndex(), slot = tri_slot(prim); if (!(mat_flags(bb[g_mesh.bind + slot].x) & MF_VOLUME)) continue;
+    const uint prim = q.CandidatePrimitiveIndex(), slot = tri_slot(prim); if (is_self(inst, prim) || !(mat_flags(bb[g_mesh.bind + slot].x) & MF_VOLUME)) continue;
     float t; bool front;
     if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
       float2 uv; if (!motion_candidate(mesh, prim, r.Origin, r.Direction, tmin, tmax, t, uv)) continue;
@@ -77,7 +77,7 @@ float vx_find(float3 O, float3 D, float tmin, float tmax, uint vis) {
 #endif
     if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
     const uint inst = q.CandidateInstanceID(); const float t = q.CandidateTriangleRayT();
-    if (!(~ib[inst].hidden & vis)) continue;
+    if (!(~ib[inst].hidden & vis) || is_self(inst, q.CandidatePrimitiveIndex())) continue;
     g_mesh = mb[ib[inst].mesh]; const uint slot = tri_slot(q.CandidatePrimitiveIndex());
     if (!(mat_flags(bb[g_mesh.bind + slot].x) & MF_VOLUME)) continue;
     vx_add(inst, slot, t, q.CandidateTriangleFrontFace());
@@ -197,7 +197,7 @@ float3 vol_track(VStack s, VRay r, float3 O, float3 D, float t0, float t1) {
     for (uint j = 0; j < 4096u && left < c.b * (c.t1 - t); j++) {
       t += left / c.b; left = vt_step(); const HyCoef v = vol_vary(r, O + D * t); T *= max(1.0f - (v.sigma_t - c.c) / c.b, 0.0f);
     }
-    left -= max(c.b * (c.t1 - t), 0.0f); t = c.t1;
+    left -= max(c.b * (c.t1 - t), 0.0f); if (left < 0.0f) left = vt_step(); t = c.t1;      // below 0 only when the loop above ran out of steps
     const float m = max3(abs(T)); if (m < 1e-3f) { if (!(m > 0.0f) || vt_rand() < 0.5f) return 0.0f; T *= 2.0f; }
   }
   return T;
