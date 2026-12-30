@@ -14,8 +14,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_VOLUME
   for (uint m = 0; m < F.slots_per_pixel; m++) { A += film[(F.nslots + first + m) * 2]; B += film[(F.nslots + first + m) * 2 + 1]; }
 #endif
-  float n = A.w + B.w;
-  o.Store2(off0.x + i * 8, h4(float4((A.rgb + B.rgb) / max(n, 1.0f), 1.0f)));
+  float n = A.w + B.w, alpha = 1.0f;
+#if HY_ALPHA
+  { RWStructuredBuffer<float> al = ResourceDescriptorHeap[U_ALPHA]; float t = 0.0f; for (uint z = 0; z < F.slots_per_pixel; z++) t += al[first + z]; alpha = saturate(1.0f - t / max(n, 1.0f)); }
+#endif
+  o.Store2(off0.x + i * 8, h4(float4((A.rgb + B.rgb) / max(n, 1.0f), alpha)));
   if (!(F.flags & FF_AOV)) return;
   o.Store2(off0.y + i * 8, h4(float4(A.rgb / max(A.w, 1.0f), 1.0f))); o.Store2(off0.z + i * 8, h4(float4((B.w > 0 ? B.rgb / max(B.w, 1.0f) : A.rgb / max(A.w, 1.0f)), 1.0f)));
   RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; AovRec a = aov[first]; float3 al = a.albedo, no = a.normal;

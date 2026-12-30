@@ -20,6 +20,7 @@ assert INST.itemsize == 136
 
 class Unsupported(RuntimeError): pass
 VISIBLE = dict(visible_camera=1, visible_transmission=2, visible_diffuse=4, visible_glossy=8, visible_volume_scatter=16, visible_shadow=96)      # HY_VIS_*
+HOLDOUT = 256      # INST_HOLDOUT, in the same number
 class LateDynamic(RuntimeError): pass
 class Stale(RuntimeError): pass
 
@@ -518,7 +519,6 @@ class Exporter:
         def walk(lc):
             nonlocal n
             if lc.exclude: return
-            if lc.holdout or lc.indirect_only: raise Unsupported(f'collection {lc.name}: holdout / indirect only')
             if lc.hide_viewport: lc.hide_viewport = False; n += 1
             if lc.collection.hide_viewport != lc.collection.hide_render: lc.collection.hide_viewport = lc.collection.hide_render; n += 1
             for c in lc.children: walk(c)
@@ -561,8 +561,6 @@ class Exporter:
         o.nobj = len(s.objects)
     def check_scene(o):
         s = o.s; bad = []
-        if s.render.film_transparent: bad.append('Film > Transparent')
-        if s.cycles.film_transparent_glass: bad.append('transparent glass')
         if s.cycles.rolling_shutter_type != 'NONE': bad.append('rolling shutter')
         if s.cycles.use_fast_gi: bad.append('fast GI')
         if s.render.motion_blur_position != 'CENTER': bad.append('shutter position '+s.render.motion_blur_position)
@@ -657,20 +655,25 @@ class Exporter:
         o.mat_i[k] = o.mat_i[m.as_pointer()] = len(o.mats); o.mats.append(d); o.trees.append(t); d['_needs'] = needs(t.tree, m.name); d['_moves'] = moves(t, animated(m.node_tree)) if d.get('displacement', 'BUMP') != 'BUMP' else None; return o.mat_i[k]
 
     # ------------------------------------------------ instances
-    def object_check(o, ob):
+    def object_check(o, ob, parent=None):
         n = ob.name
-        if ob.is_holdout or ob.is_shadow_catcher: raise Unsupported(f'object {n}: holdout / shadow catcher')
+        if ob.is_shadow_catcher or parent and parent.is_shadow_catcher: raise Unsupported(f'object {n}: shadow catcher')
         ll = ob.light_linking
         if ll.receiver_collection or ll.blocker_collection: raise Unsupported(f'object {n}: light linking')
         q = (round(ob.shadow_terminator_geometry_offset, 6), round(ob.shadow_terminator_shading_offset, 6))
         if o.term is None: o.term = q
         elif q != o.term: raise Unsupported(f'object {n}: shadow terminator offsets differ between objects ({q} and {o.term})')
-    def ray_hidden(o, ob):
-        """HY_VIS_* bits of the rays that do not see the object."""
-        return sum(b for v, b in VISIBLE.items() if not getattr(ob, v))
+    def ray_hidden(o, ob, parent=None):
+        """HY_VIS_* bits of the rays that do not see the object, and HOLDOUT. An instance takes the latter, and what its collection says, from the object that makes it."""
+        q = parent or ob; vl = bpy.context.view_layer; h = 0
+        for x in (ob, parent) if parent else (ob,): h |= sum(b for v, b in VISIBLE.items() if not getattr(x, v))
+        return h | (HOLDOUT if q.is_holdout or q.original.holdout_get(view_layer=vl) else 1 if q.original.indirect_only_get(view_layer=vl) else 0)
+    def cuts_out(o):
+        """Can something in the scene cut a hole into the picture?"""
+        return any(n['type'] == 'HOLDOUT' for m in o.mats for n in m['tree']['nodes']) or any(x.type != 'LIGHT' and (o.ray_hidden(x) & HOLDOUT or x.animation_data and any(c.data_path == 'is_holdout' for c in action_curves(x.animation_data))) for x in bpy.data.objects)
     def object_state(o):
         """What decides which objects are drawn and with which data; equal state = same instance list, only transforms and colours differ."""
-        S = o.s.objects; n = len(S); h = np.empty(n, bool); u = np.empty(n, 'i4'); S.foreach_get('hide_render', h); vis = np.empty((len(VISIBLE), n), bool); [S.foreach_get(v, vis[j]) for j, v in enumerate(VISIBLE)]; S.foreach_get('session_uid', u); D_ = o.dg.objects; v = tuple([x.original.session_uid for x in D_])          # evaluated copies have no session_uid of their own
+        S = o.s.objects; n = len(S); h = np.empty(n, bool); u = np.empty(n, 'i4'); S.foreach_get('hide_render', h); vis = np.empty((len(VISIBLE)+1, n), bool); [S.foreach_get(v, vis[j]) for j, v in enumerate((*VISIBLE, 'is_holdout'))]; S.foreach_get('session_uid', u); D_ = o.dg.objects; v = tuple([x.original.session_uid for x in D_])          # evaluated copies have no session_uid of their own
         e = np.empty(len(D_), bool); D_.foreach_get('hide_render', e); return (h.tobytes(), u.tobytes(), v, e.tobytes(), tuple([x.data.session_uid if x.data else 0 for x in S]), tuple([c.hide_render for c in bpy.data.collections]), tuple([(sl.material.session_uid if sl.material else 0) for x in sorted(o.objmat, key=lambda x: x.session_uid) for sl in x.material_slots]), vis.tobytes())
     def scan_fast(o, st):
         """The same without a python loop over all instances. Only when nothing but transforms and colours can differ from the last full scan."""
@@ -708,9 +711,9 @@ class Exporter:
                 if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); return
                 if ty not in ('MESH', 'META', 'VOLUME', 'CURVES', 'POINTCLOUD'):
                     raise Unsupported(f'object {nm}: type {ty}')
-                if k not in o.checked: o.object_check(ob); o.checked.add(k)
+                if k not in o.checked: o.object_check(ob, i.parent if inst else None); o.checked.add(k)
                 g, own = o.geometry_key(ob, inst, i, frame_seen) if not hair else (('hair', ob.original.session_uid, *o.object_mats(ob, inst)), True)
-                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system and i.persistent_id[0] < len(i.particle_system.particles) else 0, o.ray_hidden(ob) | (o.ray_hidden(i.parent) if inst else 0)); cache[k] = c
+                h = i.random_id & 0xFFFFFFFF if inst else object_random(nm); c = (g, uint_to_float(h), own, ob.pass_index, i.persistent_id[0] if inst and i.particle_system and i.persistent_id[0] < len(i.particle_system.particles) else 0, o.ray_hidden(ob, i.parent if inst else None)); cache[k] = c
             g = c[0]
             if g not in live: live[g] = o.live(g, ob); first[g] = (ob.original, c[2])
             elif c[2]: dupli = True                                      # several objects with re-created data: no fast scan
@@ -1061,10 +1064,13 @@ class Exporter:
         tmp and tmp.to_mesh_clear()
     def render_dict(o):
         s = o.s; r = s.render; c = s.cycles; k = r.resolution_percentage/100
-        return dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, light_tree=bool(c.use_light_tree), filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
+        ren = dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, light_tree=bool(c.use_light_tree), filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
+        ren['ray_visibility'] = any(o.ray_hidden(x) & ~HOLDOUT for x in bpy.data.objects if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.alpha = clear or o.cuts_out()
+        if o.alpha: ren.update(alpha=True, clear=clear, clear_glass=c.film_transparent_roughness**4 if clear and c.film_transparent_glass else -1)      # the picture has an alpha channel; the background is left out of it; glass up to this roughness (alpha squared) too
+        return ren
     def write_scene_json(o):
-        ren = o.render_dict(); ren['ray_visibility'] = any(o.ray_hidden(x) for x in bpy.data.objects if x.type != 'LIGHT')
+        ren = o.render_dict()
         J = dict(version=VERSION, render=ren, images=o.images.list, materials=o.mats_out or [{k: v for k, v in m.items() if k[0] != '_'} for m in o.mats], meshes=[dict(name=m.name, nverts=m.nv, ntris=m.nt, dynamic=bool(m.dynamic), bounds=m.bounds, materials=m.materials, streams=m.streams, **(dict(texspace=m.texspace) if m.texspace else {}), **(dict(kind=m.kind, quads=m.quads) if m.kind else {}), **(dict(move=m.mode) if m.disp else {}), **(dict(grids=m.grids) if m.grids else {})) for m in o.meshes], world=o.world, lamps=o.has_lamps, **(dict(motion=True) if o.motion else {}), **(dict(instance_attrs=[':'.join(x) for x in o.inst_attrs]) if o.inst_attrs else {}), source=dict(blend=bpy.data.filepath, blender=bpy.app.version_string))
         p = os.path.join(o.out, 'scene.json'); json.dump(J, open(p+'.tmp', 'w', encoding='utf-8'), ensure_ascii=False, default=float); os.replace(p+'.tmp', p)
 
@@ -1281,6 +1287,7 @@ class Exporter:
         o.prev = dict(keys=keys, tfm=R['tfm'].copy()); o.prev_frame = f; full = R
         if o.culls: ok &= ~o.culled(o.s.camera.evaluated_get(o.dg), cam)
         R = R[ok]; t = o.tick('instances', t)
+        if not o.alpha and (R['pad'][:, 1] & HOLDOUT).any(): raise Unsupported(f'an object is a holdout at frame {f} but not at the start')
         late = [m for m in o.compare(live) if not m.dynamic]; t = time.perf_counter()
         lamps = o.lamp_records() if o.has_lamps else []
         if late: raise LateDynamic([m.name for m in late])

@@ -39,7 +39,7 @@ struct Scene {
   std::vector<Buffer> geo, blas_heaps; std::vector<Com<ID3D12Resource>> textures; Buffer img_info, env_cdf, bind, stream, matflag, mesh_buf, sobol, filter; Com<ID3D12Resource> env_tex, env_hor; std::vector<Com<ID3D12Resource>> sky_tex; Buffer skies; std::vector<MeshRec> mesh_rec;
   std::vector<std::string> grid_names; u32 ngridmesh = 0; std::unique_ptr<Grids> read_grids(const Json &x, const std::string &who, const std::function<const u8 *(u64, u64)> &at);
   u32 ninstattr = 0;   // Attribute nodes of the types object, instancer and view layer: values per instance
-  FrameCB cb{}; bool has_lamps = false, has_glow = false, has_semi = false, has_cut = false, need_noomm = false, rayvis = false, env_differ = false; std::string mat_dir; u64 mem_geo = 0, mem_tex = 0, mem_blas = 0, mem_omm = 0; u64 tris = 0, hairs = 0;
+  FrameCB cb{}; bool has_lamps = false, has_glow = false, has_semi = false, has_cut = false, need_noomm = false, rayvis = false, alpha = false, clear = false, env_differ = false; float clear_glass = -1; std::string mat_dir; u64 mem_geo = 0, mem_tex = 0, mem_blas = 0, mem_omm = 0; u64 tris = 0, hairs = 0;
   Buffer dyn_scratch, tlas_scratch, tlas, tlas_noomm, local_tlas, local_desc; u64 tlas_size = 0; u32 max_inst = 0; std::vector<u32> local_list; u64 local_rs = 0, local_ss = 0;
   std::vector<std::string> common_defs(bool frame = true); bool motion = false, has_sss = false, has_volume = false, has_vary = false; Buffer box_blas; std::vector<D3D12_RAYTRACING_INSTANCE_DESC> local_de; void build_motion(); const u32 *index_of(u32 mesh); bool has_hair = false; void hair_boxes(u32 mesh, const std::vector<const float *> &keys, float *o, float *bounds); void build_hair();
   explicit Scene(Options &op) : o(op) {}

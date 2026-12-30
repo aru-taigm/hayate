@@ -1024,6 +1024,8 @@ class Mat:
             body = []
             if t == 'BSDF_TRANSPARENT':
                 if what != 'emission': tr, body = self.gather(what, tr, i('Color', 'v'), w, 'hy_add_transparent(s, {0});')
+            elif t == 'HOLDOUT':
+                if what == 'surface': self.flags.add('holdout'); body = [Stmt('s.holdout += {0};', (self.splat(w),))]
             elif t == 'EMISSION':
                 e = self.mul(i('Color', 'v'), i('Strength', 'f'))
                 if what != 'transparency': em, body = self.gather(what, em, e, w, 's.emission += {0};')
@@ -1531,7 +1533,7 @@ def check_tables(decls, what):
 def compile_one(index, name, tree, opt):
     m = Mat(index, name, tree, opt)
     kind, subst = m.classify(m.closures('transparency'))
-    if kind == 'binary' and m.flags & HAIR_FLAGS: kind, subst = 'non_binary', {}      # the cutout shaders know no curve data
+    if kind == 'binary' and (m.flags & HAIR_FLAGS or name in opt.get('on_curves', ())): kind, subst = 'non_binary', {}      # the cutout shaders know no curves
     cut = None
     if kind == 'binary' and opt.get('no_cutout'): kind, subst = 'non_binary', {}     # reference for check/cutout_test.py
     if kind == 'binary':
@@ -1593,6 +1595,7 @@ def compile_one(index, name, tree, opt):
     if 'sheen' in m.flags: d.append('#define HY_SHEEN')
     if 'sss_bump' in m.flags or bump and 'sss' in m.flags: d.append('#define HY_SSS_BUMP')
     if 'aniso' in m.flags: d.append('#define HY_ANISOTROPIC')
+    if 'holdout' in m.flags: d.append('#define HY_HOLDOUT')
     if 'glass' in m.flags:
         d += ['#define HY_GLASS', '#define HY_CAUSTICS_REFRACTIVE %d' % opt.get('caustics_refractive', 1)]
         if m.glass: d.append('#define HY_GLASS_DECL ' + ' '.join(glass_decl(i, e) for i, e in enumerate(m.glass)))
@@ -1709,6 +1712,7 @@ def load(path):
                    bump_correction={m['name']: int(m.get('use_bump_map_correction', True)) for m in j['materials']})
         opt['displacement'] = {m['name']: m['displacement'] for m in j['materials'] if m.get('displacement', 'BUMP') != 'BUMP'}
         opt['displaced'] = {j['materials'][i]['name'] for x in j.get('meshes', []) if 'move' in x for i in x['materials']}      # on a mesh whose vertices move
+        opt['on_curves'] = {j['materials'][i]['name'] for x in j.get('meshes', []) if x.get('kind', 'points') != 'points' for i in x['materials']}
         opt['grids'] = {m['name']: m['grids'] for m in j['materials'] if m.get('grids')}; opt['grid_names'] = sorted(set().union(*opt['grids'].values()))      # materials of volumes that bring grids
         opt['grid_cubic'] = {m['name']: m.get('cycles', {}).get('volume_interpolation') == 'CUBIC' for m in j['materials']}
         if r.get('rgb_to_y'): opt['rgb_to_y'] = r['rgb_to_y']

@@ -99,7 +99,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   float prob = 1.0f; bool stop = (fl & PF_TERM_NEXT) != 0;
   if (part > 0) { prob = vr.prob; stop = prob < 0.0f; if (stop) prob = 1.0f; }      // one decision for all parts of a ray
   else {
-    if (((fl & PF_TRANSPARENT) ? trb : bounce) > 0) prob = min(sqrt(max3(abs(p.thr))), 1.0f);
+    prob = rr_prob(fl, (fl & PF_TRANSPARENT) ? trb : bounce, p.thr);
     if (!stop && prob < 1.0f && rng1(DIM_TERMINATE) >= prob) stop = true;
   }
   g_dim += DIM_VOL;
@@ -209,7 +209,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       const float3 ul = rng3(2); float3 Le_ = 0, Ls = 0, Ll = 0, De = 0, Ds = 0, Dl = 0, Pl = 0, Xl = X; float tl = HY_FLT_MAX; bool lamp_shadow = true; VStack sl = sel.s;
       float emis = F.env_mis; uint q8 = 255u; if (F.light_flags & 16u) { q8 = uint(env_pick_segment(O + D * sel.t0, D, vol_span(sel.t0, sel.t1)) * 255.0f + 0.5f); emis *= q8 / 255.0f; }     // as shade_template.hlsl
       if (F.light_flags & 1u) { float pe; float2 euv; De = env_sample(ul.xy, pe, euv); if (pe > 0.0f) { const float f = hy_phase_eval(v, dot(D, De)); Le_ = beta * env_radiance_uv(euv) * (f * power_heuristic(pe * emis, f) / pe); } }
-      if (F.light_flags & 2u) { Ds = sun_sample(ul.xy); const float f = hy_phase_eval(v, dot(D, Ds)); Ls = beta * sun_radiance(Ds) * (f * power_heuristic(F.sun_pdf, f) / F.sun_pdf); }
+      if (F.light_flags & 2u) { Ds = sun_sample(ul.xy); const float f = hy_phase_eval(v, dot(D, Ds)); Ls = beta * sun_radiance(Ds) * (f * power_heuristic(sun_mis(q8 / 255.0f), f) / F.sun_pdf); }
       if (F.nlamp) {
         // choice of the lamp: roughly what it can send into the whole segment
         float wl = 0.0f, chosen = 0.0f, ulamp = rng1(3); int pick = -1; const float far_ = min(tb, ta + 8.0f * reach);
@@ -274,6 +274,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         p.thr = beta / (ps * prob); p.dP += tx * p.dD; p.dD = max(p.dD, F.widen_scale * rough); p.mis_pdf = f; p.min_pdf = min(p.min_pdf, f); p.goal = (p.goal & 0xffffffu) | (q8 << 24);
         fl &= ~(PF_REFLECT | PF_SINGULAR | PF_TRANSPARENT | PF_MIS_SKIP); const uint b = bounce + 1u, n = (vr.state & 255u) + 1u; if (b >= F.max_bounce || n >= F.max_volume) fl |= PF_TERM_AFTER_TR;
+#if HY_ALPHA
+        fl |= PF_AWAY;
+#endif
         p.b0 = (p.b0 & ~255u) | b; p.b1 = trb | (HY_VIS_VOLUME_SCATTER << 8) | (fl << 16); vr.state = min(n, 255u); g_st = sel.s;
         { RWStructuredBuffer<uint2> sf = ResourceDescriptorHeap[U_SELF]; sf[slot] = uint2(ST_NONE, 0); }
         ray[slot * 2] = float4(X, 0.0f); ray[slot * 2 + 1] = float4(wi, HY_FLT_MAX);
@@ -291,6 +294,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   else if (scattered) { to = KEY_LIVE; on = false; }
   else if (more) { ray[slot * 2].w = vx_next(g_t1); vr.state += 256u; to = KEY_LIVE; on = false; }     // another part of the same ray
   else {
+#if HY_ALPHA
+    if ((fl & PF_AWAY) || !(fl & PF_TERM_NEXT))      // a holdout still counts at the limit for transparent surfaces
+#endif
     if (stop && hit && !(fl & PF_FEATURES) && !(mat_flags(m) & MF_EMISSIVE)) { to = KEY_DEAD; on = false; }
     vr.state &= 255u;
   }

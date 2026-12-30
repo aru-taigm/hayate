@@ -143,7 +143,7 @@ void Renderer::init() {
   if (o.cache_mb > 0) { // material cache; the number of buckets is odd so that any hash bit counts
     u64 nb = (u64(o.cache_mb) << 20) / 64; nb = (nb - 1) | 1; S.cb.cache_buckets = (u32)nb; G.zeroed = true; cache = G.buffer(nb * 64, L"material cache"); G.zeroed = false; G.uav_struct(U_CACHE, cache, 16); ub(U_MISSQ, missq, 4, n); ub(U_MISSN, missn, 4, S.mats.size() * 10 + 2); if (o.stats_mat) rb_missn = G.readback(S.mats.size() * 40, L"cache statistics"); matkey = G.buffer(S.mats.size() * 4, L"material keys", false); G.srv_struct(H_MATKEY, matkey, 4); }
   if (S.has_lamps) { lamps = G.buffer(u64(HY_MAX_LAMPS) * sizeof(LampRec), L"lamps", false); G.srv_struct(H_LAMPS, lamps, sizeof(LampRec)); }
-  ub(U_SELF, selfb, 8, n);
+  ub(U_SELF, selfb, 8, n); if (S.alpha) ub(U_ALPHA, alphab, 4, n);
   if (S.has_sss) { ub(U_SSS, sss, sizeof(SssRec), n); ub(U_WALKQ, walkq, 4, n); }
   // output layers
   u64 px = np; auto layer = [&](const char *nm, const char *f, int ch, u32 bpp, const char *ff) { Layer l; l.name = nm; l.off = out_size; l.bpp = bpp; l.channels = ch; l.format = ff; out_size += (px * bpp + 15) & ~15ull; layers.push_back(l); (void)f; };
@@ -259,7 +259,7 @@ void Renderer::upload(FrameData &d, FrameData *next, Slot &s) {
   u64 cs = d.cam.steps.size() * 4; if (!cam || cam.size < cs) { G.flush(); cam = G.buffer(std::max<u64>(cs, 4096), L"camera", false); G.srv_struct(H_CAM, cam, 16); } copy(cam, 0, d.cam.steps.data(), cs); u64 vs = std::max<u64>(d.values.size() * 4, 16); if (!vals || vals.size < vs) { G.flush(); vals = G.buffer(vs, L"values", false); G.srv_struct(H_VALUES, vals, 16); } if (!d.values.empty()) copy(vals, 0, d.values.data(), d.values.size() * 4);
   if (S.ninstattr && n) { u64 z = u64(n) * S.ninstattr * 16; if (!instattr || instattr.size < z) { G.flush(); instattr = G.buffer(z + z / 4, L"instance attributes", false); G.srv_struct(H_INSTATTR, instattr, 16); } copy(instattr, 0, d.instattr, z); }
   if (!d.lamps.empty()) copy(lamps, 0, d.lamps.data(), d.lamps.size() * sizeof(LampRec));
-  FrameCB c = S.cb; c.w = w; c.h = h; c.full_w = full_w; c.full_h = full_h; c.crop_x = (float)x0; c.crop_y = (float)y0; c.spp = o.amin ? o.amin : o.spp; c.sample_base = u32((o.spf_offset >= 0 ? o.spf_offset : d.frame) * u64(o.amin ? o.amax : o.spp) & 0xfffff); c.nslots = nslots; c.slots_per_pixel = per_pixel; u32 sd = (u32)o.seed; sd = (sd ^ 61) ^ (sd >> 16); c.seed = o.seed ? sd * 0x27d4eb2d : 0; c.viewplane = {d.cam.vp[0], d.cam.vp[1], d.cam.vp[2], d.cam.vp[3]}; c.cam_near = d.cam.clip[0]; c.cam_far = d.cam.clip[1]; c.focus = d.cam.focus; c.aperture = d.cam.aperture; c.blade_rot = d.cam.rotation; c.blade_ratio = d.cam.ratio; c.cache_p1 = o.cache_p1; c.cache_p2 = o.cache_p2; c.cache_q1 = o.cache_q1; c.cache_q2 = o.cache_q2; c.cache_age = uploads & 15u; c.blades = d.cam.blades; c.cam_steps = u32(d.cam.steps.size() / 8); c.frame = d.frame; c.flags = (o.aov_on ? FF_AOV : 0) | (o.no_cutout ? FF_NO_CUTOUT : 0) | (S.rayvis ? FF_RAYVIS : 0);
+  FrameCB c = S.cb; c.w = w; c.h = h; c.full_w = full_w; c.full_h = full_h; c.crop_x = (float)x0; c.crop_y = (float)y0; c.spp = o.amin ? o.amin : o.spp; c.sample_base = u32((o.spf_offset >= 0 ? o.spf_offset : d.frame) * u64(o.amin ? o.amax : o.spp) & 0xfffff); c.nslots = nslots; c.slots_per_pixel = per_pixel; u32 sd = (u32)o.seed; sd = (sd ^ 61) ^ (sd >> 16); c.seed = o.seed ? sd * 0x27d4eb2d : 0; c.viewplane = {d.cam.vp[0], d.cam.vp[1], d.cam.vp[2], d.cam.vp[3]}; c.cam_near = d.cam.clip[0]; c.cam_far = d.cam.clip[1]; c.focus = d.cam.focus; c.aperture = d.cam.aperture; c.blade_rot = d.cam.rotation; c.blade_ratio = d.cam.ratio; c.cache_p1 = o.cache_p1; c.cache_p2 = o.cache_p2; c.cache_q1 = o.cache_q1; c.cache_q2 = o.cache_q2; c.cache_age = uploads & 15u; c.blades = d.cam.blades; c.cam_steps = u32(d.cam.steps.size() / 8); c.frame = d.frame; c.flags = (o.aov_on ? FF_AOV : 0) | (o.no_cutout ? FF_NO_CUTOUT : 0) | (S.rayvis ? FF_RAYVIS : 0) | (S.clear ? FF_CLEAR : 0); c.clear_alpha2 = S.clear_glass;
   c.ninstattr = S.ninstattr; c.nlamp = (u32)d.lamps.size(); if (c.nlamp) c.light_flags |= 8; light_tree_root(c, d); if (!c.nlamp && !(c.light_flags & 128)) c.light_flags &= ~16u;   // nothing to choose instead of the map
   frame_camera(c, d.cam); s.cb_at = take(sizeof c); memcpy(s.up.map + s.cb_at, &c, sizeof c); s.cb = c; last_frame = d.frame; last_id = cur; uploads++;
 }
@@ -333,7 +333,7 @@ void Renderer::render(FrameData &d, FrameData *next, const std::function<void()>
   } }
   for (auto &f : fly) G.wait(f.first); double t2 = now(); if (o.stats) nq = 0;
   int ob = out_buffer(); G.uav_raw(U_OUT, out[ob]);      // nothing on the GPU uses this descriptor now
-  { auto &L = G.begin(); auto *c = L.c.Get(); bindcb(c); u32 off[12] = {}; auto lo = [&](size_t i) { return i < layers.size() ? (u32)layers[i].off : 0u; }; for (int i = 0; i < 10; i++) off[i] = lo(i); c->SetPipelineState(p_resolve.Get()); c->SetComputeRoot32BitConstants(2, 12, off, 0); c->Dispatch((w + 7) / 8, (h + 7) / 8, 1); G.uav_barrier(c); bool files = !dn || !o.aov.empty(); int k = 0; if (files) { G.transition(c, out[ob], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE); k = iout++ % NOUT; wait_writer(k); c->CopyBufferRegion(rb_out[k].r.Get(), 0, out[ob].r.Get(), 0, out_size); } u64 v = G.submit(L); s.done = v; G.wait(v); if (files) write(k, d, s.cb); if (dn) { std::lock_guard<std::mutex> l(dn_m); dn_jobs.push_back({ob, s.cb}); dn_busy[ob] = true; dn_cv.notify_all(); }
+  { auto &L = G.begin(); auto *c = L.c.Get(); bindcb(c); u32 off[12] = {}; auto lo = [&](size_t i) { return i < layers.size() ? (u32)layers[i].off : 0u; }; for (int i = 0; i < 10; i++) off[i] = lo(i); c->SetPipelineState(p_resolve.Get()); c->SetComputeRoot32BitConstants(2, 12, off, 0); c->Dispatch((w + 7) / 8, (h + 7) / 8, 1); G.uav_barrier(c); bool files = !dn || !o.aov.empty() || S.alpha; int k = 0; if (files) { G.transition(c, out[ob], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE); k = iout++ % NOUT; wait_writer(k); c->CopyBufferRegion(rb_out[k].r.Get(), 0, out[ob].r.Get(), 0, out_size); } u64 v = G.submit(L); s.done = v; G.wait(v); if (files) write(k, d, s.cb); if (dn) { std::lock_guard<std::mutex> l(dn_m); dn_jobs.push_back({ob, s.cb}); dn_busy[ob] = true; dn_cv.notify_all(); }
     if (dn && !o.dn_overlap) { double t = now(); std::unique_lock<std::mutex> l(dn_m); dn_cv.wait(l, [&] { return werr || !dn_busy[ob]; }); dn_wait += now() - t; if (werr) std::rethrow_exception(werr); } }
   if (o.stats_mat && o.cache_mb > 0) { auto &L = G.begin(); G.transition(L.c.Get(), missn, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE); L.c->CopyBufferRegion(rb_missn.r.Get(), 0, missn.r.Get(), 0, S.mats.size() * 40); G.wait(G.submit(L)); }
   double t3 = now(); u64 rays = last[CNT_RAYS], sr = last[CNT_SRAYS]; frames++; total += t3 - t0; if (last[CNT_BAD]) LOG("[warn] frame %d: %u non finite contributions were dropped", d.frame, last[CNT_BAD]);
@@ -349,14 +349,15 @@ void Renderer::render(FrameData &d, FrameData *next, const std::function<void()>
 void Renderer::wait_writer(int k) { if (writer[k].joinable()) writer[k].join(); if (werr) std::rethrow_exception(werr); }
 void Renderer::write(int k, FrameData &d, const FrameCB &c) {
   int f = d.frame; const u8 *p = rb_out[k].map; auto st = d.cam.steps; writer[k] = std::thread([this, f, p, c] { try {
-    if (!o.out.empty() && !dn) write_exr(o.out + fmt("/%04d.exr", f), w, h, (const u16 *)(p + layers[0].off), 4, o.zip);
+    if (!o.out.empty() && !dn) write_exr(o.out + fmt("/%04d.exr", f), w, h, (const u16 *)(p + layers[0].off), 4, o.zip, S.alpha);
+    if (!o.out.empty() && dn && S.alpha) { std::vector<u16> a(size_t(w) * h); const u16 *q = (const u16 *)(p + layers[0].off); for (size_t i = 0; i < a.size(); i++) a[i] = q[i * 4 + 3]; std::lock_guard<std::mutex> l(dn_m); alphas[f] = std::move(a); alpha_cv.notify_all(); }
     if (!o.aov.empty()) {
       std::vector<u8> b; std::string js; u64 off = 0; for (size_t i = 0; i < layers.size(); i++) { auto &l = layers[i]; u64 n = u64(w) * h * l.bpp; js += fmt("%s\"%s\":{\"offset\":%llu,\"format\":\"%s\",\"channels\":%d}", i ? "," : "", l.name.c_str(), (unsigned long long)off, l.format.c_str(), l.channels); b.insert(b.end(), p + l.off, p + l.off + n); off += n; }
       // world -> pixel: x = X/W, (0,0) = top left corner of the crop
       double M[4][4], sx = c.full_w / double(c.viewplane.y - c.viewplane.x); world_to_pixel(c, M); std::string ms; for (int a = 0; a < 4; a++) for (int q = 0; q < 4; q++) ms += fmt("%s%.17g", a || q ? "," : "", M[a][q]);
       std::string s = fmt("{\"version\":1,\"frame\":%d,\"w\":%d,\"h\":%d,\"spp_a\":%d,\"spp_b\":%d,\"cam\":{\"w2p\":[%s],\"pos\":[%.9g,%.9g,%.9g],\"coc\":[%.9g,%.9g,%.9g]},\"layers\":{%s}}", f, w, h, (o.spp + 1) / 2, o.spp / 2, ms.c_str(), c.cam_pos.x, c.cam_pos.y, c.cam_pos.z, c.aperture, c.focus, sx, js.c_str());
       write_file(o.aov + fmt("/%04d.bin", f), b.data(), b.size()); write_file(o.aov + fmt("/%04d.json", f), s.data(), s.size()); }
-  } catch (...) { werr = std::current_exception(); } });
+  } catch (...) { std::lock_guard<std::mutex> l(dn_m); werr = std::current_exception(); alpha_cv.notify_all(); } });
 }
 void Renderer::world_to_pixel(const FrameCB &c, double M[4][4]) const {
   double sx = c.full_w / double(c.viewplane.y - c.viewplane.x), sy = c.full_h / double(c.viewplane.w - c.viewplane.z), cx = -c.viewplane.x * sx - x0, cy = c.viewplane.w * sy - y0; const float *R[3] = {(const float *)&c.w2c[0], (const float *)&c.w2c[1], (const float *)&c.w2c[2]};
@@ -383,8 +384,10 @@ int Renderer::out_buffer() {   // an output buffer the denoiser is done with
 void Renderer::dn_loop() {
   try {
     hydn::Sink sink = [&](const hydn::Result &r) {
-      if (o.out.empty()) return; auto px = std::make_shared<std::vector<u16>>(size_t(w) * h * 4); r.read(px->data()); while (dn_files.size() >= NOUT) { dn_files.front().get(); dn_files.pop_front(); }
-      dn_files.push_back(std::async(std::launch::async, [this, px, f = r.frame] { write_exr(o.out + fmt("/%04d.exr", f), w, h, px->data(), 4, o.zip); })); };
+      if (o.out.empty()) return; auto px = std::make_shared<std::vector<u16>>(size_t(w) * h * 4); r.read(px->data());
+      if (S.alpha) { std::unique_lock<std::mutex> l(dn_m); alpha_cv.wait(l, [&] { return werr || alphas.count(r.frame); }); if (werr) return; auto &a = alphas[r.frame]; for (size_t i = 0; i < a.size(); i++) (*px)[i * 4 + 3] = a[i]; alphas.erase(r.frame); }
+      while (dn_files.size() >= NOUT) { dn_files.front().get(); dn_files.pop_front(); }
+      dn_files.push_back(std::async(std::launch::async, [this, px, f = r.frame] { write_exr(o.out + fmt("/%04d.exr", f), w, h, px->data(), 4, o.zip, S.alpha); })); };
     for (;;) {
       DnJob j; { std::unique_lock<std::mutex> l(dn_m); dn_cv.wait(l, [&] { return dn_end || !dn_jobs.empty(); }); if (werr) return; if (dn_jobs.empty()) break; j = dn_jobs.front(); dn_jobs.pop_front(); }
       double t = now(); hydn::Frame f; f.frame = j.cb.frame; f.spp_a = float((o.spp + 1) / 2); f.spp_b = float(o.spp / 2); double M[4][4]; world_to_pixel(j.cb, M); for (int i = 0; i < 16; i++) f.cam.w2p[i] = (float)M[i / 4][i % 4]; f.cam.pos[0] = j.cb.cam_pos.x; f.cam.pos[1] = j.cb.cam_pos.y; f.cam.pos[2] = j.cb.cam_pos.z; f.cam.coc[0] = j.cb.aperture; f.cam.coc[1] = j.cb.focus; f.cam.coc[2] = j.cb.full_w / (j.cb.viewplane.y - j.cb.viewplane.x);

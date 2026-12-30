@@ -32,13 +32,19 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_LAMPS
   if (F.light_flags & 16u) pick = float(p.goal >> 24) / 255.0f;
 #endif
+#if HY_ALPHA
+  if ((F.flags & FF_CLEAR) && !(fl & PF_AWAY)) film_clear(slot, avg3(p.thr)); else {
+#endif
   if (F.light_flags & 32u) {
     StructuredBuffer<SkyRec> sk = ResourceDescriptorHeap[H_WORLDS]; SkyRec r = sk[sky_kind((p.b1 >> 8) & 255u, fl)];
     L += sky_map(r, D) * (skip || !(F.light_flags & 1u) ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D) * F.env_mis * pick));
-    if (in_sun(D) && any(sun_radiance(D) + r.sun_bottom + r.sun_top > 0.0f)) L += sun_disc(D, r.sun_bottom, r.sun_top) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
+    if (in_sun(D) && any(sun_radiance(D) + r.sun_bottom + r.sun_top > 0.0f)) L += sun_disc(D, r.sun_bottom, r.sun_top) * (skip ? 1.0f : power_heuristic(p.mis_pdf, sun_mis(pick)));
   }
   else if (F.light_flags & 1u) L += env_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, env_pdf(D) * F.env_mis * pick));
-  if (!(F.light_flags & 32u) && in_sun(D)) L += sun_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, F.sun_pdf));
+  if (!(F.light_flags & 32u) && in_sun(D)) L += sun_radiance(D) * (skip ? 1.0f : power_heuristic(p.mis_pdf, sun_mis(pick)));
+#if HY_ALPHA
+  }
+#endif
 #if HY_LAMPS
   if (F.nlamp) L += lamps_in_sky(ray[slot * 2].xyz, D, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, skip, ray[slot * 2 + 1].w);
 #endif

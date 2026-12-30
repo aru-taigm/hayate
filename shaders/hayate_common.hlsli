@@ -180,6 +180,9 @@ struct Surface {
   float3 emission;
   float3 transparency;          /* weight of the straight-through closure, 0 when opaque */
   float transparency_sample_weight;
+#ifdef HY_HOLDOUT
+  float3 holdout;               /* weight of the Holdout closures */
+#endif
 #if HY_SLOTS > 0
   Closure cl[HY_SLOTS];
 #endif

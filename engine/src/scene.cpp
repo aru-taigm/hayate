@@ -10,10 +10,10 @@ static u32 make_kind(const std::string &f, const std::string &d, u32 &bytes) {
   bytes = k == ST_F32 ? c * 4 : k == ST_SN16 ? 8 : 4; return c | (k << 4) | (dom << 8);
 }
 const u32 *Scene::index_of(u32 mesh) { auto &d = j["meshes"][mesh]["streams"]["idx"]; return (const u32 *)file(d["file"].str(), d["offset"].u64_(), u64(meshes[mesh].nt) * 12); }
-std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps || (has_volume && frame)) d.push_back("HY_LAMPS=1"); if (has_volume && frame) d.push_back("HY_VOLUME=1"); if (has_vary && frame) d.push_back("HY_VARY=1"); if (motion && frame) d.push_back("HY_MOTION=1"); if (has_hair && frame) d.push_back("HY_HAIR=1"); return d; }
+std::vector<std::string> Scene::common_defs(bool frame) { std::vector<std::string> d = {fmt("HY_GEO_CHUNKS=%zu", geo.size())}; if (has_lamps || (has_volume && frame)) d.push_back("HY_LAMPS=1"); if (has_volume && frame) d.push_back("HY_VOLUME=1"); if (has_vary && frame) d.push_back("HY_VARY=1"); if (motion && frame) d.push_back("HY_MOTION=1"); if (has_hair && frame) d.push_back("HY_HAIR=1"); if (alpha && frame) d.push_back("HY_ALPHA=1"); return d; }
 
 void Scene::load() {
-  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); if (j.has("instance_attrs")) ninstattr = (u32)j["instance_attrs"].size(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
+  double t0 = now(); j = parse_json(o.pkg + "/scene.json"); if (j["version"].i() != 1) fail("package version %d is not supported", j["version"].i()); has_lamps = j.has("lamps") && j["lamps"].boolean(); alpha = j["render"].has("alpha") && j["render"]["alpha"].boolean(); if (alpha) { clear = j["render"]["clear"].boolean(); clear_glass = j["render"]["clear_glass"].f(); } if (j.has("instance_attrs")) ninstattr = (u32)j["instance_attrs"].size(); motion = j.has("motion") && j["motion"].boolean() && !o.clay;
   load_materials(); load_meshes(); has_lamps |= has_glow; upload_geometry(); load_images(); load_world(j["world"]); tables(); env_rule();
   displace_static(); double t1 = now();
   if (has_hair) build_hair(); build_blas(false); build_blas(true); if (motion) build_motion(); build_local(); u64 u, b; G.vram(u, b);
@@ -26,6 +26,7 @@ void Scene::load() {
 bool Scene::views_differ(const Json &w) {
   bool d = w.has("rays") || (j["render"].has("ray_visibility") && j["render"]["ray_visibility"].boolean()); const size_t wv = w.has("volume") && !o.clay ? w["volume"].u() : size_t(-1);
   if (!j["render"]["caustics"].a[1].boolean()) for (auto &m : mats) d |= m.used && m.thin;
+  if (clear_glass >= 0) d = true;      // the camera misses the background behind glass, light sampling does not
   for (size_t i = 0; i < mats.size(); i++) d |= mats[i].volume_by_ray && (mats[i].used || i == wv);
   for (auto &m : meshes) d |= m.kind && m.semi;      // shadows of curves are grey, paths through them are coloured
   return d;

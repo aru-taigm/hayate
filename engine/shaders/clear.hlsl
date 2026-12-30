@@ -11,5 +11,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_VOLUME
   film[(F.nslots + s) * 2] = 0; film[(F.nslots + s) * 2 + 1] = 0;
 #endif
+#if HY_ALPHA
+  { RWStructuredBuffer<float> al = ResourceDescriptorHeap[U_ALPHA]; al[s] = 0; }
+#endif
   if (F.flags & FF_AOV) { RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; AovRec z = (AovRec)0; z.obj = 0xffffffffu; z.inst = 0xffffffffu; aov[s] = z; }
 }

@@ -81,6 +81,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_VOLQ        (U_DOUT + 50)       // rays that pass through a volume: slots of paths, later entries of U_SHADOW
 #define SEES_SELF     0x80000000u         // sign of tmin of a shadow ray that is meant to hit the triangle it starts on
 #define U_SELF        (U_DOUT + 51)       // uint2 per slot: instance and triangle (or curve) the ray starts on
+#define U_ALPHA       (U_DOUT + 52)       // float per slot: how much of the background its samples have seen, only with HY_ALPHA
 #define H_GRID        (U_DOUT + 49)       // GridRec of the meshes that stand for volumes with grids
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
@@ -142,6 +143,8 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define MF_VARY        128 // the volume varies in space: see VGrid
 #define VOLUME_MASK    128 // bit of the instance mask: some material has a volume. The others are HY_VIS_*
 
+#define INST_HOLDOUT   256 // bit of InstRec.hidden: cuts a hole into the picture
+
 // stream kinds: components | (fmt << 4) | (domain << 8)
 #define ST_F32     0
 #define ST_SN16    1
@@ -165,7 +168,7 @@ struct InstRec {
   float4 o2w[3];
   float4 w2o[3];
   float4 color;
-  uint mesh, hidden;   /* hidden: HY_VIS_* of the rays that do not see it */
+  uint mesh, hidden;   /* hidden: HY_VIS_* of the rays that do not see it | INST_HOLDOUT */
   float random;
   uint pad;     /* particle index of a particle instance, else 0 */
 };
@@ -249,11 +252,13 @@ struct FrameCB {
   float cache_q2; uint cache_age; float env_mis, env_energy;   // env_mis: factor of the map's pdf in the MIS weights, see Scene::init; cell size after a bounce / width of the lobe; running frame number
   // all lamps but suns as one node of Cycles' light tree: box, cone of the directions they shine in (axis, half angle, how far beyond it), power; see env_pick()
   float3 lt_min; float lt_energy; float3 lt_max; float lt_o; float3 lt_axis; float lt_e; uint lt_count, ninstattr, world_volume, max_volume;   // material that fills the world or ST_NONE
+  float clear_alpha2, _p0, _p1, _p2;                // glass up to this roughness (alpha squared) counts as a hole in the picture, < 0: none does
 };
 #define FF_AOV        1
 #define FF_NO_CUTOUT  2
 #define FF_PIXEL_ORDER_LINEAR 4
 #define FF_RAYVIS     8   // some objects are hidden from some kinds of rays (instance mask = HY_VIS_* bits that see it)
+#define FF_CLEAR      16  // the background is left out of the picture
 struct PassCB { uint a, b, c, d; };
 #ifdef __cplusplus
 }

@@ -267,6 +267,9 @@ void hy_surface_init(out Surface s)
   s.emission = 0.0f;
   s.transparency = 0.0f;
   s.transparency_sample_weight = 0.0f;
+#ifdef HY_HOLDOUT
+  s.holdout = 0.0f;
+#endif
 #if HY_SLOTS > 0
   [unroll] for (uint i = 0; i < HY_SLOTS; i++) {
     hy_closure_init(s.cl[i]);
@@ -1307,6 +1310,9 @@ void bsdf_eval(Surface s, ShadeCtx c, float3 wi, out float3 f_cos, out float pdf
 
 /* surface_shader_bsdf_sample_closure() with surface_shader_bsdf_bssrdf_pick().
  * u.xy: direction, u.z: closure pick. */
+#if HY_ALPHA
+static float hy_sampled_rough;   /* bsdf_get_specular_roughness_squared() of the closure that was sampled */
+#endif
 bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_cos, out float pdf, out uint label,
                  out float avg_rough_sq)
 {
@@ -1462,6 +1468,10 @@ bool bsdf_sample(Surface s, ShadeCtx c, float3 u, out float3 wi, out float3 f_co
   if (p == 0.0f) {
     return false;
   }
+
+#if HY_ALPHA
+  hy_sampled_rough = sampled_rough;
+#endif
 
   /* _surface_shader_bsdf_eval_mis(): the other closures. */
   float sum_pdf = p * sampled_weight;

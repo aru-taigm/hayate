@@ -28,7 +28,7 @@ def read_rgba(p, w, h):
     i = oiio.ImageInput.open(p)
     if not i: raise RuntimeError(f'できた絵を読めません: {p}')
     a = i.read_image(format='float'); i.close()
-    out = np.ones((h, w, 4), 'f4'); out[..., :3] = a[::-1, :, :3]
+    out = np.ones((h, w, 4), 'f4'); out[..., :a.shape[2]] = a[::-1]
     return out.ravel()
 
 

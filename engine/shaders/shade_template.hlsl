@@ -124,13 +124,28 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
   // Russian roulette (path_state_continuation_probability); emission of the surface is still added
   float prob = 1.0f; bool stop = (fl & PF_TERM_NEXT) != 0;
-  if (!out_ && ((fl & PF_TRANSPARENT) ? c.transparent_bounce : c.bounce) > 0) prob = min(sqrt(max3(abs(p.thr))), 1.0f);
+  if (!out_) prob = rr_prob(fl, (fl & PF_TRANSPARENT) ? c.transparent_bounce : c.bounce, p.thr);
   if (!stop && prob < 1.0f && rng1(DIM_TERMINATE) >= prob) stop = true;
 #if HY_VOLUME
   if (!out_) { RWStructuredBuffer<VolRec> vb = ResourceDescriptorHeap[U_VREC]; prob = vb[slot].prob; stop = prob < 0.0f; if (stop) prob = 1.0f; }     // volume.hlsl decided that before the light was absorbed
 #endif
 #if !HY_EMISSIVE
+#if HY_ALPHA
+  if (stop && !(fl & PF_FEATURES) && ((fl & PF_AWAY) || !(fl & PF_TERM_NEXT))) { key[slot] = KEY_DEAD; return; }
+#else
   if (stop && !(fl & PF_FEATURES)) { key[slot] = KEY_DEAD; return; }
+#endif
+#endif
+#if HY_ALPHA
+  // Cycles drops a path that Russian roulette ends before it looks at the surface, unless that shines. One that is at the limit for transparent surfaces is shaded once more
+#if HY_VOLUME
+  const bool drop = stop && !(fl & PF_TERM_NEXT);
+#else
+  const bool drop = prob < 1.0f && rng1(DIM_TERMINATE) >= prob;
+#endif
+  const bool seen = !(fl & PF_AWAY) && !out_ && (HY_EMISSIVE || !drop); bool only_clear = false;
+#else
+  const bool only_clear = false;
 #endif
   Surface s;
 #if HY_CACHE
@@ -150,6 +165,17 @@ void main(uint3 id : SV_DispatchThreadID) {
   material_live(c, y, s);
 #else
   material_eval(c, s);
+#endif
+#if HY_ALPHA
+  if (seen) {      // integrate_surface_holdout()
+    StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; float3 hole = 0.0f;
+    if (ib[h.inst].hidden & INST_HOLDOUT) { hole = 1.0f - s.transparency; s.emission = 0.0f; only_clear = true; }      // only what is transparent stays of it
+#ifdef HY_HOLDOUT
+    else hole = s.holdout;
+#endif
+    if (any(hole != 0.0f)) film_clear(slot, avg3(hole * p.thr));
+    if (all(hole == 1.0f)) { key[slot] = KEY_DEAD; return; }
+  }
 #endif
 #if HY_EMISSIVE
   if (!out_ && any(s.emission != 0.0f)) film_add(slot, k, film_clamp(p.thr * s.emission, int(c.bounce) - 1));
@@ -178,7 +204,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #else
   const float tag = HY_FLT_MAX;
 #endif
-  if (fl & PF_TERM_AFTER_TR) {      // no closures any more, only straight on
+  if ((fl & PF_TERM_AFTER_TR) || only_clear) {      // no closures any more, only straight on
     if (!(max3(s.transparency) > 0.0f)) { key[slot] = KEY_DEAD; return; }
     f = s.transparency; pdf = 1.0f; label = HY_LABEL_TRANSMIT | HY_LABEL_TRANSPARENT; wi = r1.xyz; rough = 0;
   }
@@ -192,9 +218,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((F.nlamp || (F.light_flags & 128u)) && (F.light_flags & 1u)) {
       pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { pick8 = uint(pick_ * 255.0f + 0.5f); pick_ = pick8 / 255.0f; }
     }
-    float share = F.env_share * pick_, emis = F.env_mis * (F.light_flags & 16u ? pick_ : 1.0f);
+    const float sunpick = F.light_flags & 16u ? pick_ : 1.0f; float share = F.env_share * pick_, emis = F.env_mis * sunpick;
 #else
-    float share = F.env_share, emis = F.env_mis;
+    const float sunpick = 1.0f; float share = F.env_share, emis = F.env_mis;
 #endif
     float3 ul = rng3(DIM_LIGHT), Le = 0, Ls = 0, De = 0, Ds = 0, g; float q, rs;
     if (F.light_flags & 1u) {
@@ -209,7 +235,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         } }
     }
     if (F.light_flags & 2u) {
-      Ds = sun_sample(ul.xy); bsdf_eval(s, c, Ds, g, q, rs); if (any(g > 0.0f)) Ls = g * sun_radiance(Ds) * (power_heuristic(F.sun_pdf, q) / F.sun_pdf);
+      Ds = sun_sample(ul.xy); bsdf_eval(s, c, Ds, g, q, rs); if (any(g > 0.0f)) Ls = g * sun_radiance(Ds) * (power_heuristic(sun_mis(sunpick), q) / F.sun_pdf);
     }
 #if HY_LAMPS
     // third candidate: one lamp
@@ -302,6 +328,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     else { vis |= HY_VIS_TRANSMIT; tb++; if (tb >= F.max_transmission) fl |= PF_TERM_AFTER_TR; }
     if (label & HY_LABEL_DIFFUSE) vis |= HY_VIS_DIFFUSE; else vis |= HY_VIS_GLOSSY;
     if (label & HY_LABEL_SINGULAR) fl |= PF_SINGULAR | PF_MIS_SKIP;
+#if HY_ALPHA
+    if (!(label & HY_LABEL_TRANSMIT) || (label & HY_LABEL_DIFFUSE) || !(hy_sampled_rough <= F.clear_alpha2)) fl |= PF_AWAY;
+#endif
     p.mis_pdf = pdf; p.min_pdf = min(p.min_pdf, pdf);
     wi = normalize(wi);
     ray[slot * 2] = float4(ray_start(c, c.P, wi), 0.0f); ray[slot * 2 + 1] = float4(wi, tag);
@@ -309,8 +338,13 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   p.b0 = b | (db << 8) | (gb << 16) | (tb << 24); p.b1 = trb | (vis << 8) | (fl << 16);
   // Russian roulette of the next hit, decided now: trace.hlsl can drop the path without sorting and shading it
-  float np = ((fl & PF_TRANSPARENT) ? trb : b) > 0 ? min(sqrt(max3(abs(p.thr))), 1.0f) : 1.0f;
-  bool ends = (fl & PF_TERM_NEXT) || (np < 1.0f && rng1_at(g_sample, (b + trb + 1u) * DIM_BOUNCE + DIM_TERMINATE) >= np);
+  float np = rr_prob(fl, (fl & PF_TRANSPARENT) ? trb : b, p.thr);
+#if HY_ALPHA
+  bool ends = ((fl & PF_TERM_NEXT) && (fl & PF_AWAY)) ||      // at the limit a holdout still counts
+#else
+  bool ends = (fl & PF_TERM_NEXT) ||
+#endif
+              (np < 1.0f && rng1_at(g_sample, (b + trb + 1u) * DIM_BOUNCE + DIM_TERMINATE) >= np);
 #if HY_VOLUME
   ends = false;     // volumes on the way may still add something
 #endif

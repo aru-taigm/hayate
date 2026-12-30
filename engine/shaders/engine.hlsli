@@ -32,6 +32,7 @@ SamplerState S_env : register(s8);
 #define PF_FEATURES 64u         // denoising features still wanted
 #define PF_ALIVE 128u
 #define PF_AOV_DONE 256u
+#define PF_AWAY 1024u           // the camera does not see straight through to here any more: what follows is no part of the alpha channel
 #define PF_SSS 512u             // the hit is where the path comes out of an object: shaded as a diffuse surface
 
 #define MAX_GROUPS 65535u       // of one dispatch in x; the queues of the shadow rays can be longer when there are volumes
@@ -127,6 +128,20 @@ float max3(float3 v) { return max(v.x, max(v.y, v.z)); }
 float sum3(float3 v) { return v.x + v.y + v.z; }
 float avg3(float3 v) { return (v.x + v.y + v.z) * (1.0f / 3.0f); }
 float ray_end(float w) { return w < 0.0f ? HY_FLT_MAX : w; }      // see lamp_tag()
+// path_state_continuation_probability(), n: transparent bounces so far after one of those, else the others. Cycles only starts after the first bounce, and the alpha channel depends on that: a path that ends takes the hole it has not reached with it
+float rr_prob(uint fl, uint n, float3 thr) {
+#if HY_ALPHA
+  if (n == 1u && !(fl & PF_AWAY)) n = 0u;
+#endif
+  return n > 0u ? min(sqrt(max3(abs(thr))), 1.0f) : 1.0f;
+}
+// The sun's pdf in the MIS weights. Behind clear glass the camera misses the sun but light sampling does not, so its weight has to be that of Cycles, which picks the sun and the map in turns. pick: how often it takes them and not a lamp
+float sun_mis(float pick) {
+#if HY_ALPHA
+  if (F.clear_alpha2 >= 0.0f) return F.sun_pdf * (1.0f - F.env_share) * pick;
+#endif
+  return F.sun_pdf;
+}
 float power_heuristic(float a, float b) { a *= a; b *= b; return a > 0.0f ? a / (a + b) : 0.0f; }
 
 /* ---- geometry ---- */
