@@ -29,7 +29,8 @@
 #include <utility>
 #include <vector>
 namespace hydn {
-struct Camera { float w2p[16]; float pos[3]; float coc[3]; };                 // Contract 3 "cam", at the shutter centre: world -> pixel (row major), position, {aperture_radius_m, focus_distance_m, pixels per unit tangent}
+struct Camera { float w2p[16]; float pos[3]; float coc[3]; uint32_t kind = 0; float lens[8] = {}; float place[4] = {}; };                 // Contract 3 "cam", at the shutter centre: world -> pixel (row major), position, {aperture_radius_m, focus_distance_m, pixels per unit tangent}.
+// kind, lens: as in engine/shaders/lens.hlsli. 1 (orthographic): third row of w2p = depth, last one 0 0 0 1. From 2 on (panoramas): w2p = world -> camera, place = {size of a pixel, left edge, the same downwards} in the units of the lens
 struct Settings {
   enum Mode { TEMPORAL, OIDN_ONLY } mode = TEMPORAL;                          // OIDN_ONLY = what Cycles does: feature prefilter + OIDN high on the single frame
   int window = -1;                                                            // frames used on each side; -1 = tuned default

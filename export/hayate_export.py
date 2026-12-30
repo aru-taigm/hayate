@@ -18,6 +18,27 @@ INST = np.dtype([('mesh', '<u4'), ('object_index', '<u4'), ('random', '<f4'), ('
 assert INST.itemsize == 136
 
 
+# Lenses other than the perspective one, numbers and values as in engine/shaders/lens.hlsli
+LENS = dict(EQUIRECTANGULAR=2, EQUIANGULAR_CUBEMAP_FACE=3, MIRRORBALL=4, FISHEYE_EQUIDISTANT=5, FISHEYE_EQUISOLID=6, FISHEYE_LENS_POLYNOMIAL=7, CENTRAL_CYLINDRICAL=8)
+def lens_of(d, w, h):
+    """Number and the 8 values of the lens of a camera; w, h: the picture with its pixel aspect (blender_camera_sync())."""
+    if d.type != 'PANO': return int(d.type == 'ORTHO'), [0.]*8
+    k = LENS[d.panorama_type]; hor = d.sensor_fit == 'HORIZONTAL' or d.sensor_fit == 'AUTO' and w > h; z = d.sensor_height if d.sensor_fit == 'VERTICAL' else d.sensor_width; sen = [z, z*h/w] if hor else [z*w/h, z]
+    v = {2: [d.longitude_min-d.longitude_max, -d.longitude_min, d.latitude_min-d.latitude_max, math.pi/2-d.latitude_min], 5: [d.fisheye_fov], 6: [d.fisheye_lens, d.fisheye_fov, *sen],
+         7: [d.fisheye_polynomial_k1, d.fisheye_polynomial_k2, d.fisheye_polynomial_k3, d.fisheye_polynomial_k4, d.fisheye_polynomial_k0, d.fisheye_fov, *sen],
+         8: [-d.central_cylindrical_range_u_min, -d.central_cylindrical_range_u_max, d.central_cylindrical_range_v_min/d.central_cylindrical_radius, d.central_cylindrical_range_v_max/d.central_cylindrical_radius]}.get(k, [])
+    return k, [float(x) for x in v]+[0.]*(8-len(v))
+def lens_direction(k, v, x, y):
+    """lens.hlsli, for one place in the picture."""
+    def fish(t, x, y, r): c = x/r if r else 0.; s = math.sqrt(max(1-c*c, 0))*(-1 if y < 0 else 1); return np.array([math.cos(t), -c*math.sin(t), s*math.sin(t)])
+    if k == 2: p, t = v[0]*x+v[1], v[2]*y+v[3]; return np.array([math.sin(t)*math.cos(p), math.sin(t)*math.sin(p), math.cos(t)])
+    if k == 3: q = np.array([1., math.tan((.5-x)*math.pi/2), math.tan((y-.5)*math.pi/2)]); return q/np.linalg.norm(q)
+    if k == 4: a, b = 2*x-1, 2*y-1; n = np.array([a, -math.sqrt(max(1-a*a-b*b, 0)), b]); return -2*n[1]*n+[0, 1, 0]
+    if k == 5: a, b = 2*x-1, 2*y-1; r = math.hypot(a, b); return fish(r*v[0]/2, a, b, r)
+    if k == 6: a, b = (x-.5)*v[2], (y-.5)*v[3]; r = math.hypot(a, b); return fish(2*math.asin(min(r/(2*v[0]), 1)), a, b, r)
+    if k == 7: a, b = (x-.5)*v[6], (y-.5)*v[7]; r = math.hypot(a, b); return fish(-(v[4]+v[0]*r+v[1]*r**2+v[2]*r**3+v[3]*r**4), a, b, r)
+    t = v[0]+(v[1]-v[0])*x; q = np.array([math.cos(t), math.sin(t), v[2]+(v[3]-v[2])*y]); return q/np.linalg.norm(q)
+
 class Unsupported(RuntimeError): pass
 VISIBLE = dict(visible_camera=1, visible_transmission=2, visible_diffuse=4, visible_glossy=8, visible_volume_scatter=16, visible_shadow=96)      # HY_VIS_*
 HOLDOUT = 256      # INST_HOLDOUT, in the same number
@@ -561,6 +582,7 @@ class Exporter:
         o.nobj = len(s.objects)
     def check_scene(o):
         s = o.s; bad = []
+        if s.render.use_multiview: bad.append('stereo (multiview)')
         if s.cycles.rolling_shutter_type != 'NONE': bad.append('rolling shutter')
         if s.cycles.use_fast_gi: bad.append('fast GI')
         if s.render.motion_blur_position != 'CENTER': bad.append('shutter position '+s.render.motion_blur_position)
@@ -730,13 +752,15 @@ class Exporter:
         return R, mi, keys, live
     def culled(o, cam, c):
         """BlenderObjectCulling::test(): the instances that Simplify leaves out, by their boxes in the picture and their distance."""
+        kind = c.get('lens_kind', 0)
+        if kind > 1: return np.zeros(len(o.box), bool)
         m = np.array(cam.matrix_world, 'f8'); m[:, :3] /= np.linalg.norm(m[:3, :3], axis=0); far, near = cam.data.clip_end, cam.data.clip_start; vp = c['viewplane']; margin, dist = o.culls; W = np.linalg.inv(m); out = np.zeros(len(o.box), bool)
         for j, (P, q) in enumerate(o.box):
             byc = margin is not None and q.use_camera_cull; byd = dist is not None and q.use_distance_cull
             if not (byc or byd): continue
             hit = []
             if byc:
-                v = P@W[:3, :3].T+W[:3, 3]; z = -v[:, 2]; d = np.where(np.abs(z) > 1e-30, z, 1e-30); x, y = (v[:, 0]/d-vp[0])/(vp[1]-vp[0]), (v[:, 1]/d-vp[2])/(vp[3]-vp[2]); cz = far*(z-near)/(far-near); b = cz < 0; x, y = np.where(b, 1-x, x), np.where(b, 1-y, y)
+                v = P@W[:3, :3].T+W[:3, 3]; z = -v[:, 2]; d = 1 if kind else np.where(np.abs(z) > 1e-30, z, 1e-30); x, y = (v[:, 0]/d-vp[0])/(vp[1]-vp[0]), (v[:, 1]/d-vp[2])/(vp[3]-vp[2]); cz = (1 if kind else far)*(z-near)/(far-near); b = cz < 0; x, y = np.where(b, 1-x, x), np.where(b, 1-y, y)
                 hit.append(bool((cz < -margin).all() or x.min() >= 1+margin or y.min() >= 1+margin or x.max() <= -margin or y.max() <= -margin))
             if byd: e = m[:3, 3]; hit.append(bool(((e-np.clip(e, P.min(0), P.max(0)))**2).sum() > dist*dist))
             out[j] = all(hit)
@@ -1083,7 +1107,7 @@ class Exporter:
         """A scene with only the camera, so that shutter samples do not re-evaluate the big scene."""
         c = o.s.camera
         if c is None: raise Unsupported('no camera')
-        if c.data.type not in ('PERSP',): raise Unsupported(f'camera type {c.data.type}')
+        if c.data.type not in ('PERSP', 'ORTHO', 'PANO'): raise Unsupported(f'camera type {c.data.type}')
         z = bpy.data.scenes.new('__hayate_cam__'); z.world = None; q = c
         while q: z.collection.objects.link(q); q = q.parent
         z.camera = c; o.camscene = z; z.render.fps = o.s.render.fps; z.render.fps_base = o.s.render.fps_base; o.camwarn = False
@@ -1101,11 +1125,14 @@ class Exporter:
             mid = S[len(S)//2][1]
             if np.abs(mid-m).max() > 1e-4: raise Unsupported(f'camera at frame {f}: the isolated camera differs from the scene camera (max {np.abs(mid-m).max():.2e}); it depends on things a hook changed')
         else: S = [(0.5, m)]
-        K = np.array(c.calc_matrix_camera(o.dg, x=w, y=h, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)); vp = [(q+K[k, 2])/K[k, k] for k, q in ((0, -1), (0, 1), (1, -1), (1, 1))]
+        if d.type not in ('PERSP', 'ORTHO', 'PANO'): raise Unsupported(f'camera type {d.type}')
+        kind, lens = lens_of(d, w*r.pixel_aspect_x, h*r.pixel_aspect_y)
+        if kind > 1: vp = [d.shift_x, 1+d.shift_x, d.shift_y, 1+d.shift_y]
+        else: K = np.array(c.calc_matrix_camera(o.dg, x=w, y=h, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)); vp = [(q-K[k, 3] if kind else q+K[k, 2])/K[k, k] for k, q in ((0, -1), (0, 1), (1, -1), (1, 1))]
         z = d.dof; dist = z.focus_distance; on = z.use_dof
         if on and z.focus_object: v = np.array(z.focus_object.evaluated_get(o.dg).matrix_world.translation)-m[:3, 3]; dist = abs(float(v@m[:3, 2]))
-        ap = d.lens*1e-3/(2*max(z.aperture_fstop, 1e-5)) if on else 0.0
-        return dict(samples=[dict(t=t, m=[float(x) for x in q.ravel()]) for t, q in S], viewplane=vp, clip=[d.clip_start, d.clip_end], focus=dist, aperture_radius=ap, blades=z.aperture_blades if z.aperture_blades >= 3 else 0, rotation=z.aperture_rotation, ratio=z.aperture_ratio, shutter=sh, type=d.type, fov_x=math.atan(vp[1])-math.atan(vp[0]), fov_y=math.atan(vp[3])-math.atan(vp[2]), lens=d.lens, sensor_width=d.sensor_width, sensor_height=d.sensor_height, sensor_fit=d.sensor_fit, shift_x=d.shift_x, shift_y=d.shift_y, focus_distance=dist, fstop=z.aperture_fstop, frame=f)
+        ap = (1 if kind == 1 else d.lens*1e-3)/(2*max(z.aperture_fstop, 1e-5)) if on else 0.0
+        return dict(**(dict(lens_kind=kind, lens_values=lens) if kind else {}), samples=[dict(t=t, m=[float(x) for x in q.ravel()]) for t, q in S], viewplane=vp, clip=[d.clip_start, d.clip_end], focus=dist, aperture_radius=ap, blades=z.aperture_blades if z.aperture_blades >= 3 else 0, rotation=z.aperture_rotation, ratio=z.aperture_ratio, shutter=sh, type=d.type, fov_x=math.atan(vp[1])-math.atan(vp[0]), fov_y=math.atan(vp[3])-math.atan(vp[2]), lens=d.lens, sensor_width=d.sensor_width, sensor_height=d.sensor_height, sensor_fit=d.sensor_fit, shift_x=d.shift_x, shift_y=d.shift_y, focus_distance=dist, fstop=z.aperture_fstop, frame=f)
     def motion_check(o, f):
         """With a hook only the camera may move inside the shutter: the hook is not asked for the time between two frames. Compares the scene at the shutter centre and end, without the hook."""
         r = o.s.render

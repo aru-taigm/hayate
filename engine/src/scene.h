@@ -23,7 +23,7 @@ struct Mesh {
   D3D12_GPU_VIRTUAL_ADDRESS blas = 0; Buffer blas_dyn; u64 scratch = 0, update_scratch = 0; Buffer omm, omm_index, boxes, box_blas; struct Glow { u32 v[3]; float strength; int sides; }; std::vector<Glow> glow; std::vector<float> glow_pos; double glow_all[12]; float glow_at[12]; bool glow_known = false;   // triangles that Cycles counts among the lights, see light_tree_root()
   float bounds[6] = {}, tex[6] = {}; bool has_tex = false, vary = false; void set_bounds(const float *p); int age = 0; u64 blas_size = 0;
 };
-struct Camera { std::vector<float> steps; float vp[4], clip[2], focus, aperture, rotation, ratio; int blades; float center[12]; };
+struct Camera { std::vector<float> steps; float vp[4], clip[2], focus, aperture, rotation, ratio; int blades; float center[12]; u32 type = 0; float lens[8] = {}; };      // type and lens: see lens.hlsli
 struct FrameData {
   int frame = 0; Json j; std::unique_ptr<MappedFile> bin; std::string base; Camera cam; u32 ninst = 0; struct Dyn { u32 mesh; std::unique_ptr<Grids> grids; const u8 *pos, *nrm, *dnrm = nullptr; std::vector<std::pair<std::string, const u8 *>> tan /* and attributes that change with the shape */; std::unique_ptr<Moved> moved; std::vector<std::pair<const u8 *, const u8 *>> steps; };   // steps: positions and normals over the shutter, empty if the mesh keeps its shape
   const u8 *instattr = nullptr;   // float4 [instances][Scene::ninstattr]

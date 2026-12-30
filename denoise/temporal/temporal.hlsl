@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Hayate authors
 // SPDX-License-Identifier: Apache-2.0
 // Sliding-window accumulation of demodulated illumination. All images are raw buffers, row major. See temporal.h for the pipeline.
+#include "../../engine/shaders/lens.hlsli"
 cbuffer C : register(b0) {
   uint W, H; int Dir; uint Flags;                    // Dir: +1 / -1 = direction of this step in time
   row_major float4x4 PN, PM;                         // world -> pixel of the output frame n and of the neighbour m
@@ -9,7 +10,7 @@ cbuffer C : register(b0) {
   float Eps, Fall, D0, Rel;                          // demodulation epsilon, statistical test: falloff, free zone, relative floor
   float Abs, PosTol, NrmK, AlbK;
   float PRel, PAbs, SigF, Cubic;                     // post filter tolerances, sigma factor, cubic kernel parameter (0 = bilinear, .5 = Catmull-Rom)
-  uint GeoMode, Patch, Base, FrameK, Whiten, WMode, Feat; float MixK, Inner;                 // GeoMode 0: object id + position, 1: position only, 2: neither. Base: byte offset step of the OIDN workspace
+  uint GeoMode, Patch, Base, FrameK, Whiten, WMode, Feat; float MixK, Inner; uint KindN, KindM, pad; float4 LensN[2], LensM[2], PlaceN, PlaceM;                 // Kind .. Place: lenses of both frames, see hayate_denoise.h. GeoMode 0: object id + position, 1: position only, 2: neither. Base: byte offset step of the OIDN workspace
 };
 #define SKY 0xffffffffu
 uint ix(int2 p) { return uint(p.y) * W + uint(p.x); }
@@ -52,20 +53,31 @@ RWByteAddressBuffer ws : register(u0), oD : register(u1), oC : register(u2), oI 
 #if defined(WARP) || defined(POST)
 RWByteAddressBuffer gN : register(u0), xN : register(u1), dN : register(u2), gM : register(u3), xM : register(u4), dM : register(u5), iM : register(u6), st : register(u7), oW : register(u8), iN : register(u9), oF : register(u10), cN : register(u11);
 bool in_(int2 q) { return all(q >= 0) && all(q < int2(W, H)); }
-float2 pr(row_major float4x4 m, float3 P) { float w = dot(m[3], float4(P, 1)); return float2(dot(m[0], float4(P, 1)), dot(m[1], float4(P, 1))) / w; }
+float3 pr(row_major float4x4 m, uint kind, float4 a, float4 b, float4 pl, float3 P) {      // place in the picture and depth
+  float4 q = float4(P, 1);
+  if (kind >= 2u) { float3 d = mul(m, q).xyz; return float3((lens_place(kind, a, b, d) - pl.yw) / pl.xz, length(d)); }
+  if (kind == LENS_ORTHOGRAPHIC) return float3(dot(m[0], q), dot(m[1], q), dot(m[2], q));
+  float w = dot(m[3], q); return float3(float2(dot(m[0], q), dot(m[1], q)) / w, w);
+}
+float3 dirN(float2 c) { return lens_direction(KindN, LensN[0], LensN[1], c * PlaceN.xz + PlaceN.yw); }      // of a panorama
+float3 sky_dir(float2 c) { return KindN >= 2u ? mul(dirN(c), (float3x3)PN) : KindN == LENS_ORTHOGRAPHIC ? PN[2].xyz : mul((float3x3)R, float3(c, 1)); }
 float3 mv(RWByteAddressBuffer x, uint i) { if (Dir < 0) return h3(x.Load2(i * 24 + 12)); uint3 v = uint3(x.Load2(i * 24 + 16), 0); return f16tof32(uint3(v.x >> 16, v.y & 0xffff, v.y >> 16)); }
 float4 cub(float t) { float a = -Cubic, t2 = t * t, t3 = t2 * t; return float4(a * (t3 - 2 * t2 + t), (a + 2) * t3 - (a + 3) * t2 + 1, -(a + 2) * t3 + (2 * a + 3) * t2 - a * t, a * (t2 - t3)); }
 [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
   if (any(p >= uint2(W, H))) return; uint i = ix(p); uint4 g = gN.Load4(i * 16); float3 P = asfloat(g.xyz), E; bool sky = g.w == SKY; uint f; float2 c = float2(p) + .5, u;
-  if (FrameK == 1) { E = sky ? mul((float3x3)R, float3(c, 1)) : P + mv(xN, i); f = 1; if (!sky) { float3 z = h3(xN.Load2(i * 24 + 12)); uint2 v = xN.Load2(i * 24 + 16); float3 y = f16tof32(uint3(v.x >> 16, v.y & 0xffff, v.y >> 16)); if (any(z != 0) || any(y != 0)) f = 3; } }
+  if (FrameK == 1) { E = sky ? sky_dir(c) : P + mv(xN, i); f = sky && all(E == 0) ? 0 : 1; if (!sky) { float3 z = h3(xN.Load2(i * 24 + 12)); uint2 v = xN.Load2(i * 24 + 16); float3 y = f16tof32(uint3(v.x >> 16, v.y & 0xffff, v.y >> 16)); if (any(z != 0) || any(y != 0)) f = 3; } }
   else { uint4 s = st.Load4(i * 16); E = asfloat(s.xyz); f = s.w; }
 #ifndef POST
   if (Feat) oF.Store4(i * 16, 0);
 #endif
   if (!(f & 1)) { oW.Store4(i * 16, 0); return; }
-  float Wm; if (sky) { Wm = dot(PM[3].xyz, E); u = float2(dot(PM[0].xyz, E), dot(PM[1].xyz, E)) / Wm; } else { Wm = dot(PM[3], float4(E, 1)); u = c + pr(PM, E) - pr(PN, P); }
-  if (Wm <= 0 || any(u < 0) || any(u >= float2(W, H))) { st.Store4(i * 16, uint4(asuint(E), 0)); oW.Store4(i * 16, 0); return; }
-  float tol = PosTol * (Wm / Fpx + Ap * abs(Wm - FdM) / max(FdM, 1e-3)); float3 N = uo(xN.Load(i * 24 + 8)), al = h3(xN.Load2(i * 24)); float2 b = u - .5, fr = frac(b); int2 q0 = int2(floor(b)); float4 cx = cub(fr.x), cy = cub(fr.y);
+  float Wm; if (!sky) { float3 v = pr(PM, KindM, LensM[0], LensM[1], PlaceM, E); Wm = v.z; u = c + v.xy - pr(PN, KindN, LensN[0], LensN[1], PlaceN, P).xy; }
+  else if (KindM == LENS_ORTHOGRAPHIC) { Wm = KindN == KindM ? 1 : 0; u = c; }      // one direction everywhere; whether it is the same one is seen from the light
+  else if (KindM >= 2u) { Wm = 1; u = (lens_place(KindM, LensM[0], LensM[1], mul((float3x3)PM, E)) - PlaceM.yw) / PlaceM.xz; }
+  else { Wm = dot(PM[3].xyz, E); u = float2(dot(PM[0].xyz, E), dot(PM[1].xyz, E)) / Wm; }
+  if (!(Wm > 0) || !all(u >= 0) || !all(u < float2(W, H))) { st.Store4(i * 16, uint4(asuint(E), 0)); oW.Store4(i * 16, 0); return; }
+  float pix = KindN == LENS_ORTHOGRAPHIC ? 1 / Fpx : KindN >= 2u ? Wm * length(dirN(c + .5) - dirN(c - .5)) * .7071 : Wm / Fpx;      // size of a pixel there
+  float tol = PosTol * (pix + Ap * abs(Wm - FdM) / max(FdM, 1e-3)); float3 N = uo(xN.Load(i * 24 + 8)), al = h3(xN.Load2(i * 24)); float2 b = u - .5, fr = frac(b); int2 q0 = int2(floor(b)); float4 cx = cub(fr.x), cy = cub(fr.y);
   float3 A1 = 0, B1 = 0, G1 = 0, A3 = 0, B3 = 0, G3 = 0, adv = 0; float bw = 0; float3 bA = 0, bB = 0; float w1 = 0, w3 = 0, s1 = 0, s3 = 0, v3 = 0, n3 = 0, best = 1e30; float3 Fa1 = 0, Fn1 = 0, Fa3 = 0, Fn3 = 0; bool hit = false;
   for (int y = -1; y < 3; ++y) for (int x = -1; x < 3; ++x) {
     int2 q = q0 + int2(x, y); bool inner = x >= 0 && x < 2 && y >= 0 && y < 2; float k3 = cx[x + 1] * cy[y + 1], k1 = inner ? (x ? fr.x : 1 - fr.x) * (y ? fr.y : 1 - fr.y) : 0; n3 += abs(k3); if (!in_(q)) continue;

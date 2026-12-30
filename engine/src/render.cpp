@@ -112,6 +112,7 @@ std::unique_ptr<FrameData> Scene::load_frame(int f) {
     float v[4] = {(float)x, (float)y, (float)z, (float)w}; if (v[0] * pq[0] + v[1] * pq[1] + v[2] * pq[2] + v[3] * pq[3] < 0) for (float &e : v) e = -e; memcpy(pq, v, 16); for (float e : v) q.steps.push_back(e); for (int r = 0; r < 3; r++) q.steps.push_back(m[r * 4 + 3].f()); q.steps.push_back(0);
     if (i == n / 2) for (int r = 0; r < 3; r++) { for (int k = 0; k < 3; k++) q.center[r * 4 + k] = (float)R[r][k]; q.center[r * 4 + 3] = m[r * 4 + 3].f(); }
   }
+  if (c.has("lens_kind")) { q.type = c["lens_kind"].u(); auto &l = c["lens_values"]; if (q.type > 8 || l.size() != 8) fail("frame %d: unknown lens", f); for (int i = 0; i < 8; i++) q.lens[i] = l[i].f(); }
   if (c.has("viewplane_pre") || c.has("viewplane_post")) fail("frame %d: a lens that changes inside the shutter is not supported", f);
   for (int i = 0; i < 4; i++) q.vp[i] = c["viewplane"][i].f(); q.clip[0] = c["clip"][0].f(); q.clip[1] = c["clip"][1].f(); q.focus = c["focus"].f(); q.aperture = c["aperture_radius"].f(); q.blades = c["blades"].i(); if (q.blades == 1 || q.blades == 2) q.blades = 0; q.rotation = c["rotation"].f(); q.ratio = c["ratio"].f(); if (q.aperture > 0 && q.focus <= 0) fail("frame %d: focus distance must be positive", f);
   auto &I = d->j["instances"]; d->ninst = I["count"].u(); if (I["stride"].i() != 136 || I["offset"].i() != 0) fail("frame %d: instance records must have stride 136 and offset 0", f); need(0, u64(d->ninst) * 136);
@@ -355,13 +356,19 @@ void Renderer::write(int k, FrameData &d, const FrameCB &c) {
       std::vector<u8> b; std::string js; u64 off = 0; for (size_t i = 0; i < layers.size(); i++) { auto &l = layers[i]; u64 n = u64(w) * h * l.bpp; js += fmt("%s\"%s\":{\"offset\":%llu,\"format\":\"%s\",\"channels\":%d}", i ? "," : "", l.name.c_str(), (unsigned long long)off, l.format.c_str(), l.channels); b.insert(b.end(), p + l.off, p + l.off + n); off += n; }
       // world -> pixel: x = X/W, (0,0) = top left corner of the crop
       double M[4][4], sx = c.full_w / double(c.viewplane.y - c.viewplane.x); world_to_pixel(c, M); std::string ms; for (int a = 0; a < 4; a++) for (int q = 0; q < 4; q++) ms += fmt("%s%.17g", a || q ? "," : "", M[a][q]);
-      std::string s = fmt("{\"version\":1,\"frame\":%d,\"w\":%d,\"h\":%d,\"spp_a\":%d,\"spp_b\":%d,\"cam\":{\"w2p\":[%s],\"pos\":[%.9g,%.9g,%.9g],\"coc\":[%.9g,%.9g,%.9g]},\"layers\":{%s}}", f, w, h, (o.spp + 1) / 2, o.spp / 2, ms.c_str(), c.cam_pos.x, c.cam_pos.y, c.cam_pos.z, c.aperture, c.focus, sx, js.c_str());
+      std::string s = fmt("{\"version\":1,\"frame\":%d,\"w\":%d,\"h\":%d,\"spp_a\":%d,\"spp_b\":%d,\"cam\":{\"w2p\":[%s],\"pos\":[%.9g,%.9g,%.9g],\"coc\":[%.9g,%.9g,%.9g]%s},\"layers\":{%s}}", f, w, h, (o.spp + 1) / 2, o.spp / 2, ms.c_str(), c.cam_pos.x, c.cam_pos.y, c.cam_pos.z, c.aperture, c.focus, sx, lens_json(c).c_str(), js.c_str());
       write_file(o.aov + fmt("/%04d.bin", f), b.data(), b.size()); write_file(o.aov + fmt("/%04d.json", f), s.data(), s.size()); }
   } catch (...) { std::lock_guard<std::mutex> l(dn_m); werr = std::current_exception(); alpha_cv.notify_all(); } });
 }
 void Renderer::world_to_pixel(const FrameCB &c, double M[4][4]) const {
   double sx = c.full_w / double(c.viewplane.y - c.viewplane.x), sy = c.full_h / double(c.viewplane.w - c.viewplane.z), cx = -c.viewplane.x * sx - x0, cy = c.viewplane.w * sy - y0; const float *R[3] = {(const float *)&c.w2c[0], (const float *)&c.w2c[1], (const float *)&c.w2c[2]};
+  if (c.cam_type >= 2) { for (int k = 0; k < 4; k++) for (int q = 0; q < 4; q++) M[k][q] = k == 3 ? q == 3 : R[k][q]; return; }      // the lens does the rest, see lens_place()
+  if (c.cam_type == 1) { for (int q = 0; q < 4; q++) { M[0][q] = sx * R[0][q] + (q == 3 ? cx : 0); M[1][q] = -sy * R[1][q] + (q == 3 ? cy : 0); M[2][q] = R[2][q]; M[3][q] = q == 3; } return; }      // third row: depth
   for (int q = 0; q < 4; q++) { M[0][q] = sx * R[0][q] + cx * R[2][q]; M[1][q] = -sy * R[1][q] + cy * R[2][q]; M[2][q] = 0; M[3][q] = R[2][q]; }
+}
+void Renderer::pixel_to_place(const FrameCB &c, float p[4]) const { double dx = (c.viewplane.y - c.viewplane.x) / double(c.full_w), dy = (c.viewplane.w - c.viewplane.z) / double(c.full_h); p[0] = float(dx); p[1] = float(c.viewplane.x + x0 * dx); p[2] = float(-dy); p[3] = float(c.viewplane.w - y0 * dy); }
+std::string Renderer::lens_json(const FrameCB &c) const {
+  if (!c.cam_type) return ""; float p[4], l[8]; pixel_to_place(c, p); memcpy(l, &c.lens_a, 32); std::string s = fmt(",\"kind\":%u,\"lens\":[", c.cam_type); for (int i = 0; i < 8; i++) s += fmt("%s%.9g", i ? "," : "", l[i]); s += "],\"place\":["; for (int i = 0; i < 4; i++) s += fmt("%s%.9g", i ? "," : "", p[i]); return s + "]";
 }
 void Renderer::finish() {
   for (int i = 0; i < NOUT; i++) wait_writer(i); if (!dn) return;
@@ -390,7 +397,7 @@ void Renderer::dn_loop() {
       dn_files.push_back(std::async(std::launch::async, [this, px, f = r.frame] { write_exr(o.out + fmt("/%04d.exr", f), w, h, px->data(), 4, o.zip, S.alpha); })); };
     for (;;) {
       DnJob j; { std::unique_lock<std::mutex> l(dn_m); dn_cv.wait(l, [&] { return dn_end || !dn_jobs.empty(); }); if (werr) return; if (dn_jobs.empty()) break; j = dn_jobs.front(); dn_jobs.pop_front(); }
-      double t = now(); hydn::Frame f; f.frame = j.cb.frame; f.spp_a = float((o.spp + 1) / 2); f.spp_b = float(o.spp / 2); double M[4][4]; world_to_pixel(j.cb, M); for (int i = 0; i < 16; i++) f.cam.w2p[i] = (float)M[i / 4][i % 4]; f.cam.pos[0] = j.cb.cam_pos.x; f.cam.pos[1] = j.cb.cam_pos.y; f.cam.pos[2] = j.cb.cam_pos.z; f.cam.coc[0] = j.cb.aperture; f.cam.coc[1] = j.cb.focus; f.cam.coc[2] = j.cb.full_w / (j.cb.viewplane.y - j.cb.viewplane.x);
+      double t = now(); hydn::Frame f; f.frame = j.cb.frame; f.spp_a = float((o.spp + 1) / 2); f.spp_b = float(o.spp / 2); double M[4][4]; world_to_pixel(j.cb, M); for (int i = 0; i < 16; i++) f.cam.w2p[i] = (float)M[i / 4][i % 4]; f.cam.pos[0] = j.cb.cam_pos.x; f.cam.pos[1] = j.cb.cam_pos.y; f.cam.pos[2] = j.cb.cam_pos.z; f.cam.coc[0] = j.cb.aperture; f.cam.coc[1] = j.cb.focus; f.cam.coc[2] = j.cb.full_w / (j.cb.viewplane.y - j.cb.viewplane.x); f.cam.kind = j.cb.cam_type; if (f.cam.kind >= 2) { memcpy(f.cam.lens, &j.cb.lens_a, 32); pixel_to_place(j.cb, f.cam.place); }
       auto at = [&](const char *n) { for (auto &l : layers) if (l.name == n) return out[j.k].va() + l.off; fail("internal: no layer %s", n); };
       f.color_a = at("color_a"); f.color_b = at("color_b"); f.albedo = at("albedo"); f.normal = at("normal"); f.position = at("position"); f.object = at("object"); f.dprev = at("dprev"); f.dnext = at("dnext");
       dn->push(f, sink); { std::lock_guard<std::mutex> l(dn_m); dn_busy[j.k] = false; dn_time += now() - t; dn_cv.notify_all(); }

@@ -208,13 +208,14 @@ API void hy_tan_eval(const Tan *T, const NormalSrc *s, i16 *out /* 4 per corner 
 }
 
 // ---- adaptive subdivision: triangles are cut until every edge is about one dicing step long on the screen. Whether an edge is cut depends on the edge alone, so neighbours always fit. ----
-struct DiceCam { float m[12] /* object to camera, z forward */, right[3], top[3], angle /* of a pixel */, off /* extra step size per distance from the picture */; int ortho; };
+struct DiceCam { float m[12] /* object to camera, z forward */, right[3], top[3], angle /* of a pixel */, off /* extra step size per distance from the picture */; int ortho; };      // ortho 2: panorama
 struct Dice { std::vector<f3> pos; std::vector<int> tri, patch; std::vector<float> uv, vuv; std::vector<int> vpatch; };
 static f3 patch_point(const f3 *c, float u, float v) { f3 a = (1-u)*c[0]+u*c[1], b = (1-u)*c[3]+u*c[2]; return (1-v)*a+v*b; }
 static float dice_step(const DiceCam *C, int n, f3 p) {   // world size of a pixel there (Camera::world_to_raster_size), the smallest over the cameras
   float r = FLT_MAX;
   for (int i = 0; i < n; i++) {
     const DiceCam &c = C[i]; const float *m = c.m; f3 q = {m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3], m[4]*p.x+m[5]*p.y+m[6]*p.z+m[7], m[8]*p.x+m[9]*p.y+m[10]*p.z+m[11]}; float d = c.ortho ? 1.f : len(q), f;
+    if (c.ortho == 2) { r = std::min(r, c.angle*(len(q)+c.off)); continue; }      // panorama, off: near clipping
     float a = q.x*c.right[0]+q.z*c.right[2]-c.right[1], b = -q.x*c.right[0]+q.z*c.right[2]-c.right[1], e = q.y*c.top[0]+q.z*c.top[2]-c.top[1], g = -q.y*c.top[0]+q.z*c.top[2]-c.top[1];
     if (c.ortho) f = std::max({a, b, e, g, -q.z, 0.f}); else f = a > 0 && b > 0 && e > 0 && g > 0 ? d : std::max({a, b, e, g, 0.f});
     r = std::min(r, c.angle*(d+c.off*(c.ortho ? f/std::max(c.right[1], 1e-9f) : f)));

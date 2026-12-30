@@ -336,7 +336,9 @@ double inst_record(const u8 *q, InstRec &r) {   // record of the exporter -> Ins
   for (int k = 0; k < 3; k++) r.w2o[k] = {(float)v[k][0], (float)v[k][1], (float)v[k][2], (float)v[k][3]}; return D;
 }
 void frame_camera(FrameCB &c, const Camera &cam) {
-  const float *M = cam.center; for (int k = 0; k < 3; k++) { float sg = k == 2 ? -1.f : 1.f; float *q = (float *)&c.w2c[k]; for (int r = 0; r < 3; r++) q[r] = sg * M[r * 4 + k]; q[3] = -(q[0] * M[3] + q[1] * M[7] + q[2] * M[11]); } c.cam_pos = {M[3], M[7], M[11], 1};
+  // rows of world -> camera: which axis of the Blender camera, and its sign. Panoramas look along +X with Z up, mirror balls along -Y (blender_camera_matrix())
+  static const int ax[3][3] = {{0, 1, 2}, {2, 0, 1}, {0, 2, 1}}; static const float sgn[3][3] = {{1, 1, -1}, {-1, -1, 1}, {1, 1, 1}}; const int u = cam.type < 2 ? 0 : cam.type == 4 ? 2 : 1;
+  c.cam_type = cam.type; memcpy(&c.lens_a, cam.lens, 32); const float *M = cam.center; for (int k = 0; k < 3; k++) { float sg = sgn[u][k]; float *q = (float *)&c.w2c[k]; for (int r = 0; r < 3; r++) q[r] = sg * M[r * 4 + ax[u][k]]; q[3] = -(q[0] * M[3] + q[1] * M[7] + q[2] * M[11]); } c.cam_pos = {M[3], M[7], M[11], 1};
 }
 std::unique_ptr<Moved> Scene::move_mesh(u32 mi, const float *pos, const int16_t *nrm, const float *dnrm, const std::function<const u8 *(const std::string &)> &stream, const FrameData &d) {
   Mesh &m = meshes[mi]; auto r = std::make_unique<Moved>(); auto bytes = [](const auto &v) { const u8 *p = (const u8 *)v.data(); return std::vector<u8>(p, p + v.size() * sizeof(v[0])); };

@@ -252,7 +252,8 @@ struct FrameCB {
   float cache_q2; uint cache_age; float env_mis, env_energy;   // env_mis: factor of the map's pdf in the MIS weights, see Scene::init; cell size after a bounce / width of the lobe; running frame number
   // all lamps but suns as one node of Cycles' light tree: box, cone of the directions they shine in (axis, half angle, how far beyond it), power; see env_pick()
   float3 lt_min; float lt_energy; float3 lt_max; float lt_o; float3 lt_axis; float lt_e; uint lt_count, ninstattr, world_volume, max_volume;   // material that fills the world or ST_NONE
-  float clear_alpha2, _p0, _p1, _p2;                // glass up to this roughness (alpha squared) counts as a hole in the picture, < 0: none does
+  float clear_alpha2; uint cam_type; float _p0, _p1;   // glass up to this roughness (alpha squared) counts as a hole in the picture, < 0: none does. cam_type and lens: see lens.hlsli
+  float4 lens_a, lens_b;
 };
 #define FF_AOV        1
 #define FF_NO_CUTOUT  2

@@ -56,9 +56,11 @@ def cameras(ex, tfm):
         v = np.linalg.inv(m); v[2] *= -1
         for t in tfm: L.append((v@np.vstack([t.reshape(3, 4), [0, 0, 0, 1]]))[:3])
     if len(L) > 256: L.sort(key=lambda x: float(np.linalg.norm(x[:, 3]))); H.log('adaptive subdivision: only the 256 nearest places of an object count'); L = L[:256]
-    A = (Cam*len(L))()
+    A = (Cam*len(L))(); d = cam.data; kind, lens = H.lens_of(d, w*r.pixel_aspect_x, h*r.pixel_aspect_y)
+    if kind > 1: a, b, e = (H.lens_direction(kind, lens, .5+d.shift_x+i/w, .5+d.shift_y-j/h) for i, j in ((0, 0), (1, 0), (0, 1))); pix = (np.linalg.norm(b-a)+np.linalg.norm(e-a))/2      # as Cycles: everywhere the size of the pixel in the middle
     for a, x in zip(A, L):
         sc = abs(np.linalg.det(x[:, :3]))**(1/3); a.m[:] = x.ravel(); a.angle = min(2*ax/w, 2*ay/h)/zoom/max(sc, 1e-12); a.off = max(c.offscreen_dicing_scale-1, 0); a.ortho = not per
+        if kind > 1: a.angle = pix/zoom/max(sc, 1e-12); a.off = d.clip_start; a.ortho = 2; continue
         nx, ny = math.hypot(1, ax), math.hypot(1, ay); a.right[:] = (1/nx, 0, -ax/nx) if per else (1, ax, 0); a.top[:] = (1/ny, 0, -ay/ny) if per else (1, ay, 0)
     return A
 
