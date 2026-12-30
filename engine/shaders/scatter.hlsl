@@ -13,7 +13,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #else
   RWStructuredBuffer<uint> q = ResourceDescriptorHeap[U_QUEUE], o = ResourceDescriptorHeap[U_SORTED], key = ResourceDescriptorHeap[U_KEY];
   if (id.x >= cnt[CNT_TRACED]) return;
-  uint slot = q[id.x] & ~QUEUE_STOP, k = key[slot]; if (k == KEY_DEAD) return;
+  uint slot = q[id.x] & ~QUEUE_STOP, k = key[slot]; if (k >= KEY_DONE) return;      // no hit to shade: ended, or scattered in a volume and going on in the next iteration
   if (F.cache_buckets) {
     bool direct = k & KEY_DIRECT; k &= ~KEY_DIRECT;
     [branch] if (direct) { RWStructuredBuffer<uint> mn = ResourceDescriptorHeap[U_MISSN], mq = ResourceDescriptorHeap[U_MISSQ]; mq[mn[F.nmat + k] + count_key(mn, 0, k)] = slot; return; }

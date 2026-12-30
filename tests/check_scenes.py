@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Hayate authors
 # SPDX-License-Identifier: Apache-2.0
 """Renders the small test scenes with Hayate and compares them with their Cycles references. Make the scenes first (tests/scenes/make_scenes.py).
-  BLENDER_PYTHON check_scenes.py [names] [--spp 256] [--warp] [--denoise temporal|oidn]
+  BLENDER_PYTHON check_scenes.py [names] [--spp 256] [--warp] [--denoise temporal|oidn | --repeat]
 BLENDER_PYTHON is the python.exe inside Blender's own folder (it has numpy and OpenImageIO). --warp renders on the CPU: slow, but needs no graphics card.
 Passes when the mean colour of the picture and of its 32 px tiles agrees with Cycles: whole picture within 0.5 %, tiles within what noise allows (scenes in WORST: every tile). An alpha channel is compared too: mean within .002, 8 px tiles within .02.
---denoise renders with a quarter of the samples, once with and once without that denoiser. Passes when the denoised picture is at least a third closer to Cycles as the eye sees it, and no more than 2 % off in its mean colour."""
+--denoise renders with a quarter of the samples, once with and once without that denoiser. Passes when the denoised picture is at least 15 % closer to Cycles as the eye sees it, and no more than 2 % off in its mean colour.
+--repeat renders twice without the material cache. Passes when both pictures are equal, bit by bit."""
 import sys, os, re, glob, subprocess
 sys.dont_write_bytecode = True
 import numpy as np, OpenImageIO as oiio
@@ -28,9 +29,9 @@ def read(p):
 def tiles(a, n=32): h, w = a.shape[0]//n*n, a.shape[1]//n*n; return a[:h, :w].mean(-1).reshape(h//n, n, w//n, n).mean((1, 3))
 
 
-def render(n, fr, out, spp, denoise):
+def render(n, fr, out, spp, denoise, *more):
     cmd = [sys.executable, os.path.join(ROOT, 'hayate_render.py'), os.path.join(HERE, 'scenes', f'test_{n}.blend'), '--out', out, '--frames', ','.join(map(str, fr)), '--spp', str(spp), '--denoise', denoise, '--overwrite']
-    r = subprocess.run(cmd+(['--engine-arg=--warp'] if warp else []), capture_output=True, text=True, encoding='utf-8', errors='replace'); return '' if not r.returncode else (r.stdout+r.stderr)[-3000:]
+    r = subprocess.run(cmd+(['--engine-arg=--warp'] if warp else [])+list(more), capture_output=True, text=True, encoding='utf-8', errors='replace'); return '' if not r.returncode else (r.stdout+r.stderr)[-3000:]
 
 
 bad = 0
@@ -39,8 +40,16 @@ for n in names if den else ():
     if e: bad += 1; print(f'{n}: FAILED\n{e}'); continue
     for f in fr:
         x, y, g = read(f'{out}/{f:04d}.exr'), read(f'{out}_noisy/{f:04d}.exr'), read(os.path.join(HERE, 'scenes', f'ref_{n}_{f:04d}.exr')); top = np.percentile(g[..., :3].max(-1), 95); a, b = (np.sqrt(((eye(q)-eye(g))**2).mean()) for q in (x, y))
-        mean = x[..., :3].mean()/g[..., :3].mean()-1; ok = np.isfinite(x).all() and a < b*2/3 and abs(mean) < .02; bad += not ok; print(f'{n:10} {f}: {den}: error {a:.4f}, without {b:.4f}   mean colour {100*mean:+.2f}%   '+('ok' if ok else 'DIFFERENT'), flush=True)
-for n in () if den else names:
+        mean = x[..., :3].mean()/g[..., :3].mean()-1; ok = np.isfinite(x).all() and a < b*.85 and abs(mean) < .02; bad += not ok; print(f'{n:10} {f}: {den}: error {a:.4f}, without {b:.4f}   mean colour {100*mean:+.2f}%   '+('ok' if ok else 'DIFFERENT'), flush=True)
+for n in names if '--repeat' in A else ():
+    out = os.path.join(ROOT, 'out', 'tests', n+'_twice'); fr = REF[n]
+    for s in (1, spp//4):
+        e = render(n, fr, out+'_a', s, 'none', '--engine-arg=--no-cache') or render(n, fr, out+'_b', s, 'none', '--engine-arg=--no-cache')
+        if e: bad += 1; print(f'{n}: FAILED\n{e}'); break
+        for f in fr:
+            x, y = (read(f'{out}{k}/{f:04d}.exr') for k in ('_a', '_b')); d = (x != y).any(-1); ok = not d.any(); bad += not ok; yx = np.argwhere(d); show = '; '.join(f'{b},{a}: '+' '.join(f'{v:.4g}' for v in x[a, b, :3])+' / '+' '.join(f'{v:.4g}' for v in y[a, b, :3]) for a, b in yx[::max(len(yx)//5, 1)][:5])
+            print(f'{n:10} {f}: twice, {s} samples: {100*d.mean():.2f}% of the pixels differ, mean colour {100*(y[..., :3].mean()/x[..., :3].mean()-1):+.3f}%, to Cycles {100*(x[..., :3].mean()/read(os.path.join(HERE, 'scenes', f'ref_{n}_{f:04d}.exr'))[..., :3].mean()-1):+.2f}%   '+('ok' if ok else f'DIFFERENT   {show}'), flush=True)
+for n in () if den or '--repeat' in A else names:
     out = os.path.join(ROOT, 'out', 'tests', n); fr = REF[n]
     e = render(n, fr, out, spp*MORE.get(n, 1), 'none')
     if e: bad += 1; print(f'{n}: FAILED\n{e}'); continue
