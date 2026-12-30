@@ -218,9 +218,11 @@ void hy_tri_vertices(ShadeCtx c, out float3 a, out float3 b, out float3 d);
  * 3 mirror) and interpolation (0 closest, 1 linear, 2 cubic), result scene linear (Cycles order: filter,
  * then sRGB decode), straight alpha. The index is scene.json images[]. V grows upwards. */
 float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation);
+float4 hy_tex_tiles(uint image, float2 uv, uint extension, uint interpolation);      /* UDIM */
 /* Per frame value of a Value node, index in materials_meta.json "values". */
 float hy_value(uint index);
 float3 hy_value3(uint index);
+float4 hy_moving_ramp(uint first, bool interpolate, float f);
 /* World -> camera (Cycles convention: +Z is the viewing direction), shutter centre. */
 float3x4 hy_world_to_camera();
 /* svm/ao.h svm_ao(): returns the unoccluded fraction in [0, 1]. N = world shading normal. */

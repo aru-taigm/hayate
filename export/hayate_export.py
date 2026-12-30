@@ -98,13 +98,13 @@ FOLD = {'VALUE', 'MATH', 'VECT_MATH', 'COMBXYZ', 'SEPXYZ', 'GAMMA', 'MIX', 'MIX_
 class Tree:
     """Flattens a node tree (groups, reroutes, muted nodes) into the package form and keeps the animatable sockets."""
     def __init__(o, nt, outputs, name, img=None):
-        o.name = name; o.nodes = {}; o.links = []; o.live = []; o.img = img; o.cache = {}; o.trees = {}; o.fixed = []; o.users = []
+        o.name = name; o.nodes = {}; o.links = []; o.live = []; o.img = img; o.cache = {}; o.trees = {}; o.fixed = []; o.users = []; o.bands = []
         out = outputs(nt); o.active = out
         if out is None: o.tree = dict(nodes=[], links=[]); return
         o.visit((), out); o.fixed = o.moving(); o.tree = dict(nodes=list(o.nodes.values()), links=o.links)
     def moving(o):
         """Inputs with key frames or drivers become a node ANIM, whose value is in every frame. Returns what else is animated: [tree, path, value], which must keep its value."""
-        P = {}; o.trees[o.active.id_data.as_pointer()] = o.active.id_data
+        P = {}; done = {}; o.trees[o.active.id_data.as_pointer()] = o.active.id_data
         for p, nt in o.trees.items(): P[p] = {c.data_path for c in action_curves(nt.animation_data)} if nt.animation_data else set()
         for j, (k, i, s, v) in enumerate(o.live):
             q = P.get(s.id_data.as_pointer()); n = o.nodes[k]
@@ -114,6 +114,11 @@ class Tree:
                 a, = n['out_types']; n.update(type='ANIM', props={}, ins={}, in_types={}, outs={a: v})
             else:
                 m = f'{k}/{i}/anim'; del n['ins'][i]; o.nodes[m] = dict(name=m, type='ANIM', mute=False, props={}, img=None, group=None, ins={}, in_types={}, outs={'Value': v}, out_types={'Value': n['in_types'][i]}); o.links.append([m, 'Value', k, i]); o.live[j] = (m, None, s, v)
+        for k, n in o.bands[:]:      # a colour ramp with key frames has a new table in every frame
+            q = n.path_from_id()+'.color_ramp.'; p = P[n.id_data.as_pointer()]; h = {c for c in p if c.startswith(q)}
+            if h: o.nodes[k]['ramp_moves'] = True; done.setdefault(n.id_data.as_pointer(), set()).update(h)
+            else: o.bands.remove((k, n))
+        P = {p: q-done.get(p, set()) for p, q in P.items()}
         return [(o.trees[p], c, plain(o.trees[p].path_resolve(c))) for p, q in P.items() for c in sorted(q) if not c.endswith(('.default_value', '.location', '.width', '.height', '.hide', '.select', '.color', '.label')) and '.image_user.' not in c]
     @staticmethod
     def key(path, n): return '/'.join([g.name for g in path]+[n.name])
@@ -194,6 +199,7 @@ class Tree:
         k = o.key(path, n); im = getattr(n, 'image', None) if n.type in ('TEX_IMAGE', 'TEX_ENVIRONMENT') else None
         d = dict(name=k, type=n.type, mute=False, props=props(n, SKIP), img=None, group=None, ins={})
         if n.type in ('TEX_IMAGE', 'TEX_ENVIRONMENT') and im is not None: d['img'] = dict(name=im.name, size=list(im.size), cs=im.colorspace_settings.name, src=im.source, packed=bool(im.packed_file), alpha=im.alpha_mode, ch=im.channels, flt=im.is_float, index=o.img(im, n) if o.img else -1)
+        if n.type == 'TEX_ENVIRONMENT' and im is not None and im.source == 'TILED': raise Unsupported(f'image {im.name}: source TILED')
         if im is not None and im.source in ('SEQUENCE', 'MOVIE'): o.users.append((im, n.image_user))
         for i in n.inputs:
             if not hasattr(i, 'default_value') or i.type in SKIP_INS: continue
@@ -203,7 +209,7 @@ class Tree:
         d['in_types'] = {i.identifier: i.type for i in n.inputs if i.enabled}; d['out_types'] = {i.identifier: i.type for i in n.outputs if i.enabled}
         if n.type in ('VALUE', 'RGB', 'NORMAL'): d['outs'] = {i.identifier: sockval(i) for i in n.outputs if hasattr(i, 'default_value')}; s = n.outputs[0]; o.live.append((k, None, s, sockval(s)))
         r = getattr(n, 'color_ramp', None)
-        if r: d['ramp'] = dict(interpolation=r.interpolation, color_mode=r.color_mode, hue_interpolation=r.hue_interpolation, elements=[[e.position, list(e.color)] for e in r.elements])
+        if r: d['ramp'] = ramp(r); o.bands.append((k, n))
         c = getattr(n, 'mapping', None)
         if c is not None and hasattr(c, 'curves'):
             c.initialize(); d['curves'] = dict(extend=c.extend, use_clip=c.use_clip, clip=[c.clip_min_x, c.clip_min_y, c.clip_max_x, c.clip_max_y], black=list(c.black_level), white=list(c.white_level), curves=[dict(points=[[*q.location, q.handle_type] for q in w.points]) for w in c.curves], **curve_table(c, n.type))
@@ -214,6 +220,7 @@ class Tree:
         if n.type == 'SCRIPT': raise Unsupported(f'{o.name}/{k}: OSL script')
         o.nodes[k] = d; return d
 
+def ramp(r): return dict(interpolation=r.interpolation, color_mode=r.color_mode, hue_interpolation=r.hue_interpolation, elements=[[e.position, list(e.color)] for e in r.elements])
 def curve_table(c, kind):
     """The table Cycles makes of a curve mapping: 257 entries over the x range of all points; RGB Curves apply the combined curve first."""
     w = list(c.curves)[:dict(CURVE_RGB=4, CURVE_VEC=3).get(kind, 1)]; lo = min(x.points[0].location[0] for x in w); hi = max(x.points[-1].location[0] for x in w); T = []
@@ -293,6 +300,8 @@ def needs(tree, name):
 
 
 # ---------------------------------------------------------------- images
+def colorband():
+    p = os.path.join(os.path.dirname(HERE), 'compiler'); p in sys.path or sys.path.append(p); import colorband as c; return c
 def animated(nt):
     return bool(nt.animation_data and action_curves(nt.animation_data)) or any(n.type == 'GROUP' and n.node_tree and animated(n.node_tree) for n in nt.nodes)
 
@@ -303,7 +312,7 @@ def moves(t, anim):
     todo = [(a, i) for n in N.values() if n['type'] == 'OUTPUT_MATERIAL' for a, i, k in src.get(n['name'], []) if k == 'Displacement']; seen = set()
     while todo:
         a, i = todo.pop(); n = N[a]; ty = n['type']; p = n['props']
-        if (anim and ty in ('VALUE', 'RGB')) or (ty == 'TEX_IMAGE' and n['img'] and n['img']['src'] in ('SEQUENCE', 'MOVIE')) or ty in ('ANIM', 'CAMERA', 'OBJECT_INFO', 'VECT_TRANSFORM') or (ty in ('DISPLACEMENT', 'VECTOR_DISPLACEMENT') and p.get('space') == 'WORLD') or (ty == 'NEW_GEOMETRY' and i in ('Position', 'Normal', 'True Normal')) or (ty == 'TEX_COORD' and i in ('Camera', 'Window', 'Reflection')) or (ty == 'TEX_COORD' and p.get('object')): return 'LIVE'
+        if (anim and ty in ('VALUE', 'RGB')) or n.get('ramp_moves') or (ty == 'TEX_IMAGE' and n['img'] and n['img']['src'] in ('SEQUENCE', 'MOVIE')) or ty in ('ANIM', 'CAMERA', 'OBJECT_INFO', 'VECT_TRANSFORM') or (ty in ('DISPLACEMENT', 'VECTOR_DISPLACEMENT') and p.get('space') == 'WORLD') or (ty == 'NEW_GEOMETRY' and i in ('Position', 'Normal', 'True Normal')) or (ty == 'TEX_COORD' and i in ('Camera', 'Window', 'Reflection')) or (ty == 'TEX_COORD' and p.get('object')): return 'LIVE'
         if a not in seen: seen.add(a); todo += [(x, y) for x, y, _ in src.get(a, [])]
     return 'FIXED'
 
@@ -333,15 +342,17 @@ class Images:
             if (c in (2, 4)) != (q['channels'] in (2, 4)): raise Unsupported(f'image {im.name}: frame {k} of the sequence has {c} channels, the first one {q["channels"]}')
             a.tofile(os.path.join(out, p)); L.append(dict(index=i, file=p, key=f'{im.name}:{k}', w=w, h=h, channels=c, format=t))
         return L
-    def read(o, im, frame=None):
+    def read(o, im, frame=None, tile=None):
         import OpenImageIO as oiio
-        if im.source not in ('FILE', 'GENERATED') and frame is None: raise Unsupported(f'image {im.name}: source {im.source}')
+        if im.source not in ('FILE', 'GENERATED') and frame is None and tile is None: raise Unsupported(f'image {im.name}: source {im.source}')
         if im.source == 'MOVIE': return shrink_to(movie_frame(im, frame), Images.limit), 'u8'
-        if im.source == 'FILE' and not im.is_dirty or frame is not None:
+        if im.source == 'FILE' and not im.is_dirty or frame is not None or tile is not None:
             cfg = oiio.ImageSpec(); cfg.attribute('oiio:UnassociatedAlpha', 1); path = bpy.path.abspath(im.filepath_from_user() if hasattr(im, 'filepath_from_user') else im.filepath, library=im.library); inp = tmp = None
             if frame is not None: path = sequence_path(bpy.path.abspath(im.filepath, library=im.library), frame)
-            if im.packed_file and frame is None:
-                data = im.packed_file.data; ext = os.path.splitext(im.filepath_raw or im.filepath or im.name)[1].lower()
+            pack = im.packed_file if frame is None else None
+            if tile is not None: path, pack = tile_file(im, tile)
+            if pack:
+                data = pack.data; ext = os.path.splitext(im.filepath_raw or im.filepath or im.name)[1].lower()
                 sig = {b'\x89PNG': '.png', b'\xff\xd8\xff': '.jpg', b'v/1\x01': '.exr', b'II*\0': '.tif', b'MM\0*': '.tif', b'RIFF': '.webp', b'#?RA': '.hdr', b'BM': '.bmp'}; ext = next((e for s, e in sig.items() if data[:len(s)] == s), ext)
                 tmp = os.path.join(o.out, 'images', '_packed'+(ext or '.bin')); open(tmp, 'wb').write(data); inp = oiio.ImageInput.open(tmp, cfg)      # this OIIO build cannot read from memory in python
             else:
@@ -351,7 +362,7 @@ class Images:
             s = inp.spec(); b = str(s.format); f = {'uint8': 'u8', 'uint16': 'u16'}.get(b, 'f32'); a = inp.read_image({'u8': 'uint8', 'u16': 'uint16', 'f32': 'float'}[f])
             if a is None: raise Unsupported(f'image {im.name}: {inp.geterror()}')
             inp.close(); tmp and os.remove(tmp); a = np.asarray(a).reshape(s.height, s.width, s.nchannels)
-            if frame is None and list(im.size) != [s.width, s.height]: raise Unsupported(f'image {im.name}: size {list(im.size)} != file {s.width}x{s.height}')
+            if frame is None and tile is None and list(im.size) != [s.width, s.height]: raise Unsupported(f'image {im.name}: size {list(im.size)} != file {s.width}x{s.height}')
             if s.nchannels > 4: raise Unsupported(f'image {im.name}: {s.nchannels} channels')
             a = a[::-1]
         else:
@@ -362,11 +373,18 @@ class Images:
         if im.source in ('SEQUENCE', 'MOVIE'): return o.picture(im, n)
         k = im.as_pointer()
         if k in o.by_id: return o.by_id[k]
-        t = time.time(); a, f = o.read(im); h, w, c = a.shape; dig = hashlib.blake2b(a, digest_size=16).hexdigest()+f'{w}x{h}x{c}{f}'; key = (dig, im.colorspace_settings.name, im.alpha_mode)
+        t = time.time()
+        if im.source == 'TILED':
+            if im.is_dirty or any(x.is_generated_tile for x in im.tiles): raise Unsupported(f'image {im.name}: UDIM tiles that are not saved')
+            i = o.by_id[k] = len(o.list); q = dict(name=im.name, tiles=[]); o.list.append(q); q['tiles'] += [[x.number, o.store(im, x.number)] for x in im.tiles]
+        else: i = o.by_id[k] = o.store(im)
+        o.known[f'{im.name}|{im.library.filepath if im.library else ""}'] = [i, image_mark(im), [im.colorspace_settings.name, im.alpha_mode]]; o.time += time.time()-t; return i
+    def store(o, im, tile=None):
+        a, f = o.read(im, tile=tile); h, w, c = a.shape; dig = hashlib.blake2b(a, digest_size=16).hexdigest()+f'{w}x{h}x{c}{f}'; key = (dig, im.colorspace_settings.name, im.alpha_mode)
         if key not in o.by_key:
             if dig not in o.files: o.files[dig] = f'images/{len(o.files):04d}.bin'; a.tofile(os.path.join(o.out, o.files[dig]))
             o.by_key[key] = len(o.list); o.list.append(dict(name=im.name, file=o.files[dig], w=w, h=h, channels=c, format=f, colorspace=im.colorspace_settings.name, alpha_mode=im.alpha_mode))
-        o.known[f'{im.name}|{im.library.filepath if im.library else ""}'] = [o.by_key[key], image_mark(im), [im.colorspace_settings.name, im.alpha_mode]]; o.by_id[k] = o.by_key[key]; o.time += time.time()-t; return o.by_id[k]
+        return o.by_key[key]
 
 
 def shrink_to(a, limit):
@@ -412,7 +430,15 @@ def shrink(a, n):
 def image_mark(im):
     """Changes when the pixels of an image may have changed."""
     return [*image_file(im), Images.limit]
+def tile_file(im, n):
+    """File of a UDIM tile and, when it is packed, its data (BKE_image_set_filepath_from_tile_number())."""
+    p = bpy.path.abspath(im.filepath, library=im.library).replace('<UDIM>', str(n)).replace('<UVTILE>', f'u{(n-1001)%10+1}_v{(n-1001)//10+1}'); return p, next((x.packed_file for x in im.packed_files if x.tile_number == n), None)
 def image_file(im):
+    if im.source == 'TILED':
+        if im.is_dirty: return ['pixels', time.time()]      # refused by Images.add()
+        L = []
+        for x in im.tiles: q, k = tile_file(im, x.number); st = os.stat(q) if not k and os.path.exists(q) else None; L.append([x.number, hashlib.blake2b(k.data, digest_size=8).hexdigest()] if k else [x.number, q, st.st_size if st else 0, st.st_mtime_ns if st else 0])
+        return ['tiles', L]
     if im.packed_file: return ['packed', im.packed_file.size, hashlib.blake2b(im.packed_file.data, digest_size=8).hexdigest()]
     if im.source != 'FILE' or im.is_dirty: a = np.empty(len(im.pixels), 'f'); im.pixels.foreach_get(a); return ['pixels', hashlib.blake2b(a, digest_size=8).hexdigest()]
     q = bpy.path.abspath(im.filepath, library=im.library); st = os.stat(q) if os.path.exists(q) else None; return ['file', q, st.st_size if st else 0, st.st_mtime_ns if st else 0]
@@ -1002,7 +1028,7 @@ class Exporter:
             if not m.empty: j = J['meshes'][m.index]; m.streams = j['streams']; m.materials = j['materials']; m.bounds = j['bounds']; m.texspace = j.get('texspace'); m.dynamic = j['dynamic']; m.grids = j.get('grids'); o.meshes.append(m)
         if B: raise Stale(f'missing meshes {sorted(B)[:5]}')
         o.meshes.sort(key=lambda m: m.index)
-        def strip(m): return {k: v if k != 'glow' else v['sides'] for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if k != 'outs' or n['type'] not in ('VALUE', 'ANIM')} for n in m['tree']['nodes']], m['tree']['links']
+        def strip(m): return {k: v if k != 'glow' else v['sides'] for k, v in m.items() if k not in ('_needs', '_moves', 'tree')}, [{k: v for k, v in n.items() if (k != 'outs' or n['type'] not in ('VALUE', 'ANIM')) and (k != 'ramp' or not n.get('ramp_moves'))} for n in m['tree']['nodes']], m['tree']['links']
         for m in o.mats:
             if m['name'] not in JM or js(strip(m)) != js(strip(JM[m['name']])): raise Stale(f'material {m["name"]}')
         o.motion = J.get('motion', False)
@@ -1310,6 +1336,11 @@ class Exporter:
                 if i is None: V[f'{m["name"]}/{k}'] = v
                 elif v != v0 and (m['name'] != '*world volume' or k in {n['name'] for n in m['tree']['nodes']}): chg.append(f'{m["name"]}/{k}.{i}: {v0} -> {v}')
             here = {n['name'] for n in m['tree']['nodes']} if m['name'] == '*world volume' else None      # the rest of that tree is the sky, which is baked again
+            for k, n in t.bands:
+                r = ramp(n.color_ramp); r0 = next(x for x in m['tree']['nodes'] if x['name'] == k)['ramp'] if here is None or k in here else r
+                if (r['interpolation'] == 'CONSTANT') != (r0['interpolation'] == 'CONSTANT'): raise Unsupported(f'frame {f}: material {m["name"]}: the node setting color_ramp.interpolation is animated')
+                try: V.update((f'{m["name"]}/{k}#{i}', [float(y) for y in x]) for i, x in enumerate(colorband().table(r)))
+                except ValueError as e: raise Unsupported(f'frame {f}: material {m["name"]}: {e}')
             for nt, c, v0 in t.fixed:
                 if here is not None and not any(c.startswith(f'nodes["{x}"]') for x in here): continue
                 if plain(nt.path_resolve(c)) != v0: raise Unsupported(f'frame {f}: material {m["name"]}: the node setting {c} is animated')
@@ -1318,7 +1349,7 @@ class Exporter:
     def world_state(o, f):
         """Everything in the world's nodes that can differ from frame to frame."""
         t = o.world_tree
-        return None if t is None else [[plain(s.default_value) for _, _, s, _ in t.live], [plain(nt.path_resolve(c)) for nt, c, _ in t.fixed], [picture_frame(im, u, f) for im, u in t.users]]
+        return None if t is None else [[plain(s.default_value) for _, _, s, _ in t.live], [plain(nt.path_resolve(c)) for nt, c, _ in t.fixed], [picture_frame(im, u, f) for im, u in t.users], [ramp(n.color_ramp) for _, n in t.bands]]
     def frame_world(o, f):
         """The sky of a frame when it is not the one of the package."""
         import hayate_world as W

@@ -1353,6 +1353,20 @@ float4 hy_tex_box(uint image, float3 co, float3 signed_N, float3 weight, uint ex
   }
   return f;
 }
+float4 hy_tex_box_tiles(uint image, float3 co, float3 signed_N, float3 weight, uint extension, uint interpolation)
+{
+  float4 f = 0.0f;
+  if (weight.x > 0.0f) {
+    f += weight.x * hy_tex_tiles(image, float2((signed_N.x < 0.0f) ? 1.0f - co.y : co.y, co.z), extension, interpolation);
+  }
+  if (weight.y > 0.0f) {
+    f += weight.y * hy_tex_tiles(image, float2((signed_N.y > 0.0f) ? 1.0f - co.x : co.x, co.z), extension, interpolation);
+  }
+  if (weight.z > 0.0f) {
+    f += weight.z * hy_tex_tiles(image, float2((signed_N.z > 0.0f) ? 1.0f - co.y : co.y, co.x), extension, interpolation);
+  }
+  return f;
+}
 
 /* ---- geom/object.h normal transforms ---------------------------------------------------------------------- */
 

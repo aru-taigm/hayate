@@ -16,7 +16,7 @@ def table(ramp):
     if len(stops) == 1: return list(np.repeat(color, SIZE, 0))
     if ramp.get('color_mode', 'RGB') != 'RGB': raise ValueError(f'color ramp mode {ramp["color_mode"]}')
     if kind not in ('CONSTANT', 'LINEAR', 'EASE', *SPLINE): raise ValueError(f'color ramp interpolation {kind}')
-    at = np.array([p for p, _ in stops], float); x = np.arange(SIZE)/(SIZE-1); seg = np.searchsorted(at, x, side='right')
+    at = np.array([p for p, _ in stops], float); x = np.arange(SIZE)/(SIZE-1); seg = np.r_[at, np.inf][None] > x[:, None]; seg = seg.argmax(1)      # the first stop behind x, also when key frames have put them out of order
     # the first and the last colour go on to 0 and 1, and once more beyond that for the splines
     left, right = np.r_[0., at][seg], np.r_[at, 1.][seg]; color = np.concatenate([color[:1]]*2+[color]+[color[-1:]]*2); width = right-left
     t = np.where(width > 0, (x-left)/np.where(width > 0, width, 1), np.where(seg < len(at), 1., 0.))[:, None]; a, b = color[seg+1], color[seg+2]

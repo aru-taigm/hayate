@@ -310,11 +310,8 @@ float4 hy_tex_linear(Texture2D<float4> t, float2 uv, uint extension) {
   }
 }
 // extension + 4: the Alpha output of the picture is used too. Only then Cycles divides the colour by the alpha again; without it a picture with an alpha of its own stays dark where it is transparent.
-float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
+float4 tex_read(Texture2D<float4> t, uint fl, float2 uv, uint extension, uint interpolation) {
   const bool divide = (extension & 4u) != 0u; extension &= 3u;
-  Texture2D<float4> t = ResourceDescriptorHeap[H_IMAGES + image];
-  StructuredBuffer<uint> info = ResourceDescriptorHeap[H_NULL];
-  uint fl = info[image];
   float4 r;
   if (interpolation == 2u) {   // B-spline of 4 x 4 texels from 4 bilinear lookups, as on the GPU in Cycles
     float2 s, x; t.GetDimensions(s.x, s.y); x = uv * s - 0.5f; float2 p = floor(x), f = x - p;
@@ -336,12 +333,30 @@ float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
   if (fl & 1u) r.rgb = srgb_to_linear(r.rgb);
   return r;
 }
+float4 hy_tex(uint image, float2 uv, uint extension, uint interpolation) {
+  Texture2D<float4> t = ResourceDescriptorHeap[H_IMAGES + image]; StructuredBuffer<uint> info = ResourceDescriptorHeap[H_NULL];
+  return tex_read(t, info[image], uv, extension, interpolation);
+}
+// kernel_image_udim_map(): every whole number of uv has a picture of its own. The entry of the image leads to a list behind the entries: how many tiles, then number and image of each.
+// extension & 8: only the first tile, all that Cycles loads for a box projection. It also leaves out tiles that no corner of a mesh lies in; they are kept here
+float4 hy_tex_tiles(uint image, float2 uv, uint extension, uint interpolation) {
+  StructuredBuffer<uint> info = ResourceDescriptorHeap[H_NULL]; const int2 q = int2(uv); const uint o = info[image], n = info[o], tile = 1001 + 10 * q.y + q.x; uint id = 0xffffffffu;
+  if (q.x >= 0 && q.y >= 0 && q.x < 10 && ((extension & 8u) == 0u || tile == 1001u)) for (uint i = 0; i < n; i++) if (info[o + 1u + 2u * i] == tile) { id = info[o + 2u + 2u * i]; break; }
+  if (id == 0xffffffffu) return float4(1, 0, 1, 1);      // IMAGE_MISSING_RGBA
+  Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(H_IMAGES + id)]; return tex_read(t, info[id], uv - q, extension, interpolation);
+}
 #ifdef HY_DISPLACE
 #define HY_VALUE_SLOT H_DVALUES
 #else
 #define HY_VALUE_SLOT H_VALUES
 #endif
 float3 hy_value3(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[HY_VALUE_SLOT]; return v[index].xyz; }
+float4 hy_value4(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[HY_VALUE_SLOT]; return v[index]; }
+// A colour ramp with key frames: its 257 colours are values of the frame. See HY_RAMP_LOOKUP
+float4 hy_moving_ramp(uint first, bool interpolate, float f) {
+  f = saturate(f) * 256.0f; const int i = clamp((int)f, 0, 256); const float t = f - (float)i; float4 a = hy_value4(first + i);
+  if (interpolate && t > 0.0f) a = (1.0f - t) * a + t * hy_value4(first + min(i + 1, 256)); return a;
+}
 float hy_value(uint index) { StructuredBuffer<float4> v = ResourceDescriptorHeap[HY_VALUE_SLOT]; return v[index].x; }
 float3x4 hy_world_to_camera() { return m34(F.w2c); }
 

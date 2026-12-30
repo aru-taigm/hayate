@@ -497,6 +497,11 @@ class Mat:
         if not r: self.bad(n, 'no "ramp" data in the package')
         try: T = colorband.table(r)
         except ValueError as e: self.bad(n, str(e))
+        if n.get('ramp_moves'):                                              # its table comes with every frame
+            V = self.opt['values']; i = next((i for i, x in enumerate(V) if x['material'] == self.name and x['node'] == n['name']+'#0'), None)
+            if i is None: i = len(V); V += [dict(material=self.name, node=f'{n["name"]}#{k}', socket=s, default=0.) for k in range(len(T))]
+            self.values += [i+k for k in range(len(T)) if i+k not in self.values]; q = self.mk('q', 'hy_moving_ramp(%du, %s, {0})' % (i, 'false' if r['interpolation'] == 'CONSTANT' else 'true'), self.inp(n, 'Fac', 'f', var), cost=14)
+            return (self.mk('v', '{0}.xyz', q, cost=0), 'c') if s == 'Color' else (self.comp(q, 3), 'f')
         i = self.slot(self.decls, (np.asarray(T, F).tobytes(), r['interpolation'] != 'CONSTANT'))
         q = self.mk('q', 'hy_ramp%d({0})' % i, self.inp(n, 'Fac', 'f', var), cost=12)
         return (self.mk('v', '{0}.xyz', q, cost=0), 'c') if s == 'Color' else (self.comp(q, 3), 'f')
@@ -701,25 +706,28 @@ class Mat:
             T = self.opt.get('image_names')
             if T is None: self.bad(n, 'image has no index in the package')
             i = self.slot(T, im['name'])
-        if im.get('src') not in ('FILE', 'GENERATED', 'SEQUENCE', 'MOVIE', None): self.bad(n, f'image source {im["src"]}')
+        if im.get('src') not in ('FILE', 'GENERATED', 'SEQUENCE', 'MOVIE', 'TILED', None): self.bad(n, f'image source {im["src"]}')
         it = {'Linear': 1, 'Closest': 0, 'Cubic': 2, 'Smart': 2}.get(p['interpolation'])
         ex = {'REPEAT': 0, 'EXTEND': 1, 'CLIP': 2, 'MIRROR': 3}.get(p['extension'])
         if it is None: self.bad(n, f'interpolation {p["interpolation"]}')
         if ex is None: self.bad(n, f'extension {p["extension"]}')
         self.slot(self.images, i)
         if self.alpha_read(n): ex |= 4
+        many = '_tiles' if im.get('src') == 'TILED' else ''
+        if many: self.flags.add('tiles')
         lk = self.linked(n, 'Vector')
         if p['projection'] == 'FLAT':
             if lk:
                 v = self.inp(n, 'Vector', 'v', var)
                 d = v.args[0] if v.fmt == 'float3({0}, 0.0f)' else self.mk('d', '{0}.xy', v, cost=0)
             else: d = self.uv('', var)
-            q = self.mk('q', 'hy_tex(%du, {0}, %du, %du)' % (i, ex, it), d, cost=40, reads=('img',))
+            q = self.mk('q', 'hy_tex%s(%du, {0}, %du, %du)' % (many, i, ex, it), d, cost=40, reads=('img',))
         elif p['projection'] == 'BOX':
             v = self.inp(n, 'Vector', 'v', var) if lk else self.mk('v', 'float3({0}, 0.0f)', self.uv('', var), cost=0)
             No = self.mk('v', 'hy_normal_w2o(c, c.N)', cost=12, reads=('N',))
             w = self.mk('v', 'hy_box_weights({0}, %s)' % fnum(p['projection_blend']), No, cost=20)
-            q = self.mk('q', 'hy_tex_box(%du, {0}, {1}, {2}, %du, %du)' % (i, ex, it), v, No, w, cost=90, reads=('img',))
+            if many: ex |= 8                                              # Cycles loads tile 1001 only
+            q = self.mk('q', 'hy_tex_box%s(%du, {0}, {1}, {2}, %du, %du)' % (many, i, ex, it), v, No, w, cost=90, reads=('img',))
         else: self.bad(n, f'projection {p["projection"]}')
         if s == 'Alpha': return self.mk('f', '{0}.w', q, cost=0, zero=True, one=True), 'f'
         return self.mk('v', '{0}.xyz', q, cost=0), 'c'
@@ -1533,7 +1541,7 @@ def check_tables(decls, what):
 def compile_one(index, name, tree, opt):
     m = Mat(index, name, tree, opt)
     kind, subst = m.classify(m.closures('transparency'))
-    if kind == 'binary' and (m.flags & HAIR_FLAGS or name in opt.get('on_curves', ())): kind, subst = 'non_binary', {}      # the cutout shaders know no curves
+    if kind == 'binary' and (m.flags & (HAIR_FLAGS | {'tiles'}) or name in opt.get('on_curves', ())): kind, subst = 'non_binary', {}      # the cutout shaders know no curves, and micromaps no tiles
     cut = None
     if kind == 'binary' and opt.get('no_cutout'): kind, subst = 'non_binary', {}     # reference for check/cutout_test.py
     if kind == 'binary':
