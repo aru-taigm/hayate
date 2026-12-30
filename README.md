@@ -58,7 +58,7 @@ This makes `engine\hayate.exe`, `denoise\bin` and `export\hyexp.dll`. It takes l
 python hayate_render.py scene.blend --frames 1-250 --out C:\renders\shot1
 ```
 
-The result is one EXR per frame (`0001.exr`, scene-linear RGB, half float). Stop it at any time with Ctrl+C; the same command continues where it stopped. The first start of a scene takes a minute or two longer, because shaders are compiled.
+The result is one EXR per frame (`0001.exr`, scene-linear RGB, with alpha if the film is transparent or something is a holdout, half float). Stop it at any time with Ctrl+C; the same command continues where it stopped. The first start of a scene takes a minute or two longer, because shaders are compiled.
 
 | option | meaning |
 |---|---|
@@ -73,7 +73,10 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 
 ## What works
 
-- Meshes, instances, deforming meshes with constant topology, cameras with depth of field and motion blur, motion blur of objects (moving, turning, scaling, deforming, instanced, `velocity` attribute, per-object steps and switches), sky and image environments with a sun disc
+- Perspective, orthographic and panoramic cameras (equirectangular, cube map face, mirror ball, fisheyes, central cylindrical) with depth of field and motion blur; shutter position and curve, rolling shutter
+- Transparent film, also with transparent glass; holdouts (object, collection, shader)
+- View layer: material and world override, surfaces, hair, volumes or sky left out
+- Meshes, instances, deforming meshes with constant topology, motion blur of objects (moving, turning, scaling, deforming, instanced, `velocity` attribute, per-object steps and switches), sky and image environments with a sun disc
 - Point, spot, area (square, rectangle, disk, ellipse, spread) and sun lamps, up to 256 per frame: size, soft falloff, colour, temperature, exposure, animation, instances, ray visibility, max bounces, cast shadow and multiple importance switches. Lamp nodes: an Emission shader with constant colour and strength, Blackbody included
 - Principled BSDF (base, metallic, specular, coat, sheen, anisotropy, subsurface, emission, alpha, transmission, thin wall), Glass, Refraction, Diffuse, Glossy (GGX, Beckmann, anisotropic), Metallic (F82 and physical conductor), Sheen (microfiber), Translucent, Transparent, Emission, Mix and Add Shader, Subsurface Scattering (Random Walk, Skin, Legacy and Christensen-Burley)
 - Volumes in objects and in the world (fog, haze, murky glass and water), also overlapping, nested and with the camera inside: Volume Scatter with all phase functions, Volume Absorption, Principled Volume, Volume Coefficients, emission and blackbody. Inside objects the density can vary (noise and other textures)
@@ -84,7 +87,7 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - RGB, Vector and Float Curves, Blackbody, Wavelength, Vector Rotate, Vector Transform, Normal, Tangent, Wireframe, Radial Tiling, Particle Info (Index and Random)
 - Attributes of geometry, objects, instancers (Geometry Nodes instances included) and the view layer
 - Adaptive subdivision (steps by pixels or in object space, dicing camera, off-screen scale)
-- Image sequences and movies as textures (also as environment, cutout and displacement), animated node inputs and worlds
+- UDIM textures. Image sequences and movies as textures (also as environment, cutout and displacement), animated node inputs, colour ramps and worlds
 - Simplify: subdivision, child particles, texture size limit, camera and distance culling
 - Displacement and Vector Displacement with all three displacement methods of the material (Bump Only, Displacement Only, Displacement and Bump), also on deforming meshes
 
@@ -93,10 +96,10 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame.
 - Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
 - A volume of the world that varies in space, VDB level sets, shadow caustics, thin film, the Ashikhmin variants of Glossy and Sheen
-- Shadow catchers, holdouts, light linking, transparent film, orthographic and panoramic cameras, material override
+- Shadow catchers, light linking, stereo cameras, OSL cameras
 - On hair and point clouds: volumes, displacement other than bump, Principled Hair on points, attributes of the emitter other than UV maps and colours; point clouds with uneven scale
 - Gabor Texture, IES Texture, the other outputs of Particle Info
-- Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, UDIM textures, packed movies, Pointiness together with adaptive subdivision (Cycles 5.2 itself gives other values in every render there), animated node settings other than inputs (such as the stops of a colour ramp)
+- Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, packed movies, Pointiness together with adaptive subdivision (Cycles 5.2 itself gives other values in every render there), animated node settings other than inputs and colour ramps (such as menus)
 - Viewport rendering
 
 ## Tests
@@ -106,7 +109,7 @@ blender -b --factory-startup -P tests/scenes/make_scenes.py
 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" tests/check_scenes.py
 ```
 
-This builds 59 small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (568 node setups against Cycles) and [export](export/README.md).
+This builds 71 small scenes, renders them with Cycles and Hayate and compares them. More tests: `compiler/check` (568 node setups against Cycles) and [export](export/README.md).
 
 ## How it works
 

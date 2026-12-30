@@ -41,7 +41,7 @@ frames/NNNN.json + NNNN.bin (per frame): {cam:{matrix samples over shutter: >=3 
  The engine reads exactly these keys:
   frame json "cam": {"samples":[{"t":0..1 (0=shutter open,1=close; uniform steps, odd count),"m":[16 floats row major, Blender camera world matrix (looks along -Z, NOT flipped)]}],
    "viewplane":[left,right,bottom,top] on the plane at distance 1 (full frame, sensor fit + pixel aspect + shift already applied, x right, y up), "clip":[near,far], "focus":m, "aperture_radius":m (= lens*1e-3/(2*fstop), 0 = no DOF),
-   "blades":int (0 = disk), "rotation":rad, "ratio":float, "shutter":frames (0 = no motion blur), optional "viewplane_pre"/"viewplane_post" when the lens is animated inside the shutter}
+   "blades":int (0 = disk), "rotation":rad, "ratio":float, "shutter":frames (0 = no motion blur), optional "zoom":[open,close], the size of the view plane at both ends of the shutter compared with the frame; optional "lens_kind" and "lens_values", see Cameras}
   frame json: {"frame":int, "cam":{..}, "instances":{"offset":bytes,"count":n,"stride":136}, "dynamic":[{"mesh":i,"pos":offset,"nrm":offset}], "motion": see Motion blur of objects, "values":{"<material>/<node>":x}}; NNNN.bin sits next to it. All offsets are in bytes and multiples of 16.
   scene.json world.sun: null or {"dir":[3] (towards the sun), "angular_radius":rad, "radiance_bottom":[3], "radiance_top":[3] (rgb at the lower/upper edge of the disc, sun_intensity + strength applied, no limb), "limb":0.6, "horizon":earth_intersection_angle rad}
    evaluated as in svm/sky.h: mix(bottom,top,(elev-sun_elev)/(2 r)+.5)*(1-limb*(1-sqrt(1-(a/r)^2))), added on top of env. world.env as above: texel centres, v=0 is the bottom (theta = pi*(1-v)), direction_to_equirectangular().
@@ -94,7 +94,7 @@ frames/NNNN.json + NNNN.bin (per frame): {cam:{matrix samples over shutter: >=3 
  color (rgb), color split into 2 independent halves A/B (even/odd samples), diffuse_illum (demodulated), albedo, normal, position (first hit, world, mean over samples of the majority surface), depth, object/instance id, motion (prev/next frame pixel), variance, sample count.
  Dump format: DIR/NNNN.bin (tightly packed layers, rows top to bottom, no row padding) written first, then DIR/NNNN.json =
   {version:1, frame, w, h, spp_a, spp_b, cam:{w2p:[16 floats, row major; column vectors: (X,Y,Z,W)=w2p*(x,y,z,1); pixel x = X/W, y = Y/W with (0,0)= top left CORNER of the image/crop; W = view depth >0], pos:[3],
-   coc:[aperture_radius_m, focus_distance_m, pixels_per_unit_tan]}, layers:{name:{offset, format:"f32"|"f16"|"u32", channels}}}      (camera at the shutter CENTRE)
+   coc:[aperture_radius_m, focus_distance_m, pixels_per_unit_tan], and for lenses other than perspective kind, lens:[8], place:[4] (place in the picture -> pixel)}, layers:{name:{offset, format:"f32"|"f16"|"u32", channels}}}      (camera at the shutter CENTRE)
   layers: color_a, color_b f16x3 or x4 (scene-linear mean of the even / odd samples, filter-weighted, same film as the final image); albedo x3, normal x3 (world; denoise features, Cycles definition, mean of ALL samples);
    position f32x3 (world, of the majority surface: mean over the samples that hit the majority object), object u32 (majority object index, 0xffffffff = sky); coverage f16x1 (share of samples on the majority object, optional);
    dprev, dnext f16x3 = WORLD displacement of that surface point to frame-1 / frame+1 (instance transform + deforming mesh; exactly 0 for static things). This replaces "motion in pixels": the denoiser projects with
@@ -149,10 +149,40 @@ Compiled only into materials that need it (`HY_GLASS`). Three closure types: `HY
 - Clamping of indirect light cuts bright paths at a slightly different level: +.3 % on sunlit water, nothing without clamping.
 - Lamps: chosen differently from Cycles' light tree, so the noise differs (same mean). A lamp hit does not count as a transparent bounce. From inside a sphere lamp all directions are sampled, not the hemisphere around the normal. Lamps do not appear in the denoiser features. Lamps that move inside the shutter are drawn where they are at its centre, as in Cycles.
 - A bias of +.1 to +.4 % in mean colour remains in dark foliage. Its cause is unknown. It is below the noise of a normal render.
+- Transparent film with transparent glass: behind such glass Cycles leaves out what a path sees of the background, but not what light sampling finds there. These light samples are large and rare, so *Clamping > Indirect Light* cuts off a lot of them, in Cycles more than in Hayate, which weighs several candidates at a time. Measured with a clamp of 4: up to +10 % at the edges of rough glass; without clamping the pictures agree (test scene `clear_glass`).
 - Cutouts that are only on or off (alpha through Greater Than and the like) let rays pass in the hardware, so the holes do not count for the limit of transparent surfaces. In Cycles they do: where paths reach the limit, Cycles is darker. Measured on a ball of leaves: +8 % (blue +13 %) with a limit of 8, nothing with 32; with 6000 cards that are mostly holes +4 to +5 % with 32. Alpha straight from a picture counts as in Cycles.
 - Where the shading normal differs from the face (smooth faces, bump), some light directions are in front of the normal but behind the face. No BSDF sample finds them, so Cycles counts them only with the MIS weight of its own light sampling, and the picture depends on those probabilities. `env_share` repeats them for the world (sky with sun: one sample in five goes to the map; one colour: never). With lamps, `tree_pick()` (lamps.hlsli) computes how often Cycles' light tree ends at the world or at a lamp: the root (all lamps but suns as one node) and the leaf with suns and world as in Cycles, the lamps below the root as one leaf. Meshes that Cycles samples as lights belong to that one node too (see below). In a real scene the wall next to small lamps inside glowing covers that are hidden from shadow rays came out up to 30 % brighter than in Cycles; there Cycles itself changes by a similar amount when its light tree is switched off.
 - Two surfaces in exactly the same place: which one a ray hits is up to rounding, in Cycles too. In one real scene a wall had a second, invisible copy for shadows; Cycles darkened it in patches. Hayate now does so too, but not to the same amount: on roads with such copies it was 1.5 % darker than Cycles, before it was 9 % brighter.
-- Seeds: the noise pattern follows the frame number (`--seed` of the engine shifts it). The scene's own seed is not used. Without volumes and with `--no-cache` two renders of a frame are equal bit by bit. With volumes some pixels get other noise each time (same mean); the cause is not known yet.
+- Seeds: the noise pattern follows the frame number (`--seed` of the engine shifts it). The scene's own seed is not used. With `--no-cache` two renders of a frame are equal bit by bit (`check_scenes.py --repeat`); the material cache fills in the order of the GPU, so with it the noise of some pixels differs.
+
+## Transparent film and holdouts
+Compiled only with `HY_ALPHA=1` (`render.alpha` in scene.json: transparent film, a holdout object, collection or shader). The EXR then has an alpha channel.
+- `render.clear`: the background is left out of the picture. `clear_glass`: also behind glass up to this roughness (alpha of GGX), -1 for none. Bit 256 of `hidden` of an instance: holdout.
+- As in Cycles the alpha belongs to the path that the camera sees straight through: `film_clear()` adds what gets to the background or to a holdout.
+- Russian roulette starts after the first bounce in Cycles, and with it the alpha of a path would be lost. `rr_prob()` follows the same rule.
+- Test scenes: `film_clear`, `holdouts`, `clear_glass`.
+
+## Cameras
+`lens_kind` of a frame: 0 perspective (left out), 1 orthographic, 2 to 8 panoramas; the list, both ways between picture and direction, and what the eight `lens_values` are stand in `engine/shaders/lens.hlsli`, which the denoiser uses too.
+- The view plane of an orthographic camera is in metres, that of a panorama goes from 0 to 1 (with shift and border).
+- Samples outside of a round picture count: they are black, and opaque. A slot goes on to its next sample at once.
+- At the edge of a round picture the next pixel has no direction. Cycles normalises a vector of length 0 there, and a material with bump gets no light. Hayate takes the other neighbour, so its edge is not darker.
+- Simplify's camera culling does nothing for panoramas, as in Cycles. Stereo and OSL cameras are refused.
+- Test scenes: `ortho`, `panoramas`.
+
+## Shutter
+- With *Start on Frame* and *End on Frame* Cycles takes geometry, instances, lamps, the place of the camera and its focal length from the middle of the shutter, but materials, the world, focus, aperture and shift from the frame itself. The exporter does the same.
+- `render.shutter`: 256 times, the inverse of the shutter curve, when it is not flat; Cycles reads the curve in its own way, `shutter_table()` repeats that. `render.rolling`: rolling shutter.
+- Test scenes: `shutter_start`, `shutter_end`.
+
+## View layer
+The material and the world override are put in before anything is read. Surfaces, hair, volumes, the sky or motion blur that the view layer leaves out are left out by the exporter. Test scenes: `override`, `filters`.
+
+## UDIM
+An image with `tiles: [[number, index], ...]` in scene.json has no pixels of its own; every tile is an image like any other. The entry of the image in the table of flags leads to that list (`hy_tex_tiles()`).
+- As in Cycles, a place without a tile is magenta, and places between -1 and 0 belong to the first tile.
+- Cycles only loads tiles that a corner of a mesh lies in. One large face across several tiles is magenta in the others; Hayate shows them. For box projection Cycles loads tile 1001 alone, and so does Hayate.
+- Test scene: `udim`.
 
 ## Displacement that moves vertices
 - The offset is evaluated by a compute shader (`displace.hlsl`) once per vertex, at the first triangle corner that uses it. After it, normals follow the rules of Cycles (`engine/src/mesh.cpp`): vertex normals are the sum of the unit normals of the moved triangles; corner normals (sharp edges, custom normals) get the change of the vertex normal added.
@@ -230,7 +260,7 @@ Findings about Cycles:
 - The light tree counts the sun of a sky texture as part of the world's energy.
 
 ## Things that change from frame to frame
-- Node inputs: an unlinked input with key frames or a driver becomes a node of type `ANIM` in the tree; its value is read from `values` of the frame, like Value and RGB nodes (`hy_value`, `hy_value3`). All other inputs stay constants in the shader. An animated setting that is not an input (a menu, a colour ramp stop) is refused.
+- Node inputs: an unlinked input with key frames or a driver becomes a node of type `ANIM` in the tree; its value is read from `values` of the frame, like Value and RGB nodes (`hy_value`, `hy_value3`). All other inputs stay constants in the shader. An animated setting that is not an input (a menu) is refused, except the stops of a colour ramp: the 257 colours of its table are values of the frame, `<material>/<node>#0` to `#256` (`hy_moving_ramp()`).
 - Pictures: an image whose texels change has `"moves": true` in scene.json. A frame that needs another picture lists it in `images`: `{index,file,key,w,h,channels,format}`. `key` names the source (file and frame), the engine keeps the picture until the key changes, and the material cache includes it.
 - Sky: a frame whose world differs from the exported one has `world` (as in scene.json, without tree and volume); the pictures are baked again. A frame without it uses the one of scene.json.
 - `files` of a frame lists the files that belong to it alone; the engine deletes them with `--consume`.

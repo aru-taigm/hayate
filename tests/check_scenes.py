@@ -18,7 +18,7 @@ if set(ask)-set(REF): sys.exit(f'no reference for {sorted(set(ask)-set(REF))}: r
 if not names: sys.exit('no references: run tests/scenes/make_scenes.py first')
 
 
-MORE = {'sky_large': 16, 'clear_glass': 4}      # times as many samples, for scenes with more noise
+MORE = {'sky_large': 16, 'clear_glass': 4, 'mixed': 4}      # times as many samples, for scenes with more noise
 WORST = {'lamps_sky': .011, 'covers': .008}   # largest tile, for scenes whose subject is a small difference
 
 def read(p):
