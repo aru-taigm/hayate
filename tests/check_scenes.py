@@ -3,7 +3,7 @@
 """Renders the small test scenes with Hayate and compares them with their Cycles references. Make the scenes first (tests/scenes/make_scenes.py).
   BLENDER_PYTHON check_scenes.py [names] [--spp 256] [--warp] [--denoise temporal|oidn | --repeat]
 BLENDER_PYTHON is the python.exe inside Blender's own folder (it has numpy and OpenImageIO). --warp renders on the CPU: slow, but needs no graphics card.
-Passes when the mean colour of the picture and of its 32 px tiles agrees with Cycles: whole picture within 0.5 % (or without the four pixels that differ most: one of them can be a thousand times as bright as the rest), tiles within what noise allows (scenes in WORST: every tile), also every channel of a tile by itself and the difference as the eye sees it, see by_tile(). An alpha channel is compared too: mean within .002, 8 px tiles within .02.
+Passes when the mean colour of the picture and of its 32 px tiles agrees with Cycles: whole picture within 0.5 % (or without the four pixels that differ most: one of them can be a thousand times as bright as the rest), tiles within what noise allows (scenes in WORST: every tile), also every channel of a tile by itself and the difference as the eye sees it, see by_tile(). An alpha channel is compared too: mean within .002, 8 px tiles within .02. Light that the engine had to drop because it was no finite number fails too, see dropped().
 --denoise renders with a quarter of the samples, once with and once without that denoiser. Passes when the denoised picture is at least 15 % closer to Cycles as the eye sees it, and no more than 2 % off in its mean colour.
 --repeat renders twice without the material cache. Passes when both pictures are equal, bit by bit."""
 import sys, os, re, glob, subprocess
@@ -59,6 +59,9 @@ def by_tile(x, g, n=32):
 def render(n, fr, out, spp, denoise, *more):
     cmd = [sys.executable, os.path.join(ROOT, 'hayate_render.py'), os.path.join(HERE, 'scenes', f'test_{n}.blend'), '--out', out, '--frames', ','.join(map(str, fr)), '--spp', str(spp), '--denoise', denoise, '--overwrite']
     r = subprocess.run(cmd+(['--engine-arg=--warp'] if warp else [])+list(more), capture_output=True, text=True, encoding='utf-8', errors='replace'); return '' if not r.returncode else (r.stdout+r.stderr)[-3000:]
+def dropped(out):
+    """Contributions of the last render that were infinite or no numbers, by frame. The engine leaves them out: the picture stays clean, but light is missing."""
+    s = open(os.path.join(out, 'hayate_render.log'), encoding='utf-8', errors='replace').read(); return {int(f): int(n) for f, n in re.findall(r'\[warn\] frame (-?\d+): (\d+) non finite contributions', s[s.rfind(' ---- '):])}
 
 
 bad = 0
@@ -80,6 +83,7 @@ for n in () if den or '--repeat' in A else names:
     out = os.path.join(ROOT, 'out', 'tests', n); fr = REF[n]
     e = render(n, fr, out, spp*MORE.get(n, 1), 'none')
     if e: bad += 1; print(f'{n}: FAILED\n{e}'); continue
+    lost = dropped(out)
     for f in fr:
         x, g = read(f'{out}/{f:04d}.exr'), read(os.path.join(HERE, 'scenes', f'ref_{n}_{f:04d}.exr'))
         if x.shape != g.shape: bad += 1; print(f'{n} {f}: size {x.shape}, reference {g.shape}'); continue
@@ -87,6 +91,6 @@ for n in () if den or '--repeat' in A else names:
         ok = np.isfinite(x).all() and min(np.abs(mean).max(), np.abs(rest).max()) < .005 and np.percentile(e, 95) < .03 and e.max() < WORST.get(n, 9) and np.percentile(c, 95) < .03 and sure.max() < .02 and np.percentile(eye, 95) < .5 and eye[(z > SURE).any(-1)].max(initial=0) < 1 and np.abs(thin).max() < LINES.get(n, 10); alpha = ''
         if ga.size: d = tiles(xa, 8)-tiles(ga, 8); m = xa.mean()-ga.mean(); ok &= abs(m) < .002 and np.abs(d).max() < .04 and (np.abs(d) < np.maximum(.02, SURE/8*cut(xa-ga, 8).std((1, 3))[..., 0])).all(); alpha = f'   alpha: mean {m:+.4f}, worst {np.abs(d).max():.3f}'
         if gs.size: d = tiles(xs, 16)-tiles(gs, 16); m = np.abs((xs-gs).mean((0, 1))).max(); ok &= m < .002 and np.abs(d).max() < .02; alpha += f'   shadow pass: mean {m:.4f}, worst {np.abs(d).max():.3f}'
-        bad += not ok
-        print(f'{n:10} {f}: mean colour '+' '.join(f'{100*v:+.2f}%' for v in mean)+f'   tiles: median {100*np.median(e):.2f}%, worst {100*e.max():.1f}%, one channel {100*c.max():.1f}% ({100*sure.max():.1f}% beyond noise)   colour difference: 95% below {np.percentile(eye, 95):.2f}, worst {eye.max():.2f}{alpha}   lines {thin.max():+.1f} {thin.min():+.1f}   '+('ok' if ok else 'DIFFERENT'), flush=True)
+        ok &= f not in lost; bad += not ok
+        print(f'{n:10} {f}: mean colour '+' '.join(f'{100*v:+.2f}%' for v in mean)+f'   tiles: median {100*np.median(e):.2f}%, worst {100*e.max():.1f}%, one channel {100*c.max():.1f}% ({100*sure.max():.1f}% beyond noise)   colour difference: 95% below {np.percentile(eye, 95):.2f}, worst {eye.max():.2f}{alpha}   lines {thin.max():+.1f} {thin.min():+.1f}   '+(f'dropped {lost[f]}   ' if f in lost else '')+('ok' if ok else 'DIFFERENT'), flush=True)
 print('all ok' if not bad else f'{bad} problem(s)'); sys.exit(bool(bad))
