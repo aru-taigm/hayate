@@ -29,6 +29,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define H_MATFLAG     15  // StructuredBuffer<uint> MF_*
 #define H_GEO         16  // up to 8 geometry chunks (ByteAddressBuffer)
 #define H_GEO_MAX     8
+#define H_TLAS_CATCH  24  // only the shadow catchers, see HY_CATCHER in film.hlsli
 // UAVs
 #define U_RAY         32  // float4[2]: origin,tmin | dir,tmax
 #define U_PATH        33  // PathRec
@@ -82,6 +83,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define SEES_SELF     0x80000000u         // sign of tmin of a shadow ray that is meant to hit the triangle it starts on
 #define U_SELF        (U_DOUT + 51)       // uint2 per slot: instance and triangle (or curve) the ray starts on
 #define U_ALPHA       (U_DOUT + 52)       // float per slot: how much of the background its samples have seen, only with HY_ALPHA
+#define U_CATCH       (U_DOUT + 53)       // CATCH_N float4 per slot, only with HY_CATCHER, see film.hlsli
 #define H_GRID        (U_DOUT + 49)       // GridRec of the meshes that stand for volumes with grids
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096
@@ -144,6 +146,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define VOLUME_MASK    128 // bit of the instance mask: some material has a volume. The others are HY_VIS_*
 
 #define INST_HOLDOUT   256 // bit of InstRec.hidden: cuts a hole into the picture
+#define INST_CATCHER   512 // the same: shadow catcher
 
 // stream kinds: components | (fmt << 4) | (domain << 8)
 #define ST_F32     0
@@ -214,6 +217,7 @@ struct ShadowRec { float3 P; float tmin; float3 D; uint tbounce; float3 L; uint 
 #define LF_GLOSSY    512u
 #define LF_TRANSMIT  1024u
 #define LF_VOLUME    2048u
+#define LF_CATCHER   4096u    // shines on shadow catchers in the picture without other objects
 #define HY_MAX_LAMPS 256
 struct LampRec {
   float3 co; uint flags;
@@ -264,6 +268,9 @@ struct FrameCB {
 #define FF_ROLLING    64
 #define SHUTTER_N     256
 #define FF_CLEAR      16  // the background is left out of the picture
+#define FF_CATCH_PASS 128 // second pass over the samples that reached a shadow catcher: only the catchers are there
+#define FF_CATCH_OVER 256 // what the catchers hide is put behind their shadow
+#define FF_CATCH_APART 512 // the shadow stays out of the picture, it gets a layer of its own
 struct PassCB { uint a, b, c, d; };
 #ifdef __cplusplus
 }

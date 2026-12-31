@@ -5,6 +5,12 @@
 cbuffer L : register(b2) { uint4 off0, off1, off2; };   // color, color_a, color_b, albedo | normal, position, object, coverage | dprev, dnext, -, -
 // f32tof16 rounds towards zero, so round to the nearest half first
 uint2 h4(float4 v) { uint4 h = f32tof16(asfloat((asuint(clamp(v, -65504.0f, 65504.0f)) + 0x1000u) & ~0x1fffu)); return uint2(h.x | (h.y << 16), h.z | (h.w << 16)); }
+#if HY_CATCHER
+// film_calculate_shadow_catcher(): what is left of the light. on: light on the catchers (w: samples that saw one), free: the same without other objects, a: alpha of the whole picture
+float3 catch_ratio(float4 on, float3 free, float a) {
+  const float3 r = on.w > 0.0f ? select(free != 0.0f, on.rgb / select(free != 0.0f, free, 1.0f), 1.0f) : 1.0f; return (1.0f - a) + a * r;
+}
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= F.w || id.y >= F.h) return;
@@ -18,7 +24,23 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_ALPHA
   { RWStructuredBuffer<float> al = ResourceDescriptorHeap[U_ALPHA]; float t = 0.0f; for (uint z = 0; z < F.slots_per_pixel; z++) t += al[first + z]; alpha = saturate(1.0f - t / max(n, 1.0f)); }
 #endif
+#if HY_CATCHER
+  // film_calculate_shadow_catcher_matte_with_shadow(). Layers from off2.z on: shadow, what is behind (w: alpha without shadow), and for the denoiser the shadow of both halves and a grey albedo
+  {
+    RWStructuredBuffer<float4> cb = ResourceDescriptorHeap[U_CATCH]; float4 c[5]; uint x, y; [unroll] for (x = 0; x < 5u; x++) c[x] = 0.0f;
+    for (y = 0; y < F.slots_per_pixel; y++) for (x = 0; x < 5u; x++) c[x] += cb[(first + y) * 5u + x];
+#if HY_VOLUME
+    for (y = 0; y < F.slots_per_pixel; y++) for (x = 0; x < 5u; x++) c[x] += cb[(F.nslots + first + y) * 5u + x];
+#endif
+    const float3 r = catch_ratio(c[0] + c[1], c[2].rgb + c[3].rgb, alpha), M = (A.rgb + B.rgb) / max(n, 1.0f), back = c[4].rgb / max(n, 1.0f); const float am = saturate(1.0f - c[4].w / max(n, 1.0f)), all_ = (1.0f - am) * (1.0f - saturate(avg3(r))) + am;
+    const uint size = (F.w * F.h * 8u + 15u) & ~15u, at = off2.z + i * 8u;
+    o.Store2(off0.x + i * 8, h4(F.flags & FF_CATCH_APART ? float4(M, am) : F.flags & FF_CATCH_OVER ? float4(M + back * (1.0f - all_), 1.0f) : float4(M, all_)));
+    o.Store2(at, h4(float4(r, c[0].w + c[1].w > 0.0f))); o.Store2(at + size, h4(float4(back, am)));
+    if (F.flags & FF_AOV) { o.Store2(at + 2u * size, h4(float4(catch_ratio(c[0], c[2].rgb, alpha), 1.0f))); o.Store2(at + 3u * size, h4(float4(B.w > 0.0f ? catch_ratio(c[1], c[3].rgb, alpha) : catch_ratio(c[0], c[2].rgb, alpha), 1.0f))); o.Store2(at + 4u * size, h4(float4(0.5f, 0.5f, 0.5f, 1.0f))); }
+  }
+#else
   o.Store2(off0.x + i * 8, h4(float4((A.rgb + B.rgb) / max(n, 1.0f), alpha)));
+#endif
   if (!(F.flags & FF_AOV)) return;
   o.Store2(off0.y + i * 8, h4(float4(A.rgb / max(A.w, 1.0f), 1.0f))); o.Store2(off0.z + i * 8, h4(float4((B.w > 0 ? B.rgb / max(B.w, 1.0f) : A.rgb / max(A.w, 1.0f)), 1.0f)));
   RWStructuredBuffer<AovRec> aov = ResourceDescriptorHeap[U_AOV]; AovRec a = aov[first]; float3 al = a.albedo, no = a.normal;

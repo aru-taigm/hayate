@@ -152,6 +152,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   float3 P, D; Near n; bool ok = s.flags & SSS_DISK ? disk(ray[slot * 2].xyz, s, p.thr, P, D, n) : random_walk(ray[slot * 2].xyz, ray[slot * 2 + 1].xyz, s, h.prim, p.thr, P, D, n);
   if (!ok || !all(isfinite(p.thr))) { key[slot] = KEY_DEAD; return; }
 #if HY_VOLUME
+#if HY_CATCHER
+  vx_off = (F.flags & FF_CATCH_PASS) != 0;
+#endif
   { // volumes that begin or end between the two points: integrator_volume_stack_update_for_subsurface()
     const float3 O = ray[slot * 2].xyz, E = P + D * n.t - O; const float l = length(E); float t0 = 0.0f; VStack st = vs_load(slot);
     for (uint k = 0; k < 4096u && l > 0.0f; k++) { const float end = vx_find(O, E / l, t0, l, 127u); for (uint i = 0; i < vx_n; i++) vs_cross(st, vx_e[i]); if (!vx_more) break; t0 = vx_next(end); }

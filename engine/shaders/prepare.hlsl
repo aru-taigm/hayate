@@ -68,7 +68,10 @@ bool start_path(uint slot, uint k) {
     P0 = float3(l, 0.0f); D = normalize(c * F.focus - P0);
   }
   float3x3 R; float3 pos; cam_at(tl.x, R, pos);
-  RWStructuredBuffer<float4> film = ResourceDescriptorHeap[U_FILM]; film[slot * 2 + (g_sample & 1u)].w += 1.0f;
+#if HY_CATCHER
+  if (!(F.flags & FF_CATCH_PASS))
+#endif
+  { RWStructuredBuffer<float4> film = ResourceDescriptorHeap[U_FILM]; film[slot * 2 + (g_sample & 1u)].w += 1.0f; }
   P0 = float3(P0.xy, -P0.z); D = float3(D.xy, -D.z);            // Blender cameras look along -z
   float n = F.cam_near * zinv, dP = n * dD, far = F.cam_far * zinv - n;
   [branch] if (F.cam_type != LENS_PERSPECTIVE) { n = 0.0f; float2 l = 0.0f; if (F.aperture > 0.0f) l = aperture_at(tl.yz); if (!lens_ray(v, ps, l, P0, D, dP, dD, far)) return false; }

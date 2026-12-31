@@ -34,6 +34,8 @@ SamplerState S_env : register(s8);
 #define PF_AOV_DONE 256u
 #define PF_AWAY 1024u           // the camera does not see straight through to here any more: what follows is no part of the alpha channel
 #define PF_SSS 512u             // the hit is where the path comes out of an object: shaded as a diffuse surface
+#define PF_CATCHER 2048u        // the camera has seen a shadow catcher on this path: what follows belongs to its shadow
+#define SHADOW_CATCHER 0x8000u  // the same as a bit of ShadowRec.tbounce
 
 #define MAX_GROUPS 65535u       // of one dispatch in x; the queues of the shadow rays can be longer when there are volumes
 uint queue_index(uint3 id) {
@@ -225,6 +227,7 @@ uint tri_slot(uint prim) {
 }
 uint2 tri_binding(uint prim) { StructuredBuffer<uint2> b = ResourceDescriptorHeap[H_BIND]; return b[g_mesh.bind + tri_slot(prim)]; }   // material, first stream
 uint mat_flags(uint m) { return rd(H_MATFLAG, m); }
+uint object_kind(uint inst) { StructuredBuffer<InstRec> b = ResourceDescriptorHeap[H_INST]; return b[inst].hidden; }      // INST_*
 
 float4 stream_at(uint2 s, uint elem) {
   uint n = s.y & 15u, fmt = (s.y >> 4) & 15u;

@@ -22,14 +22,19 @@ def driver():
     return hayate_render
 
 
-def read_rgba(p, w, h):
-    """EXR -> RGBA float の一列（Blender の並び: 下の行が先）。load_from_file は層の名前がない EXR を読まないので、自分で読む。"""
+def shadow_pass(view_layer):
+    """影を別のパスにする設定（Cycles の「ビューレイヤー > パス > ライト > シャドウキャッチャー」）か。"""
+    return bool(getattr(getattr(view_layer, 'cycles', None), 'use_pass_shadow_catcher', False))
+
+
+def read_picture(p, w, h):
+    """EXR -> RGBA と、あれば Shadow Catcher の RGB。どちらも float の一列（Blender の並び: 下の行が先）。load_from_file は層の名前がない EXR を読まないので、自分で読む。"""
     import numpy as np, OpenImageIO as oiio
     i = oiio.ImageInput.open(p)
     if not i: raise RuntimeError(f'できた絵を読めません: {p}')
     a = i.read_image(format='float'); i.close()
-    out = np.ones((h, w, 4), 'f4'); out[..., :a.shape[2]] = a[::-1]
-    return out.ravel()
+    out = np.ones((h, w, 4), 'f4'); out[..., :min(a.shape[2], 4)] = a[::-1, :, :4]
+    return out.ravel(), a[::-1, :, 4:7].ravel() if a.shape[2] == 7 else None
 
 
 def stop():
@@ -54,6 +59,10 @@ class HayateSettings(bpy.types.PropertyGroup):
 
 class HayateEngine(bpy.types.RenderEngine):
     bl_idname = 'HAYATE'; bl_label = 'Hayate'; bl_use_preview = False; bl_use_postprocess = True
+
+    def update_render_passes(o, scene, view_layer):
+        o.register_pass(scene, view_layer, 'Combined', 4, 'RGBA', 'COLOR')
+        if shadow_pass(view_layer): o.register_pass(scene, view_layer, 'Shadow Catcher', 3, 'RGB', 'COLOR')
 
     def render(o, depsgraph):
         try: o._render(depsgraph.scene)
@@ -94,7 +103,11 @@ class HayateEngine(bpy.types.RenderEngine):
                 time.sleep(.05)
         p = os.path.join(S['out'], f'{f:04d}.exr'); size = H.exr_size(p)
         if not size: raise RuntimeError(f'できた絵を読めません: {p}')
-        res = o.begin_result(0, 0, *size); res.layers[0].passes['Combined'].rect.foreach_set(read_rgba(p, *size)); o.end_result(res)
+        rgba, shadow = read_picture(p, *size)
+        if shadow is not None: o.add_pass('Shadow Catcher', 3, 'RGB')
+        res = o.begin_result(0, 0, *size); P = res.layers[0].passes; P['Combined'].rect.foreach_set(rgba)
+        if shadow is not None: P['Shadow Catcher'].rect.foreach_set(shadow)
+        o.end_result(res)
         if not anim: stop()
 
     def _start(o, H, scene, den, crop):

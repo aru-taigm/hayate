@@ -148,8 +148,15 @@ void main(uint3 id : SV_DispatchThreadID) {
   const bool only_clear = false;
 #endif
   Surface s;
+#if HY_CATCHER
+  // The second pass has to find the same as the first, so what the camera sees and the catchers are always evaluated in full
+  const uint kind_ = object_kind(h.inst); const bool again = (F.flags & FF_CATCH_PASS) != 0;
+#define HY_EXACT || !(fl & PF_AWAY) || (kind_ & INST_CATCHER)
+#else
+#define HY_EXACT
+#endif
 #if HY_CACHE
-  CacheKey ck; bool cached = cache_key(c, p, bn.x, ck); HyStatic y; uint w[HY_STATIC_WORDS]; uint rh = hash_hp(g_seed ^ hash_hp(g_sample * 64u + g_dim));
+  CacheKey ck; bool cached = cache_key(c, p, bn.x, ck); if (false HY_EXACT) cached = false; HyStatic y; uint w[HY_STATIC_WORDS]; uint rh = hash_hp(g_seed ^ hash_hp(g_sample * 64u + g_dim));
 #endif
 #if HY_CACHE == 1
   bool found = false; [branch] if (cached && u2f(rh) >= (c.bounce > 0 ? F.cache_p2 : F.cache_p1)) found = cache_read(ck, w);
@@ -166,6 +173,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 #else
   material_eval(c, s);
 #endif
+#if HY_CATCHER
+  if (seen && !(fl & PF_CATCHER) && (kind_ & (INST_CATCHER | INST_HOLDOUT)) == INST_CATCHER) {      // integrator_split_shadow_catcher()
+    fl |= PF_CATCHER;
+    if (!again) { film_catch(slot, g_sample & 1u, float4(0, 0, 0, 1)); film_catch(slot, 4u, float4(F.flags & FF_CATCH_OVER ? film_clamp(p.thr * sky_seen(r1.xyz), -1) : 0.0f, avg3(p.thr))); }
+#if HY_VOLUME
+    else { VStack st; [unroll] for (uint i = 0; i < VS_N; i++) st.e[i] = VS_NONE; vs_store(slot, st); }
+#endif
+  }
+#endif
 #if HY_ALPHA
   if (seen) {      // integrate_surface_holdout()
     StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; float3 hole = 0.0f;
@@ -173,12 +189,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 #ifdef HY_HOLDOUT
     else hole = s.holdout;
 #endif
-    if (any(hole != 0.0f)) film_clear(slot, avg3(hole * p.thr));
+    if (any(hole != 0.0f)) film_clear(slot, avg3(hole * p.thr), fl);
     if (all(hole == 1.0f)) { key[slot] = KEY_DEAD; return; }
   }
 #endif
 #if HY_EMISSIVE
-  if (!out_ && any(s.emission != 0.0f)) film_add(slot, k, film_clamp(p.thr * s.emission, int(c.bounce) - 1));
+  if (!out_ && any(s.emission != 0.0f)) film_add(slot, k, film_clamp(p.thr * s.emission, int(c.bounce) - 1), fl);
 #endif
   if ((F.flags & FF_AOV) && !out_) {
     if (!(fl & PF_AOV_DONE) && avg3(s.transparency) < 0.5f) { aov_hit(slot, c); fl |= PF_AOV_DONE; }
@@ -244,6 +260,9 @@ void main(uint3 id : SV_DispatchThreadID) {
       float prob; int i = lamp_pick(c.P, rng1(DIM_LAMP), prob);
       if (i >= 0) {
         LampRec l = lamp_get(i); float3 E; float pl;
+#if HY_CATCHER
+        if (again && !(l.flags & LF_CATCHER)) {} else
+#endif
         if (c.bounce <= l.max_bounces && lamp_sample(l, c.P, rng2(DIM_LAMP_UV), Pl, Dl, tl, E, pl) && pl > 0.0f) {
           Surface se = s;   // closures that the lamp is invisible to contribute nothing, the pdf stays
 #if HY_SLOTS > 0
@@ -266,6 +285,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_LAMPS
     float al = sum3(Ll); at += al;
 #endif
+#if HY_CATCHER
+    if (again && !(fl & PF_CATCHER)) at = 0.0f;
+#endif
     if (at > 0.0f && isfinite(at)) {
       float ps = as_ / at; bool sun = ul.z < ps; float3 L = sun ? Ls / ps : Le / (1.0f - ps), D = sun ? Ds : De;
 #if HY_LAMPS
@@ -280,7 +302,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_LAMPS
         float tmax = HY_FLT_MAX; if (lamp && tl < HY_FLT_MAX) { float3 v = Pl - sr.P; tmax = length(v); sr.D = v / tmax; }
         sr.tbounce |= c.bounce << 16; sr.pad = asuint(tmax);
-        if (lamp && !lamp_shadow) film_add(slot, k, film_clamp(sr.L, int(c.bounce))); else {
+        if (lamp && !lamp_shadow) film_add(slot, k, film_clamp(sr.L, int(c.bounce)), fl); else {
+#endif
+#if HY_CATCHER
+        if (fl & PF_CATCHER) sr.tbounce |= SHADOW_CATCHER;
 #endif
         sb[slot] = sr;
 #if HY_VOLUME
@@ -301,6 +326,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   p.thr *= f / pdf;
   if (!all(isfinite(p.thr))) { RWStructuredBuffer<uint> n = ResourceDescriptorHeap[U_COUNT]; InterlockedAdd(n[CNT_BAD], 1u); key[slot] = KEY_DEAD; return; }
 
+#if HY_CATCHER
+  if (again && !(fl & PF_CATCHER) && !(label & HY_LABEL_TRANSPARENT) && (!(label & HY_LABEL_TRANSMIT) || (label & (HY_LABEL_DIFFUSE | HY_LABEL_SUBSURFACE)) || !(hy_sampled_rough <= F.clear_alpha2))) { key[slot] = KEY_DEAD; return; }      // it can not see a shadow catcher any more
+#endif
 #if HY_SSS
 #if HY_HAIR
   if ((label & HY_LABEL_SUBSURFACE) && mesh_kind()) { key[slot] = KEY_DEAD; return; }      // no inside to walk through
@@ -366,6 +394,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 #else
   uint depth = sr.pad;
 #endif
+#if HY_CATCHER
+  const uint caught = sr.tbounce & SHADOW_CATCHER; sr.tbounce &= ~SHADOW_CATCHER;
+#endif
 #if HY_VOLUME
   RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv; InterlockedOr(key[slot], bit, kv);
 #else
@@ -387,6 +418,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   sr.L *= material_transparency(c); sr.tmin = asfloat(asuint(next_t(h.t)) | (asuint(sr.tmin) & SEES_SELF));
 #if HY_LAMPS
   sr.tbounce |= depth << 16;
+#endif
+#if HY_CATCHER
+  sr.tbounce |= caught;
 #endif
   if (!(max3(sr.L) > 0.0f)) return;
 #if HY_VOLUME

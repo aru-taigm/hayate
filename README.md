@@ -58,7 +58,7 @@ This makes `engine\hayate.exe`, `denoise\bin` and `export\hyexp.dll`. It takes l
 python hayate_render.py scene.blend --frames 1-250 --out C:\renders\shot1
 ```
 
-The result is one EXR per frame (`0001.exr`, scene-linear RGB, with alpha if the film is transparent or something is a holdout, half float). Stop it at any time with Ctrl+C; the same command continues where it stopped. The first start of a scene takes a minute or two longer, because shaders are compiled.
+The result is one EXR per frame (`0001.exr`, scene-linear RGB, with alpha if the film is transparent or something is a holdout or shadow catcher, half float). Stop it at any time with Ctrl+C; the same command continues where it stopped. The first start of a scene takes a minute or two longer, because shaders are compiled.
 
 | option | meaning |
 |---|---|
@@ -75,6 +75,7 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 
 - Perspective, orthographic and panoramic cameras (equirectangular, cube map face, mirror ball, fisheyes, central cylindrical) with depth of field and motion blur; shutter position and curve, rolling shutter
 - Transparent film, also with transparent glass; holdouts (object, collection, shader)
+- Shadow catchers: the shadow in the alpha channel, or as the pass *Shadow Catcher* with its colours (View Layer > Passes > Light > Shadow Catcher), also denoised
 - View layer: material and world override, surfaces, hair, volumes or sky left out
 - Meshes, instances, deforming meshes with constant topology, motion blur of objects (moving, turning, scaling, deforming, instanced, `velocity` attribute, per-object steps and switches), sky and image environments with a sun disc
 - Point, spot, area (square, rectangle, disk, ellipse, spread) and sun lamps, up to 256 per frame: size, soft falloff, colour, temperature, exposure, animation, instances, ray visibility, max bounces, cast shadow and multiple importance switches. Lamp nodes: an Emission shader with constant colour and strength, Blackbody included
@@ -96,7 +97,7 @@ Bounces, clamping and the pixel filter come from the Cycles settings of the scen
 - Lamps with textures, IES, Light Falloff or other nodes, portals, light or shadow linking, area spread below 1 degree, more than 256 lamps in a frame.
 - Emissive materials light the scene, but are only found by chance, so small bright ones are noisy
 - A volume of the world that varies in space, VDB level sets, shadow caustics, thin film, the Ashikhmin variants of Glossy and Sheen
-- Shadow catchers, light linking, stereo cameras, OSL cameras
+- Shadow catchers with a volume, light linking, stereo cameras, OSL cameras
 - On hair and point clouds: volumes, displacement other than bump, Principled Hair on points, attributes of the emitter other than UV maps and colours; point clouds with uneven scale
 - Gabor Texture, IES Texture, the other outputs of Particle Info
 - Motion blur of objects in scenes that are moved by a `--hook` script (only the camera there), meshes whose number of vertices changes, packed movies, Pointiness together with adaptive subdivision (Cycles 5.2 itself gives other values in every render there), animated node settings other than inputs and colour ramps (such as menus)

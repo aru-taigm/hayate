@@ -42,6 +42,7 @@ def lens_direction(k, v, x, y):
 class Unsupported(RuntimeError): pass
 VISIBLE = dict(visible_camera=1, visible_transmission=2, visible_diffuse=4, visible_glossy=8, visible_volume_scatter=16, visible_shadow=96)      # HY_VIS_*
 HOLDOUT = 256      # INST_HOLDOUT, in the same number
+CATCHER = 512      # INST_CATCHER, the same
 class LateDynamic(RuntimeError): pass
 class Stale(RuntimeError): pass
 
@@ -655,7 +656,7 @@ class Exporter:
         return value(e.inputs['Color'], True)*value(e.inputs['Strength'], False)
     def lamp_records(o):
         out = []
-        for ob, m, inst in o.lamp_list:
+        for ob, m, by_parent in o.lamp_list:
             E = ob.evaluated_get(o.dg); L = E.data; c = L.cycles; n = ob.name
             if c.is_portal: raise Unsupported(f'lamp {n}: portal')
             if c.is_caustics_light and all(any(getattr(x.cycles, k) for x in bpy.data.objects if x.type == 'MESH') for k in ('is_caustics_caster', 'is_caustics_receiver')): raise Unsupported(f'lamp {n}: shadow caustics')
@@ -665,7 +666,7 @@ class Exporter:
             if L.use_temperature: color = color*np.array(L.temperature_color[:3], 'f8')
             S = color*L.energy*2.0**L.exposure*o.lamp_emission(ob, L)
             d = dict(name=n, type=L.type, m=[float(x) for x in np.ravel(m)], strength=[float(max(x, 0)) for x in S], normalize=bool(L.normalize), cast_shadow=bool(L.use_shadow), mis=bool(c.use_multiple_importance_sampling), max_bounces=int(c.max_bounces),
-                     camera=bool(E.visible_camera), diffuse=bool(E.visible_diffuse), glossy=bool(E.visible_glossy), transmission=bool(E.visible_transmission), volume=bool(E.visible_volume_scatter))
+                     camera=bool(E.visible_camera), diffuse=bool(E.visible_diffuse), glossy=bool(E.visible_glossy), transmission=bool(E.visible_transmission), volume=bool(E.visible_volume_scatter), catcher=bool(E.is_shadow_catcher or by_parent))
             if L.type in ('POINT', 'SPOT'): d.update(radius=L.shadow_soft_size, soft_falloff=bool(L.use_soft_falloff))
             if L.type == 'SPOT': d.update(spot_size=L.spot_size, spot_blend=L.spot_blend)
             if L.type == 'AREA':
@@ -719,23 +720,27 @@ class Exporter:
     # ------------------------------------------------ instances
     def object_check(o, ob, parent=None):
         n = ob.name
-        if ob.is_shadow_catcher or parent and parent.is_shadow_catcher: raise Unsupported(f'object {n}: shadow catcher')
         ll = ob.light_linking
         if ll.receiver_collection or ll.blocker_collection: raise Unsupported(f'object {n}: light linking')
         q = (round(ob.shadow_terminator_geometry_offset, 6), round(ob.shadow_terminator_shading_offset, 6))
         if o.term is None: o.term = q
         elif q != o.term: raise Unsupported(f'object {n}: shadow terminator offsets differ between objects ({q} and {o.term})')
+        if (ob.is_shadow_catcher or parent and parent.is_shadow_catcher) and (ob.type == 'VOLUME' or any(q.material and q.material.node_tree and any(x.type == 'OUTPUT_MATERIAL' and x.inputs['Volume'].is_linked for x in q.material.node_tree.nodes) for q in ob.material_slots)): raise Unsupported(f'object {n}: shadow catcher with a volume')
     def ray_hidden(o, ob, parent=None):
-        """HY_VIS_* bits of the rays that do not see the object, and HOLDOUT. An instance takes the latter, and what its collection says, from the object that makes it."""
+        """HY_VIS_* bits of the rays that do not see the object, HOLDOUT and CATCHER. An instance takes HOLDOUT, and what its collection says, from the object that makes it."""
         q = parent or ob; vl = bpy.context.view_layer; h = 0
         for x in (ob, parent) if parent else (ob,): h |= sum(b for v, b in VISIBLE.items() if not getattr(x, v))
+        if ob.is_shadow_catcher or parent and parent.is_shadow_catcher: h |= CATCHER
         return h | (HOLDOUT if q.is_holdout or q.original.holdout_get(view_layer=vl) else 1 if q.original.indirect_only_get(view_layer=vl) else 0)
     def cuts_out(o):
         """Can something in the scene cut a hole into the picture?"""
         return any(n['type'] == 'HOLDOUT' for m in o.mats for n in m['tree']['nodes']) or any(x.type != 'LIGHT' and (o.ray_hidden(x) & HOLDOUT or x.animation_data and any(c.data_path == 'is_holdout' for c in action_curves(x.animation_data))) for x in bpy.data.objects)
+    def catches(o):
+        """Is something in the scene a shadow catcher, or will it be?"""
+        return any(x.type != 'LIGHT' and (x.is_shadow_catcher or x.animation_data and any(c.data_path == 'is_shadow_catcher' for c in action_curves(x.animation_data))) for x in bpy.data.objects)
     def object_state(o):
         """What decides which objects are drawn and with which data; equal state = same instance list, only transforms and colours differ."""
-        S = o.s.objects; n = len(S); h = np.empty(n, bool); u = np.empty(n, 'i4'); S.foreach_get('hide_render', h); vis = np.empty((len(VISIBLE)+1, n), bool); [S.foreach_get(v, vis[j]) for j, v in enumerate((*VISIBLE, 'is_holdout'))]; S.foreach_get('session_uid', u); D_ = o.dg.objects; v = tuple([x.original.session_uid for x in D_])          # evaluated copies have no session_uid of their own
+        S = o.s.objects; n = len(S); h = np.empty(n, bool); u = np.empty(n, 'i4'); S.foreach_get('hide_render', h); vis = np.empty((len(VISIBLE)+2, n), bool); [S.foreach_get(v, vis[j]) for j, v in enumerate((*VISIBLE, 'is_holdout', 'is_shadow_catcher'))]; S.foreach_get('session_uid', u); D_ = o.dg.objects; v = tuple([x.original.session_uid for x in D_])          # evaluated copies have no session_uid of their own
         e = np.empty(len(D_), bool); D_.foreach_get('hide_render', e); return (h.tobytes(), u.tobytes(), v, e.tobytes(), tuple([x.data.session_uid if x.data else 0 for x in S]), tuple([c.hide_render for c in bpy.data.collections]), tuple([(sl.material.session_uid if sl.material else 0) for x in sorted(o.objmat, key=lambda x: x.session_uid) for sl in x.material_slots]), vis.tobytes())
     def scan_fast(o, st):
         """The same without a python loop over all instances. Only when nothing but transforms and colours can differ from the last full scan."""
@@ -770,7 +775,7 @@ class Exporter:
             c = cache.get(k)
             if c is None or c[2]:                                            # c[2]: data can be re-created every frame
                 nm = o.names[k] = ob.name; o.who[k] = (ob.original, i.parent.original if inst else None, i.particle_system.settings.original if inst and i.particle_system else None)
-                if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst)); return
+                if ty == 'LIGHT': cache.pop(k, None); lamps.append((ob.original, np.array(i.matrix_world)[:3], inst and i.parent.is_shadow_catcher)); return
                 if ty not in ('MESH', 'META', 'VOLUME', 'CURVES', 'POINTCLOUD'):
                     raise Unsupported(f'object {nm}: type {ty}')
                 if k not in o.checked: o.object_check(ob, i.parent if inst else None); o.checked.add(k)
@@ -1133,11 +1138,12 @@ class Exporter:
         s = o.s; r = s.render; c = s.cycles; k = r.resolution_percentage/100
         ren = dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, light_tree=bool(c.use_light_tree), filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
-        ren['ray_visibility'] = any(o.ray_hidden(x) & ~HOLDOUT for x in bpy.data.objects if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.alpha = clear or o.cuts_out()
+        ren['ray_visibility'] = any(o.ray_hidden(x) & 255 for x in bpy.data.objects if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.catcher = o.catches(); o.alpha = clear or o.catcher or o.cuts_out()
         if r.use_motion_blur:
             if (T := o.shutter_table()): ren['shutter'] = T
             if c.rolling_shutter_type != 'NONE': ren['rolling'] = c.rolling_shutter_duration
         if o.alpha: ren.update(alpha=True, clear=clear, clear_glass=c.film_transparent_roughness**4 if clear and c.film_transparent_glass else -1)      # the picture has an alpha channel; the background is left out of it; glass up to this roughness (alpha squared) too
+        if o.catcher: ren['catcher'] = dict(apart=bool(bpy.context.view_layer.cycles.use_pass_shadow_catcher))      # apart: the shadow stays out of the picture and becomes a pass of its own
         return ren
     def write_scene_json(o):
         ren = o.render_dict()
@@ -1376,6 +1382,7 @@ class Exporter:
         if o.culls: ok &= ~o.culled(o.s.camera.evaluated_get(o.dg), cam)
         R = R[ok]; t = o.tick('instances', t)
         if not o.alpha and (R['pad'][:, 1] & HOLDOUT).any(): raise Unsupported(f'an object is a holdout at frame {f} but not at the start')
+        if not o.catcher and (R['pad'][:, 1] & CATCHER).any(): raise Unsupported(f'an object is a shadow catcher at frame {f} but not at the start')
         late = [m for m in o.compare(live) if not m.dynamic]; t = time.perf_counter()
         lamps = o.lamp_records() if o.has_lamps else []
         if late: raise LateDynamic([m.name for m in late])

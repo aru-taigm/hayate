@@ -106,6 +106,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_VARY
   g_O = O; g_D = D; vt_seed(slot, g_sample, g_dim ^ g_seed);
 #endif
+#if HY_CATCHER
+  vx_off = (F.flags & FF_CATCH_PASS) && (fl & PF_CATCHER);
+#endif
   g_t1 = vx_find(O, D, g_t0, hit ? h.t : ray_end(ray[slot * 2 + 1].w), vis); const bool more = vx_more, inside = vx_n > 0 || g_st.e[0] != VS_NONE;
 #if ENTRY == 0
   if (inside) { vol_queue(slot); return; }
@@ -114,7 +117,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   // Lamps do not block; those on a part that comes later are found then
   if (F.nlamp) {
     float3 L = lamps_on_segment(O, D, g_t0, g_t1, vis, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0, ray[slot * 2 + 1].w);
-    if (any(L != 0.0f)) film_add(slot, k, film_clamp(p.thr * L, int(bounce) - 1));
+    if (any(L != 0.0f)) film_add(slot, k, film_clamp(p.thr * L, int(bounce) - 1), fl);
   }
 
   bool scattered = false;
@@ -175,7 +178,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       if (i < vx_n) vs_cross(s, vx_e[i]);
       t0 = max(t0, t1);
     }
-    if (any(Le != 0.0f)) film_add(slot, k, film_clamp(p.thr * Le, int(bounce) - 1));
+    if (any(Le != 0.0f)) film_add(slot, k, film_clamp(p.thr * Le, int(bounce) - 1), fl);
 
 #if HY_VARY
     if (vary && !straight) { ta = sc.ta; tb = sc.tb; reach = sc.reach; }
@@ -250,12 +253,19 @@ void main(uint3 id : SV_DispatchThreadID) {
       }
       const float ip = 1.0f / prob; Le_ = max(Le_ * ip, 0.0f); Ls = max(Ls * ip, 0.0f); Ll = max(Ll * ip, 0.0f);
       const float ae = sum3(Le_), as_ = sum3(Ls), al = sum3(Ll), at = ae + as_ + al;
+#if HY_CATCHER
+      if (at > 0.0f && isfinite(at) && !(F.flags & FF_CATCH_PASS)) {
+#else
       if (at > 0.0f && isfinite(at)) {
+#endif
         const bool sun = ul.z * at < as_, lamp = !sun && ul.z * at < as_ + al; const float3 L = sun ? Ls * (at / as_) : lamp ? Ll * (at / al) : Le_ * (at / ae);
         const float keep = F.light_threshold_inv > 0.0f ? min(max3(L) * F.light_threshold_inv, 1.0f) : 1.0f;
         if ((sun || lamp || ae > 0.0f) && (keep >= 1.0f || rng1(5) < keep)) {
           ShadowRec sr; sr.P = lamp ? Xl : X; sr.tmin = 0.0f; sr.D = sun ? Ds : lamp ? Dl : De; sr.L = L / keep; sr.tbounce = trb | bounce << 16; sr.pad = asuint(lamp ? tl : HY_FLT_MAX);
-          if (lamp && !lamp_shadow) film_add(slot, k, film_clamp(sr.L, int(bounce)));
+#if HY_CATCHER
+          if (fl & PF_CATCHER) sr.tbounce |= SHADOW_CATCHER;
+#endif
+          if (lamp && !lamp_shadow) film_add(slot, k, film_clamp(sr.L, int(bounce)), fl);
           else {
             RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; sb[F.nslots + slot] = sr; if (!lamp) sl = sel.s; vs_store(2u * F.nslots + slot, sl);
             RWStructuredBuffer<uint> sq = ResourceDescriptorHeap[U_SQUEUE]; uint i; InterlockedAdd(cnt[CNT_SHADOW], 1u, i); sq[i] = F.nslots + slot;
@@ -291,6 +301,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   uint to = m; bool on = true;     // on: the hit is shaded in this iteration
   if (!all(isfinite(p.thr))) { InterlockedAdd(cnt[CNT_BAD], 1u); p.thr = 0; }
   if (inside && !(max3(abs(p.thr)) > 0.0f)) { to = KEY_DEAD; on = false; if ((F.flags & FF_AOV) && !(fl & PF_AOV_DONE)) vote(slot, O, D, hit, h); }
+#if HY_CATCHER
+  else if (scattered && (F.flags & FF_CATCH_PASS)) { to = KEY_DEAD; on = false; }      // it can not see a shadow catcher any more
+#endif
   else if (scattered) { to = KEY_LIVE; on = false; }
   else if (more) { ray[slot * 2].w = vx_next(g_t1); vr.state += 256u; to = KEY_LIVE; on = false; }     // another part of the same ray
   else {

@@ -41,6 +41,9 @@ void vol_place(uint inst, inout float3x4 o2w, inout float3x4 w2o) {
 /* ---- boundaries on a ray in the order of their distance */
 #define VX_N 8
 static float vx_t[VX_N]; static uint vx_e[VX_N]; static uint vx_n; static bool vx_more;
+#if HY_CATCHER
+static bool vx_off = false;      // where only the shadow catchers exist there are no volumes
+#endif
 void vx_add(uint inst, uint slot, float t, bool front) {
   if (vx_n == VX_N) { vx_more = true; if (t >= vx_t[VX_N - 1]) return; vx_n--; }
   int i = int(vx_n++); while (i > 0 && vx_t[i - 1] > t) { vx_t[i] = vx_t[i - 1]; vx_e[i] = vx_e[i - 1]; i--; }
@@ -67,6 +70,9 @@ void vx_moving(uint inst, uint mesh, float3 O, float3 D, float tmin, float tmax)
 // Between tmin and tmax. Returns the end of the part that is known: tmax, or less if there are more boundaries than fit (vx_more).
 float vx_find(float3 O, float3 D, float tmin, float tmax, uint vis) {
   vx_n = 0; vx_more = false;
+#if HY_CATCHER
+  if (vx_off) return tmax;
+#endif
   StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND];
   RayDesc d; d.Origin = O; d.Direction = D; d.TMin = tmin; d.TMax = tmax;
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];

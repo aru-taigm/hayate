@@ -29,6 +29,10 @@ void main(uint3 id : SV_DispatchThreadID) {
   const float tag = r1.w; r1.w = d.TMax = ray_end(r1.w);
 #endif
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
+#if HY_CATCHER
+  RaytracingAccelerationStructure catchers = ResourceDescriptorHeap[H_TLAS_CATCH]; bool alone = false;
+  if (F.flags & FF_CATCH_PASS) { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; alone = ((pr[slot].b1 >> 16) & PF_CATCHER) != 0; }
+#endif
   uint mask = 0xff;
   [branch] if (F.flags & FF_RAYVIS) { RWStructuredBuffer<PathRec> pr = ResourceDescriptorHeap[U_PATH]; mask = (pr[slot].b1 >> 8) & 255u; }
 #if HY_VOLUME
@@ -43,6 +47,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
   // The ray does not see the triangle it starts on. Opaque ones are not reported before they count as a hit: then once more, from behind it
   [loop] for (uint go = 0; go < 2; go++) {
+#if HY_CATCHER
+  [branch] if (alone) rq.TraceRayInline(catchers, 0, mask, d); else
+#endif
   rq.TraceRayInline(as, 0, mask, d);
   while (rq.Proceed()) {
 #if HY_HAIR
@@ -66,7 +73,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (F.nlamp) {
     RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH]; PathRec p = path[slot]; uint fl = p.b1 >> 16;
     float3 L = lamps_on_segment(r0.xyz, r1.xyz, r0.w, rq.CommittedStatus() != COMMITTED_NOTHING ? rq.CommittedRayT() : r1.w, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, (fl & PF_MIS_SKIP) != 0, tag);
-    if (any(L != 0.0f)) film_add(slot, p.sample - 1, film_clamp(p.thr * L, int(p.b0 & 255u) - 1));
+    if (any(L != 0.0f)) film_add(slot, p.sample - 1, film_clamp(p.thr * L, int(p.b0 & 255u) - 1), fl);
   }
 #endif
   if (rq.CommittedStatus() != COMMITTED_NOTHING) {

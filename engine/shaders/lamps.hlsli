@@ -11,6 +11,9 @@ uint lamp_type(LampRec l) { return l.flags & LF_TYPE; }
 // without an extent (or with MIS off) a lamp can only be reached by next event estimation
 bool lamp_mis(LampRec l) { return (l.flags & LF_MIS) && (lamp_type(l) == LAMP_AREA || l.radius > 0.0f); }
 bool lamp_visible(uint f, uint vis, bool reflect_) {
+#if HY_CATCHER
+  if ((F.flags & FF_CATCH_PASS) && !(f & LF_CATCHER)) return false;
+#endif
 #if HY_VOLUME
   if ((vis & HY_VIS_VOLUME_SCATTER) && !(f & LF_VOLUME)) return false;
 #endif

@@ -57,6 +57,26 @@ float3 sun_sample(float2 u) {   // uniform in the cone
   float3 a, b; hy_make_orthonormals(F.sun_dir, a, b);
   return normalize(a * (cos(p) * s) + b * (sin(p) * s) + F.sun_dir * c);
 }
+// Kinds of rays in the order of KINDS in hayate_world.py
+uint sky_kind(uint vis, uint fl) {
+  if (vis & HY_VIS_CAMERA) return 1u;
+#if HY_VOLUME
+  if (vis & HY_VIS_VOLUME_SCATTER) return 8u;
+#endif
+  if (vis & HY_VIS_DIFFUSE) return fl & PF_REFLECT ? 2u : 3u;
+  return (fl & PF_REFLECT ? 4u : 6u) + (fl & PF_SINGULAR ? 1u : 0u);
+}
+float3 sky_map(SkyRec s, float3 d) {
+  if (s.hor) { float el = asin_p(clamp(d.z, -1.0f, 1.0f)); if (el > F.hor_min && el < F.hor_max) { Texture2D<float4> h = ResourceDescriptorHeap[s.hor]; return h.SampleLevel(S_env, float2(dir_to_equirect(d).x, (el - F.hor_min) / (F.hor_max - F.hor_min)), 0).rgb; } }
+  if (!s.tex) return 0; Texture2D<float4> t = ResourceDescriptorHeap[s.tex]; return t.SampleLevel(S_env, dir_to_equirect(d), 0).rgb;
+}
+#if HY_CATCHER
+// All that a camera ray sees of the world
+float3 sky_seen(float3 D) {
+  if (F.light_flags & 32u) { StructuredBuffer<SkyRec> sk = ResourceDescriptorHeap[H_WORLDS]; const SkyRec r = sk[1]; return sky_map(r, D) + (in_sun(D) ? sun_disc(D, r.sun_bottom, r.sun_top) : 0.0f); }
+  return (F.light_flags & 1u ? env_radiance(D) : 0.0f) + (in_sun(D) ? sun_radiance(D) : 0.0f);
+}
+#endif
 // CDF layout: marginal[h+1], then h rows of conditional[w+1]; densities are the differences
 float env_pdf(float3 d) {
   StructuredBuffer<float> c = ResourceDescriptorHeap[H_ENVCDF];

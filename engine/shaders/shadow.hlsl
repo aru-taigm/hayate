@@ -30,6 +30,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 #else
   int bounce = int(s.pad);
 #endif
+#if HY_CATCHER
+  const uint fl = s.tbounce & SHADOW_CATCHER ? PF_CATCHER : 0u; s.tbounce &= ~SHADOW_CATCHER;
+#if HY_VOLUME
+  vx_off = (F.flags & FF_CATCH_PASS) != 0;
+#endif
+#else
+  const uint fl = 0;
+#endif
 #if HY_VOLUME && ENTRY == 1
   const bool blocked = false; uint mat = 0; HitRec h; h.t = HY_FLT_MAX; h.u = h.v = 0; h.inst = h.prim = 0;
   if (F.has_semi) { RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; h = hb[rec]; }
@@ -38,6 +46,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #else
   RaytracingAccelerationStructure as = ResourceDescriptorHeap[H_TLAS];
+#if HY_CATCHER
+  RaytracingAccelerationStructure catchers = ResourceDescriptorHeap[H_TLAS_CATCH];
+#endif
   RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
   HitRec h; h.t = HY_FLT_MAX; h.u = h.v = 0; h.inst = h.prim = 0; uint mat = 0;
 #if HY_MOTION
@@ -57,6 +68,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   // The ray does not see the triangle it starts on, see trace.hlsl. An opaque one ends the search: then what lies behind it, and at last what lies before it
   bool blocked = false; float at_self = -1.0f;
   RayDesc e = d; [loop] for (uint go = 0; go < 3; go++) {
+#if HY_CATCHER
+  [branch] if (F.flags & FF_CATCH_PASS) rq.TraceRayInline(catchers, go == 2 ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_NONE, HY_VIS_SHADOW, e); else
+#endif
   rq.TraceRayInline(as, go == 2 ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_NONE, HY_VIS_SHADOW, e);
   while (rq.Proceed()) {
 #if HY_HAIR
@@ -104,7 +118,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     RWStructuredBuffer<uint> q2 = ResourceDescriptorHeap[U_SQUEUE2], hist = ResourceDescriptorHeap[U_HIST]; uint i; InterlockedAdd(cnt[CNT_SEMI], 1u, i); q2[i] = rec; InterlockedAdd(hist[mat], 1u); return;
   }
   RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH]; const float3 L = film_clamp(s.L, bounce);
-  if (of_volume) film_add_volume(slot, path[slot].sample - 1, L); else film_add(slot, path[slot].sample - 1, L);
+  if (of_volume) film_add_volume(slot, path[slot].sample - 1, L, fl); else film_add(slot, path[slot].sample - 1, L, fl);
 #else
   if (F.has_semi && (blocked || h.t == HY_FLT_MAX)) { RWStructuredBuffer<uint> key = ResourceDescriptorHeap[U_KEY]; uint kv = key[slot]; if (!(kv & KEY_NOWAIT)) key[slot] = kv | KEY_NOWAIT; }   // done: free the slot
   if (blocked) return;
@@ -113,6 +127,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     RWStructuredBuffer<uint> q2 = ResourceDescriptorHeap[U_SQUEUE2], hist = ResourceDescriptorHeap[U_HIST]; uint i; InterlockedAdd(cnt[CNT_SEMI], 1u, i); q2[i] = slot; InterlockedAdd(hist[mat], 1u); return;
   }
   RWStructuredBuffer<PathRec> path = ResourceDescriptorHeap[U_PATH];
-  film_add(slot, path[slot].sample - 1, film_clamp(s.L, bounce));
+  film_add(slot, path[slot].sample - 1, film_clamp(s.L, bounce), fl);
 #endif
 }
