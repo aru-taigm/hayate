@@ -163,7 +163,8 @@ def sampling_size(w, tree):
     """Size of the map from which Cycles samples the world (LightManager::device_update_background)."""
     if getattr(w.cycles, 'sampling_method', 'AUTOMATIC') == 'MANUAL': n = w.cycles.sample_map_resolution; return n, n//2
     k = [n['img']['size'] for n in tree['nodes'] if n['type'] == 'TEX_ENVIRONMENT' and n.get('img')]+[(512, 256) for n in tree['nodes'] if n['type'] == 'TEX_SKY' and n['props'].get('sun_disc')]
-    return (max(x for x, _ in k), max(y for _, y in k)) if k and min(map(min, k)) > 0 else (1024, 512)
+    if sum(1 for n in tree['nodes'] if n['type'] == 'TEX_SKY' and n['props'].get('sun_disc')) != 1: k.append((4096, 2048))      # not exactly one sun (Cycles counts every Sky with sun_disc, whatever its type)
+    return max(x for x, _ in k), max(y for _, y in k)
 def panorama(st, n):
     """The map, n texels wide; above MAX_WIDTH every 2 x 2 texels become their mean."""
     a = st.pano(n, n//2); return a if n <= MAX_WIDTH else (a[::2, ::2]+a[1::2, ::2]+a[::2, 1::2]+a[1::2, 1::2])*.25
@@ -188,7 +189,9 @@ def bake(ex, w, kind, tag):
             la = math.radians(1.5); hs = st.pano(4096, 512, (-la, la)); hs.astype('<f4').tofile(os.path.join(ex.out, f'{pre}env_horizon{tag}.bin')); r['env_horizon'] = dict(file=f'{pre}env_horizon{tag}.bin', w=4096, h=512, elev_min=-la, elev_max=la)
         if not tag:                                                              # the engine needs it where the picture depends on how the world is sampled
             a, b = sampling_size(w, t.tree); r['mis'] = dict(w=a, h=b)
-            if (a, b) != (N, N//2) and a <= MAX_WIDTH and (kind is not None or any(n['type'] == 'TEX_ENVIRONMENT' for n in t.tree['nodes'])): st.pano(a, b).astype('<f4').tofile(os.path.join(ex.out, f'{pre}env_mis.bin')); r['mis']['file'] = f'{pre}env_mis.bin'
+            c = getattr(ex.s, 'cycles', None); clamps = bool(c) and (c.sample_clamp_direct > 0 or c.sample_clamp_indirect > 0)      # only then (or when the kinds of rays see different worlds) does the engine read it
+            if (a, b) != (N, N//2) and a <= MAX_WIDTH and (kind is not None or clamps or any(n['type'] == 'TEX_ENVIRONMENT' for n in t.tree['nodes'])):      # Cycles' own points, a procedural sky included
+                st.pano(a, b).astype('<f4').tofile(os.path.join(ex.out, f'{pre}env_mis.bin')); r['mis']['file'] = f'{pre}env_mis.bin'
         r['estimate'] = estimate(t.tree); r['sampled'] = getattr(w.cycles, 'sampling_method', 'AUTOMATIC') != 'NONE'
         if not ex.a.no_world_check and not pre: r['check'] = check(st, env, sun, sky[0] if sky else None)
     finally:
@@ -203,5 +206,5 @@ def check(st, env, sun, node):
     for nm, d, fov in views:
         m = look(d); a = st.persp(m, fov, 256, 256); q = persp_dirs(m, fov, 256, 256); b = env_eval(env, q); k = np.ones(a.shape[:2], bool)
         if sun: b = b+sun_eval(sun, q); g = np.linalg.norm(q-np.array(sun['dir']), axis=-1); k = abs(g-sun['angular_radius']) > .002
-        out[nm] = dict(mean_rel=float(abs(a[k].mean()-b[k].mean())/max(a[k].mean(), 1e-9)), p99_rel=float(np.quantile((np.abs(a-b).max(-1)/np.maximum(a.max(-1), 1e-6))[k], .99)))
+        out[nm] = dict(mean_rel=float(abs(a[k].mean()-b[k].mean())/max(abs(a[k]).mean(), 1e-9)), p99_rel=float(np.quantile((np.abs(a-b).max(-1)/np.maximum(abs(a).max(-1), 1e-6))[k], .99)))      # abs: a world can have values below 0
     return out

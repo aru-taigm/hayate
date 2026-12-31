@@ -665,7 +665,7 @@ class Exporter:
             color = np.array(L.color[:3], 'f8')
             if L.use_temperature: color = color*np.array(L.temperature_color[:3], 'f8')
             S = color*L.energy*2.0**L.exposure*o.lamp_emission(ob, L)
-            d = dict(name=n, type=L.type, m=[float(x) for x in np.ravel(m)], strength=[float(max(x, 0)) for x in S], normalize=bool(L.normalize), cast_shadow=bool(L.use_shadow), mis=bool(c.use_multiple_importance_sampling), max_bounces=int(c.max_bounces),
+            d = dict(name=n, type=L.type, m=[float(x) for x in np.ravel(m)], strength=[float(x) for x in S], normalize=bool(L.normalize), cast_shadow=bool(L.use_shadow), mis=bool(c.use_multiple_importance_sampling), max_bounces=int(c.max_bounces),
                      camera=bool(E.visible_camera), diffuse=bool(E.visible_diffuse), glossy=bool(E.visible_glossy), transmission=bool(E.visible_transmission), volume=bool(E.visible_volume_scatter), catcher=bool(E.is_shadow_catcher or by_parent))
             if L.type in ('POINT', 'SPOT'): d.update(radius=L.shadow_soft_size, soft_falloff=bool(L.use_soft_falloff))
             if L.type == 'SPOT': d.update(spot_size=L.spot_size, spot_blend=L.spot_blend)
@@ -732,15 +732,20 @@ class Exporter:
         for x in (ob, parent) if parent else (ob,): h |= sum(b for v, b in VISIBLE.items() if not getattr(x, v))
         if ob.is_shadow_catcher or parent and parent.is_shadow_catcher: h |= CATCHER
         return h | (HOLDOUT if q.is_holdout or q.original.holdout_get(view_layer=vl) else 1 if q.original.indirect_only_get(view_layer=vl) else 0)
+    def reachable(o):
+        """Objects that this scene can draw: its own, and every object its depsgraph holds (instanced collections, objects that geometry nodes read). Objects of other scenes in the file do not count, as in Cycles."""
+        dg = getattr(o, 'dg', None) or bpy.context.evaluated_depsgraph_get(); seen = {}
+        for x in [*o.s.objects, *(i.original for i in dg.ids if isinstance(i, bpy.types.Object))]: seen.setdefault(x.session_uid, x)
+        return list(seen.values())
     def cuts_out(o):
         """Can something in the scene cut a hole into the picture?"""
-        return any(n['type'] == 'HOLDOUT' for m in o.mats for n in m['tree']['nodes']) or any(x.type != 'LIGHT' and (o.ray_hidden(x) & HOLDOUT or x.animation_data and any(c.data_path == 'is_holdout' for c in action_curves(x.animation_data))) for x in bpy.data.objects)
+        return any(n['type'] == 'HOLDOUT' for m in o.mats for n in m['tree']['nodes']) or any(x.type != 'LIGHT' and (o.ray_hidden(x) & HOLDOUT or x.animation_data and any(c.data_path == 'is_holdout' for c in action_curves(x.animation_data))) for x in o.reachable())
     def catches(o):
         """Is something in the scene a shadow catcher, or will it be?"""
-        return any(x.type != 'LIGHT' and (x.is_shadow_catcher or x.animation_data and any(c.data_path == 'is_shadow_catcher' for c in action_curves(x.animation_data))) for x in bpy.data.objects)
+        return any(x.type != 'LIGHT' and (x.is_shadow_catcher or x.animation_data and any(c.data_path == 'is_shadow_catcher' for c in action_curves(x.animation_data))) for x in o.reachable())
     def catching(o):
         """Names of the materials on shadow catchers. Rays stop in their holes: what is seen through one belongs to the shadow."""
-        q = [x for x in bpy.data.objects if x.type != 'LIGHT' and (x.is_shadow_catcher or x.animation_data and any(c.data_path == 'is_shadow_catcher' for c in action_curves(x.animation_data)))]
+        q = [x for x in o.reachable() if x.type != 'LIGHT' and (x.is_shadow_catcher or x.animation_data and any(c.data_path == 'is_shadow_catcher' for c in action_curves(x.animation_data)))]
         if any(x.instance_type != 'NONE' or any(m.type == 'NODES' for m in x.modifiers) or x.is_instancer for x in q): return sorted(m['name'] for m in o.mats)      # it can make anything
         have = {m['name'] for m in o.mats}; return sorted(have & {y.material.name for x in q for y in x.material_slots if y.material})
     def object_state(o):
@@ -1143,7 +1148,7 @@ class Exporter:
         s = o.s; r = s.render; c = s.cycles; k = r.resolution_percentage/100
         ren = dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, light_tree=bool(c.use_light_tree), filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
-        ren['ray_visibility'] = any(o.ray_hidden(x) & 255 for x in bpy.data.objects if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.catcher = o.catches() or bool(bpy.context.view_layer.cycles.use_pass_shadow_catcher); o.alpha = clear or o.catcher or o.cuts_out()
+        ren['ray_visibility'] = any(o.ray_hidden(x) & 255 for x in o.reachable() if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.catcher = o.catches() or bool(bpy.context.view_layer.cycles.use_pass_shadow_catcher); o.alpha = clear or o.catcher or o.cuts_out()
         if r.use_motion_blur:
             if (T := o.shutter_table()): ren['shutter'] = T
             if c.rolling_shutter_type != 'NONE': ren['rolling'] = c.rolling_shutter_duration

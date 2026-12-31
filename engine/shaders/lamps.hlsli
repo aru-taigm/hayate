@@ -134,7 +134,7 @@ bool lamp_sample(LampRec l, float3 P, float2 u, out float3 Lp, out float3 D, out
       if ((l.flags & LF_ELLIPSE) ? (a / eu) * (a / eu) + (b / ev) * (b / ev) > 1.0f : abs(a) > eu || abs(b) > ev) return false;
     }
     if (!s.rect) { float c = -dot(l.dir, D); pdf *= c > 0.0f ? t * t / c : 0.0f; }
-    return pdf > 0.0f && max3(E) > 0.0f;
+    return pdf > 0.0f && max3(abs(E)) > 0.0f;
   }
   float3 n = P - l.co; float d2 = dot(n, n), d = sqrt(d2), r2 = l.radius * l.radius; n /= d;
   if ((l.flags & LF_SPHERE) && l.radius > 0.0f) {
@@ -152,7 +152,7 @@ bool lamp_sample(LampRec l, float3 P, float2 u, out float3 Lp, out float3 D, out
       D = cone_sample(float3(0, 0, 1), 2.0f, u); pdf = 0.25f / HY_PI; cos_theta = -dot(D, n); t = d * cos_theta + sqrt(max(r2 - d2 + d2 * cos_theta * cos_theta, 0.0f));
     }
     Lp = l.co + normalize(P + D * t - l.co) * l.radius;
-    return max3(E) > 0.0f;
+    return max3(abs(E)) > 0.0f;
   }
   Lp = l.co;
   if (l.radius > 0.0f) { float3 a, b; hy_make_orthonormals(n, a, b); float2 q = disk_sample(u) * l.radius; Lp += a * q.x + b * q.y; }
@@ -160,7 +160,7 @@ bool lamp_sample(LampRec l, float3 P, float2 u, out float3 Lp, out float3 D, out
   if (type == LAMP_SPOT) E *= spot_attenuation(l, -D);
   float c = dot(n, D); c = -c;
   pdf = (l.radius > 0.0f ? 1.0f / (r2 * HY_PI) : 1.0f) * (c > 0.0f ? t * t / c : 0.0f);
-  return pdf > 0.0f && max3(E) > 0.0f;
+  return pdf > 0.0f && max3(abs(E)) > 0.0f;
 }
 
 // Lamps with an extent met by a ray (not the sun, see lamp_sun_hit).
@@ -276,7 +276,7 @@ float3 lamps_on_segment(float3 O, float3 D, float tmin, float tmax, uint vis, bo
     if (!((vis & HY_VIS_CAMERA) ? true : lamp_mis(l)) || !lamp_visible(l.flags, vis, reflect_)) continue;
     float t; if (!lamp_intersect(l, O, D, tmin, tmax, t)) continue;
     float3 E; float pdf; lamp_eval(l, O, D, t, E, pdf);
-    if (!(max3(E) > 0.0f)) continue;
+    if (!(max3(abs(E)) > 0.0f)) continue;
     if (!skip) {
       if (cycles) pdf *= lamp_weight(l, O) > 0.0f ? tree_pick(int(i), O, N, through) : 0.0f;
       else { if (wsum < 0.0f) wsum = lamp_weight_sum(O); pdf *= wsum > 0.0f ? lamp_weight(l, O) / wsum : 0.0f; }

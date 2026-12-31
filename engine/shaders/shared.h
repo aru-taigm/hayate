@@ -105,6 +105,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define CNT_FILL      10  // of those evaluated in full
 #define CNT_WALK      11  // size of U_WALKQ
 #define CNT_VOLQ      12  // size of U_VOLQ
+#define CNT_VSFULL    13  // 1 if a ray went into more overlapping volumes than VS_N (8): the others are left out (Cycles: a stack of 32)
 // U_KEY per slot: material of the hit between trace and shade, otherwise one of these
 #define KEY_DEAD  0xffffffffu   // path ended, start the next sample
 #define KEY_LIVE  0xfffffffeu   // has a ray to trace

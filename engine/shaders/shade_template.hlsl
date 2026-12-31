@@ -279,9 +279,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
       }
     }
-    Ll = max(Ll * p.thr, 0.0f);
+    Ll = select(isnan(Ll), 0.0f, Ll * p.thr);
 #endif
-    Le = max(Le * p.thr, 0.0f); Ls = max(Ls * p.thr, 0.0f);
+    Le = select(isnan(Le), 0.0f, Le * p.thr); Ls = select(isnan(Ls), 0.0f, Ls * p.thr);      // no max(): a world with values below 0 takes light away, in Cycles too
     const int depth_ = int(c.bounce);
 #if HY_LAMPS
     const float qw = pick_;
@@ -289,9 +289,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     const float qw = 1.0f;
 #endif
     const float qe = F.env_share * qw, qs = (1.0f - (F.light_flags & 1u ? F.env_share : 0.0f)) * qw;
-    float ae = sum3(clamp_expect(Le, qe, depth_)), as_ = sum3(clamp_expect(Ls, qs, depth_)), at = ae + as_;
+    float ae = sum3(abs(clamp_expect(Le, qe, depth_))), as_ = sum3(abs(clamp_expect(Ls, qs, depth_))), at = ae + as_;      // chosen by size, the sign stays in L
 #if HY_LAMPS
-    float al = sum3(clamp_expect(Ll, ql, depth_)); at += al;
+    float al = sum3(abs(clamp_expect(Ll, ql, depth_))); at += al;
 #endif
 #if HY_CATCHER
     if (again && !(fl & PF_CATCHER)) at = 0.0f;
@@ -304,7 +304,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
       // weak contributions are dropped at random, without bias
       const uint code = w > 0.0f ? clamp_code(w) : 128u;
-      float keep = F.light_threshold_inv > 0.0f ? min(max3(film_clamp_light(L, depth_, code)) * F.light_threshold_inv, 1.0f) : 1.0f;
+      float keep = F.light_threshold_inv > 0.0f ? min(max3(abs(film_clamp_light(L, depth_, code))) * F.light_threshold_inv, 1.0f) : 1.0f;
       if (keep >= 1.0f || rng1(DIM_LIGHT_TERM) < keep) {
         RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr;
         bool sees; sr.P = shadow_origin(c, D, sees); sr.tmin = asfloat(sees ? SEES_SELF : 0u); sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce; const uint code_ = keep < 1.0f ? clamp_code(w / keep) : code; sr.tbounce |= code_ << 24;
@@ -432,7 +432,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_CATCHER
   sr.tbounce |= caught;
 #endif
-  if (!(max3(sr.L) > 0.0f)) return;
+  if (!(max3(abs(sr.L)) > 0.0f)) return;      // light below 0 (a world below 0) goes on too
 #if HY_VOLUME
   if (has_volume(tri_binding(h.prim).x)) { VStack st = vs_load(F.nslots + rec); vs_cross(st, crossing(c)); vs_store(F.nslots + rec, st); }
   sb[rec] = sr; InterlockedAnd(key[slot], ~bit, kv); slot = rec;

@@ -107,7 +107,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (vx_n > 0 || st.e[0] != VS_NONE) { if (F.has_semi) { RWStructuredBuffer<HitRec> hb = ResourceDescriptorHeap[U_SHIT]; hb[rec] = h; } vol_queue(rec); return; }
 #else
     if (h.t < HY_FLT_MAX) { StructuredBuffer<InstRec> ib = ResourceDescriptorHeap[H_INST]; StructuredBuffer<MeshRec> mb = ResourceDescriptorHeap[H_MESH]; StructuredBuffer<uint2> bb = ResourceDescriptorHeap[H_BIND]; g_mesh = mb[ib[h.inst].mesh]; mat = bb[g_mesh.bind + tri_slot(h.prim)].x; }
-    s.L *= vol_transmittance(s.P, s.D, d.TMin, min(h.t, d.TMax), r, st); on = max3(s.L) > 0.0f;
+    s.L *= vol_transmittance(s.P, s.D, d.TMin, min(h.t, d.TMax), r, st); on = max3(abs(s.L)) > 0.0f;
     if (on && h.t < HY_FLT_MAX) { sb[rec].L = s.L; vs_store(F.nslots + rec, st); }
 #endif
   }

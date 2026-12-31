@@ -251,15 +251,15 @@ void main(uint3 id : SV_DispatchThreadID) {
           }
         }
       }
-      const float ip = 1.0f / prob; Le_ = max(Le_ * ip, 0.0f); Ls = max(Ls * ip, 0.0f); Ll = max(Ll * ip, 0.0f);
-      const float ae = sum3(Le_), as_ = sum3(Ls), al = sum3(Ll), at = ae + as_ + al;
+      const float ip = 1.0f / prob; Le_ = select(isnan(Le_), 0.0f, Le_ * ip); Ls = select(isnan(Ls), 0.0f, Ls * ip); Ll = select(isnan(Ll), 0.0f, Ll * ip);      // as in shade_template.hlsl: no max(), chosen by size
+      const float ae = sum3(abs(Le_)), as_ = sum3(abs(Ls)), al = sum3(abs(Ll)), at = ae + as_ + al;
 #if HY_CATCHER
       if (at > 0.0f && isfinite(at) && !(F.flags & FF_CATCH_PASS)) {
 #else
       if (at > 0.0f && isfinite(at)) {
 #endif
         const bool sun = ul.z * at < as_, lamp = !sun && ul.z * at < as_ + al; const float3 L = sun ? Ls * (at / as_) : lamp ? Ll * (at / al) : Le_ * (at / ae);
-        const float keep = F.light_threshold_inv > 0.0f ? min(max3(L) * F.light_threshold_inv, 1.0f) : 1.0f;
+        const float keep = F.light_threshold_inv > 0.0f ? min(max3(abs(L)) * F.light_threshold_inv, 1.0f) : 1.0f;
         if ((sun || lamp || ae > 0.0f) && (keep >= 1.0f || rng1(5) < keep)) {
           ShadowRec sr; sr.P = lamp ? Xl : X; sr.tmin = 0.0f; sr.D = sun ? Ds : lamp ? Dl : De; sr.L = L / keep; sr.tbounce = trb | bounce << 16 | 128u << 24; sr.pad = asuint(lamp ? tl : HY_FLT_MAX);
 #if HY_CATCHER

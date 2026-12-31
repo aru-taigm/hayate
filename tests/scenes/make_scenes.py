@@ -119,6 +119,11 @@ def lamps_sun():
     lamp(s, 'soft', 'SUN', (0, 0, 5), (math.radians(-62), 0, math.radians(15)), color=(1, .5, .3), energy=1.2, angle=math.radians(5))
     lamp(s, 'wide', 'SUN', (0, 0, 5), (math.radians(35), 0, math.radians(80)), color=(.4, .6, 1), energy=.6, angle=math.radians(30))
     return [1]
+def lamps_negative():
+    """Lamps below 0, as some use them to take light away: a point lamp and an area lamp next to ordinary ones."""
+    s = reset(320, 240, sky=False); stage(s)
+    lamp(s, 'key', 'AREA', (-2.5, -2., 3.), (.6, -.5, 0), (1, .9, .8), 300., size=1.5); lamp(s, 'fill', 'POINT', (2.5, -1.5, 2.), color=(.6, .7, 1), energy=150., shadow_soft_size=.3)
+    lamp(s, 'dark', 'POINT', (.3, -.8, 1.2), color=(1, .6, .4), energy=-60., shadow_soft_size=.2); lamp(s, 'cool', 'AREA', (1.5, .5, 2.2), (.4, .5, 0), (.4, .6, 1), -80., size=.8); return [1]
 def lamps_many():
     """60 lamps of all kinds in a closed room, with the rarer switches: semi transparent and cut shadows, no shadow, ray visibility, max bounces, emission nodes, temperature."""
     s = reset(320, 240, sky=False); s.cycles.sample_clamp_indirect = 0; cam(s, (0, -3.8, 2.6), (0, 0, .9), 22); R1 = np.random.default_rng(11)
@@ -432,6 +437,9 @@ def fog():
     q = M('red'); ball(s, 'red', (-1.1, .2, .6), q.end(q.pbr(Base_Color=(.6, .1, .06, 1), Roughness=.6).outputs[0])); q = M('glass'); ball(s, 'glass', (.5, -.2, .6), q.end(q.n('BsdfGlass', {'Roughness': 0., 'IOR': 1.45}).outputs[0]))
     q = M('half'); b = q.n('MixShader', {0: .5, 1: q.n('BsdfTransparent', {'Color': (.9, .6, .3, 1)}).outputs[0], 2: q.n('BsdfDiffuse', {'Color': (.2, .5, .3, 1)}).outputs[0]}); obj(s, 'half', prim('plane', size=1.6), (1.8, .4, .85), (1.4, 0, .4), mat=q.end(b.outputs[0]))
     q = M('holes'); ch = q.n('TexChecker', {'Vector': q.n('TexCoord').outputs['UV'], 'Scale': 6.}); b = q.pbr(Base_Color=(.3, .3, .6, 1), Alpha=ch.outputs['Fac']); obj(s, 'holes', prim('plane', size=1.6), (-2.4, .2, 1.), (1.3, 0, -.4), mat=q.end(b.outputs[0])); return [1]
+def fog_clamped():
+    """The fog with limits on direct and indirect light: in Cycles a light sample in a volume is cut off by how likely Cycles' own sampling finds it."""
+    r = fog(); cyc(bpy.context.scene, sample_clamp_direct=1.5, sample_clamp_indirect=.5); return r
 def volumes():
     """Every volume node and phase function on objects seen from outside: scaled, mirrored, overlapping, inside glass, glowing, hidden from some rays."""
     s = reset(400, 260, elev=.6); cyc(s, max_bounces=8, volume_bounces=4, transmission_bounces=8, sample_clamp_indirect=0.); cam(s, (0, -8.5, 3.4), (0, .2, .8), 40); floor(s); s.world.node_tree.nodes['Background'].inputs['Strength'].default_value *= .5
@@ -699,6 +707,10 @@ def sky_photo(w, deg, peak, turn=0.):
     v = W.n('Mapping', {'Vector': W.n('TexCoord').outputs['Generated']}); v.inputs['Rotation'].default_value = (0, 0, turn); t = W.n('TexEnvironment', {'Vector': v.outputs[0]}); t.image = hdri(f'sky_{w}_{int(peak)}', w, (math.radians(27), math.radians(90)+turn), deg, peak); W.nt.links.new(t.outputs[0], b.inputs[0])
     q = M('sea'); n = q.n('TexNoise', {'Vector': q.n('NewGeometry').outputs['Position'], 'Scale': 2., 'Detail': 3.}); obj(s, 'sea', prim('plane', size=60), mat=q.end(q.pbr(Base_Color=(.02, .05, .06, 1), Roughness=.3, IOR=1.333, Normal=q.n('Bump', {'Height': n.outputs[0], 'Distance': .03}).outputs[0]).outputs[0]))
     q = M('buoy'); ball(s, 'buoy', (1.8, 0, .5), q.end(q.pbr(Base_Color=(.7, .3, .1, 1), Roughness=.5).outputs[0]), .6); return [1]
+def sky_things():
+    """CG on a floor and on a shadow catcher under a photographed sky with a tiny, very bright sun, Clamping > Indirect 4: how much is cut off the sun in a mirror depends on the probabilities of the map, so they are those of Cycles."""
+    s = reset(360, 220, sky=False); W = M.__new__(M); W.nt = s.world.node_tree; b = W.nt.nodes['Background']; b.inputs['Strength'].default_value = .5; t = W.n('TexEnvironment'); t.image = hdri('sky_4096_140000', 4096, (math.radians(35), math.radians(110)), .08, 1.4e5); W.nt.links.new(t.outputs[0], b.inputs[0])
+    cam(s, (0, -7, 2.8), (0, 0, .5), 38); rgba(); floor(s); catch_floor(s, 3., name='ground', z=.001); s.objects['ground'].location.x = 2.; catch_things(s); return [1]
 def sky_bright():
     """A sun brighter than a half float can hold."""
     return sky_photo(4096, .05, 1e6)
@@ -711,14 +723,16 @@ def sky_rays():
     k = W.n('MixRGB', {0: lp.outputs['Is Glossy Ray'], 1: (.02, .02, .02, 1), 2: (1, 1, 1, 1)}); W.nt.links.new(W.n('MixRGB', {0: 1., 1: t.outputs[0], 2: k.outputs[0]}, blend_type='MULTIPLY').outputs[0], b.inputs[0])
     for i, e in enumerate((300., 900.)): lamp(s, f'deck{i}', 'AREA', (-5+9*i, 2, 3), (.3, 0, 0), (1, .9, .8), e, shape='RECTANGLE', size=3.).data.size_y = 1.
     return r
-def black_picture(name='black'):
-    """A panorama of a dark studio: exactly 0 below the horizon, at the top and in a band between, elsewhere a dim wall and two soft boxes."""
+def black_picture(name='black', lit=None):
+    """A panorama of a dark studio: exactly 0 below the horizon, at the top and in a band between, elsewhere a dim wall and two soft boxes. lit: exactly 0 but for these texels."""
     import OpenImageIO as oiio
     h, w = 256, 512; a = np.zeros((h, w, 3), 'f4'); a[20:h//2] = (.05, .06, .08); a[60:84] = 0; a[30:60, 40:120] = (6., 5.2, 4.2); a[88:110, 300:420] = (1.5, 2.2, 3.); a[100:h//2, 200:260] = 0
+    if lit: a[:] = 0; a[lit] = 400.
+    if name == 'black_neg': a[140:175, 80:420] = (-.3, -.15, -.45); a[30:60, 300:330] = -2.   # Cycles takes texels below 0 (light.cpp: average(fabs(colour)))
     p = os.path.join(TEX, name+'.exr'); o = oiio.ImageOutput.create(p); d = oiio.ImageSpec(w, h, 3, 'float'); d.attribute('compression', 'zip'); o.open(p, d); o.write_image(a); o.close(); return bpy.data.images.load(p)
-def black_world(rays):
+def black_world(rays, *picture):
     """Balls over nothing and an object without a shadow, so that the engine samples the world as Cycles does. Rays that leave where the picture is black still find light there: a sun lamp from below, or another sky for glossy rays."""
-    s = reset(300, 200, sky=False); cyc(s, sample_clamp_indirect=0); cam(s, (0, -7, .6), (0, 0, .3), 38); W = M.__new__(M); W.nt = s.world.node_tree; b = W.nt.nodes['Background']; b.inputs['Strength'].default_value = 1.; t = W.n('TexEnvironment'); t.image = black_picture(); c = t.outputs[0]
+    s = reset(300, 200, sky=False); cyc(s, sample_clamp_indirect=0); cam(s, (0, -7, .6), (0, 0, .3), 38); W = M.__new__(M); W.nt = s.world.node_tree; b = W.nt.nodes['Background']; b.inputs['Strength'].default_value = 1.; t = W.n('TexEnvironment'); t.image = black_picture(*picture); c = t.outputs[0]
     if rays: c = W.n('MixRGB', {0: W.n('LightPath').outputs['Is Glossy Ray'], 1: c, 2: (.25, .5, .2, 1)}).outputs[0]
     W.nt.links.new(c, b.inputs[0])
     for i, (nm, k) in enumerate((('white', dict(Base_Color=(.7, .7, .7, 1), Roughness=1., Specular_IOR_Level=0.)), ('rough', dict(Base_Color=(.9, .8, .6, 1), Roughness=.6, Metallic=1.)), ('metal', dict(Base_Color=(.9, .9, .9, 1), Roughness=.25, Metallic=1.)), ('plastic', dict(Base_Color=(.05, .2, .5, 1), Roughness=.3)))): q = M(nm); ball(s, nm, (i*1.35-2., 0, .9-.5*(i % 2)), q.end(q.pbr(**k).outputs[0]), .62)
@@ -727,6 +741,15 @@ def black_world(rays):
     return [1]
 def black_sky(): return black_world(False)
 def black_rays(): return black_world(True)
+def black_spot():
+    """One light of 10 x 4 texels: Cycles samples the world more finely than the picture is."""
+    return black_world(True, 'black_spot', np.s_[40:44, 100:110])
+def black_neg():
+    """The studio with texels below 0, in a band below the horizon and next to a soft box: Cycles draws such a picture, the light there takes away."""
+    return black_world(True, 'black_neg')
+def black_neg_plain():
+    """The same picture for all rays: the map is the mean of its texels."""
+    return black_world(False, 'black_neg')
 def foliage(at=(0, 0), limit=32):
     """A dense ball of alpha mapped leaves that fills the picture: Principled + Translucent with a normal map, under a sun, an area lamp and a sky that glossy rays see differently."""
     s = reset(192, 160, sky=False); cam(s, (0, -2.7, 1.6), (0, 0, 1.4), 60); cyc(s, max_bounces=8, transmission_bounces=8, transparent_max_bounces=limit, sample_clamp_indirect=3., blur_glossy=1.); n = 256; Y, X = np.mgrid[0:n, 0:n]/(n-1.)
@@ -1005,7 +1028,7 @@ def clamped(make, limit=4.):
 def clear_glass_clamped(): return clamped(clear_glass)
 def hair_clamped(): return clamped(hair)
 def lamps_many_clamped(): return clamped(lamps_many)
-S = dict(black_sky=black_sky, black_rays=black_rays, clear_glass_clamped=clear_glass_clamped, hair_clamped=hair_clamped, lamps_many_clamped=lamps_many_clamped, catch_clear=catch_clear, catch_film=catch_film, catch_apart=catch_apart, catch_none=catch_none, catch_many=catch_many, catch_haze=catch_haze, catch_edges=catch_edges, catch_edges_sky=catch_edges_sky, catch_moves=catch_moves, mixed=mixed, udim=udim, moving_ramps=moving_ramps, shutter_start=shutter_start, shutter_end=shutter_end, override=override, filters=filters, ortho=ortho, panoramas=panoramas, film_clear=film_clear, holdouts=holdouts, clear_glass=clear_glass, glow_sea=glow_sea, glow_panels=glow_panels, tree_far=tree_far, leaf_pairs=leaf_pairs, picture_alpha=picture_alpha, tree_limit=tree_limit, sky_bright=sky_bright, sky_large=sky_large, sky_rays=sky_rays, pointiness=pointiness, pointiness_moves=pointiness_moves, covers=covers, collections=collections, no_uv=no_uv, sequences=sequences, animated=animated, simplify=simplify, hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
+S = dict(sky_things=sky_things, lamps_negative=lamps_negative, fog_clamped=fog_clamped, black_neg=black_neg, black_neg_plain=black_neg_plain, black_sky=black_sky, black_rays=black_rays, black_spot=black_spot, clear_glass_clamped=clear_glass_clamped, hair_clamped=hair_clamped, lamps_many_clamped=lamps_many_clamped, catch_clear=catch_clear, catch_film=catch_film, catch_apart=catch_apart, catch_none=catch_none, catch_many=catch_many, catch_haze=catch_haze, catch_edges=catch_edges, catch_edges_sky=catch_edges_sky, catch_moves=catch_moves, mixed=mixed, udim=udim, moving_ramps=moving_ramps, shutter_start=shutter_start, shutter_end=shutter_end, override=override, filters=filters, ortho=ortho, panoramas=panoramas, film_clear=film_clear, holdouts=holdouts, clear_glass=clear_glass, glow_sea=glow_sea, glow_panels=glow_panels, tree_far=tree_far, leaf_pairs=leaf_pairs, picture_alpha=picture_alpha, tree_limit=tree_limit, sky_bright=sky_bright, sky_large=sky_large, sky_rays=sky_rays, pointiness=pointiness, pointiness_moves=pointiness_moves, covers=covers, collections=collections, no_uv=no_uv, sequences=sequences, animated=animated, simplify=simplify, hair=hair, hair_thick=hair_thick, hair_huang=hair_huang, hair_motion=hair_motion, hair_motion_thick=hair_motion_thick, hair_points=hair_points, hair_fur=hair_fur, hair_plain=hair_plain, hair_plain_thick=hair_plain_thick, hair_plain_linear=hair_plain_linear, volume_motion=volume_motion, grids=grids, clouds=clouds, fog=fog, volumes=volumes, world_fog=world_fog, subsurface=subsurface, adaptive=adaptive, world_rays=world_rays, inst_attrs=inst_attrs, lamps_sky=lamps_sky, particles=particles, motion=motion, displace=displace, glass=glass, glass_even=glass_even, water=water, thin=thin, ray_visibility=ray_visibility, behind=behind, nodes_bump=nodes_bump, coat_sheen=coat_sheen, bigfloor=bigfloor, spheres=spheres, instances=instances, leaf=leaf, box=box, lamps_point=lamps_point, lamps_spot=lamps_spot, lamps_area=lamps_area, lamps_sun=lamps_sun, lamps_many=lamps_many)
 for nm in [x for x in A if x in S] or list(S):
     fr = S[nm](); s = bpy.context.scene; bpy.ops.file.pack_all if 0 else None; p = os.path.join(HERE, f'test_{nm}.blend'); s.cycles.samples = SPP; s.frame_start, s.frame_end = min(fr), max(fr); bpy.ops.wm.save_as_mainfile(filepath=p); bpy.ops.file.make_paths_relative(); bpy.ops.wm.save_mainfile()
     if '--noref' in A: continue

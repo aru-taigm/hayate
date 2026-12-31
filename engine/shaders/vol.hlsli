@@ -21,7 +21,7 @@ void vs_cross(inout VStack s, uint x) {
   const uint e = x & ~VS_FRONT; uint i;
   if (x & VS_FRONT) {
     for (i = 0; i < VS_N; i++) { if (s.e[i] == e) return; if (s.e[i] == VS_NONE) { s.e[i] = e; return; } }
-    return;      // more overlapping volumes than fit
+    { RWStructuredBuffer<uint> n = ResourceDescriptorHeap[U_COUNT]; if (n[CNT_VSFULL] == 0u) InterlockedOr(n[CNT_VSFULL], 1u); } return;      // more overlapping volumes than fit: a flag, render.cpp warns
   }
   for (i = 0; i < VS_N; i++) if (s.e[i] == e) break;
   for (; i < VS_N; i++) s.e[i] = i + 1u < VS_N ? s.e[i + 1u] : VS_NONE;
