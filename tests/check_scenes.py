@@ -3,7 +3,7 @@
 """Renders the small test scenes with Hayate and compares them with their Cycles references. Make the scenes first (tests/scenes/make_scenes.py).
   BLENDER_PYTHON check_scenes.py [names] [--spp 256] [--warp] [--denoise temporal|oidn | --repeat]
 BLENDER_PYTHON is the python.exe inside Blender's own folder (it has numpy and OpenImageIO). --warp renders on the CPU: slow, but needs no graphics card.
-Passes when the mean colour of the picture and of its 32 px tiles agrees with Cycles: whole picture within 0.5 %, tiles within what noise allows (scenes in WORST: every tile). An alpha channel is compared too: mean within .002, 8 px tiles within .02.
+Passes when the mean colour of the picture and of its 32 px tiles agrees with Cycles: whole picture within 0.5 %, tiles within what noise allows (scenes in WORST: every tile), also every channel of a tile by itself and the difference as the eye sees it, see by_tile(). An alpha channel is compared too: mean within .002, 8 px tiles within .02.
 --denoise renders with a quarter of the samples, once with and once without that denoiser. Passes when the denoised picture is at least 15 % closer to Cycles as the eye sees it, and no more than 2 % off in its mean colour.
 --repeat renders twice without the material cache. Passes when both pictures are equal, bit by bit."""
 import sys, os, re, glob, subprocess
@@ -18,16 +18,36 @@ if set(ask)-set(REF): sys.exit(f'no reference for {sorted(set(ask)-set(REF))}: r
 if not names: sys.exit('no references: run tests/scenes/make_scenes.py first')
 
 
-MORE = {'sky_large': 16, 'clear_glass': 4, 'mixed': 4}      # times as many samples, for scenes with more noise
+MORE = {'sky_large': 16, 'clear_glass': 4, 'mixed': 4, 'glass': 4, **dict.fromkeys(('catch_clear', 'catch_film', 'catch_apart', 'catch_many', 'catch_moves'), 16)}      # times as many samples, for scenes with more noise. Shadow catchers: a noisy shadow is cut off at 1 and comes out too dark, in Cycles too
+KNOWN = {'film_clear': (.035, 1), 'glass': (.045, 1.5)}   # one channel of a tile, colour difference: more than (.02, 1) only for rough glass in the sun, where Clamping > Indirect Light cuts off less than in Cycles, most of all red. Without clamping both agree (docs/DESIGN.md)
+SURE = 6      # standard errors: what is further off is no noise
 WORST = {'lamps_sky': .011, 'covers': .008}   # largest tile, for scenes whose subject is a small difference
 
 def read(p):
     i = oiio.ImageInput.open(p)
     if not i: raise SystemExit(f'cannot read {p}')
-    a = np.asarray(i.read_image(format='float')).astype('f8'); i.close(); return a
+    r, k = {}, 0
+    while i.seek_subimage(k, 0): a = np.asarray(i.read_image(k, 0, 0, i.spec(k, 0).nchannels, 'float')).astype('f8'); a = a.reshape(*a.shape[:2], -1); r.update({re.sub(r'^ViewLayer\.(Combined\.)?', '', c): a[..., j] for j, c in enumerate(i.spec(k, 0).channelnames)}); k += 1
+    i.close(); return np.stack([r[c] for c in ('R', 'G', 'B', 'A', 'Shadow Catcher.R', 'Shadow Catcher.G', 'Shadow Catcher.B') if c in r], -1)      # colour, alpha, shadow pass
 
 def tiles(a, n=32): h, w = a.shape[0]//n*n, a.shape[1]//n*n; return a[:h, :w].mean(-1).reshape(h//n, n, w//n, n).mean((1, 3))
 
+
+def lab(c):
+    """Linear Rec. 709 (white = 1) -> CIELAB with white point D65."""
+    c = c @ np.array([[.4124564, .3575761, .1804375], [.2126729, .7151522, .0721750], [.0193339, .1191920, .9503041]]).T/(.95047, 1., 1.08883); f = np.where(c > 216/24389, np.cbrt(np.maximum(c, 0)), (24389/27*c+16)/116); return np.stack([116*f[..., 1]-16, 500*(f[..., 0]-f[..., 1]), 200*(f[..., 1]-f[..., 2])], -1)
+def delta_e(p, q):
+    """CIEDE2000 of CIELAB colours (Sharma, Wu, Dalal 2005): 1 is about what the eye can just tell apart."""
+    (L1, a1, b1), (L2, a2, b2) = (np.moveaxis(v, -1, 0) for v in (p, q)); C = (np.hypot(a1, b1)+np.hypot(a2, b2))/2; G = 1.5-.5*np.sqrt(C**7/(C**7+25.**7)); a1, a2 = G*a1, G*a2; C1, C2 = np.hypot(a1, b1), np.hypot(a2, b2); h1, h2 = (np.degrees(np.arctan2(b, a)) % 360 for a, b in ((a1, b1), (a2, b2)))
+    grey = C1*C2 == 0; dh = np.where(grey, 0, (h2-h1+180) % 360-180); H = np.where(grey, h1+h2, h1+dh/2); L, C = (L1+L2)/2, (C1+C2)/2; dH = 2*np.sqrt(C1*C2)*np.sin(np.radians(dh/2)); cos = lambda x: np.cos(np.radians(x))
+    T = 1-.17*cos(H-30)+.24*cos(2*H)+.32*cos(3*H+6)-.20*cos(4*H-63); SL = 1+.015*(L-50)**2/np.sqrt(20+(L-50)**2); SC, SH = 1+.045*C, 1+.015*C*T; RT = -np.sin(np.radians(60*np.exp(-(((H % 360)-275)/25)**2)))*2*np.sqrt(C**7/(C**7+25.**7)); l, c, h = (L2-L1)/SL, (C2-C1)/SC, dH/SH; return np.sqrt(l*l+c*c+h*h+RT*c*h)
+def by_tile(x, g, n=32):
+    """Every colour channel of every tile by itself, so that a shift of hue shows that leaves the brightness alone. Returns
+    e   relative error. The divisor is at least a tenth of the brightness of the tile and 2 % of that of the picture: the blue of a red wall says nothing
+    z   error / its standard error, from how much the pixels of the tile scatter: two pictures of Cycles with other seeds stay below 4.5 in all scenes
+    d   CIEDE2000 of the tile means as on a screen: exposed so that 95 % of the picture is below .8, cut off at 1, Rec. 709 -> XYZ (D65) -> CIELAB. No view transform like AgX: that would hide shifts in bright places"""
+    h, w = g.shape[0]//n*n, g.shape[1]//n*n; cut = lambda a: a[:h, :w].reshape(h//n, n, w//n, n, 3); tx, tg = (cut(a).mean((1, 3)) for a in (x, g)); m = max(g.mean(), 1e-9); k = .8/max(np.percentile(g.max(-1), 95), m)
+    e = np.abs(tx-tg)/(np.maximum(tg, .1*tg.mean(-1, keepdims=True))+.02*m); z = np.abs(tx-tg)/(cut(x-g).std((1, 3))/n+1e-4*m); return e, z, delta_e(lab(np.clip(tg*k, 0, 1)), lab(np.clip(tx*k, 0, 1)))
 
 def render(n, fr, out, spp, denoise, *more):
     cmd = [sys.executable, os.path.join(ROOT, 'hayate_render.py'), os.path.join(HERE, 'scenes', f'test_{n}.blend'), '--out', out, '--frames', ','.join(map(str, fr)), '--spp', str(spp), '--denoise', denoise, '--overwrite']
@@ -36,7 +56,7 @@ def render(n, fr, out, spp, denoise, *more):
 
 bad = 0
 for n in names if den else ():
-    out = os.path.join(ROOT, 'out', 'tests', n); fr = REF[n]; e = render(n, fr, out+'_noisy', spp//4, 'none') or render(n, fr, out, spp//4, den); eye = lambda a: np.clip(a[..., :3]*.8/top, 0, 1)**(1/2.2)
+    out = os.path.join(ROOT, 'out', 'tests', n); fr = REF[n]; e = render(n, fr, out+'_noisy', spp//4, 'none') or render(n, fr, out, spp//4, den); over = n.startswith('catch'); eye = lambda a: np.clip((a[..., :3]+(.4*top*(1-a[..., 3:4])*(a[..., 4:] if a.shape[2] > 4 else 1) if over else 0))*.8/top, 0, 1)**(1/2.2)      # shadow catchers: over grey, so that the shadow counts
     if e: bad += 1; print(f'{n}: FAILED\n{e}'); continue
     for f in fr:
         x, y, g = read(f'{out}/{f:04d}.exr'), read(f'{out}_noisy/{f:04d}.exr'), read(os.path.join(HERE, 'scenes', f'ref_{n}_{f:04d}.exr')); top = np.percentile(g[..., :3].max(-1), 95); a, b = (np.sqrt(((eye(q)-eye(g))**2).mean()) for q in (x, y))
@@ -56,9 +76,10 @@ for n in () if den or '--repeat' in A else names:
     for f in fr:
         x, g = read(f'{out}/{f:04d}.exr'), read(os.path.join(HERE, 'scenes', f'ref_{n}_{f:04d}.exr'))
         if x.shape != g.shape: bad += 1; print(f'{n} {f}: size {x.shape}, reference {g.shape}'); continue
-        x, xa, g, ga = x[..., :3], x[..., 3:], g[..., :3], g[..., 3:]; mean = x.mean((0, 1))/g.mean((0, 1))-1; tx, tg = tiles(x), tiles(g); e = np.abs(tx-tg)/(tg+.02*tg.mean())
-        ok = np.isfinite(x).all() and np.abs(mean).max() < .005 and np.percentile(e, 95) < .03 and e.max() < WORST.get(n, 9); alpha = ''
+        x, xa, xs, g, ga, gs = x[..., :3], x[..., 3:4], x[..., 4:], g[..., :3], g[..., 3:4], g[..., 4:]; mean = x.mean((0, 1))/g.mean((0, 1))-1; tx, tg = tiles(x), tiles(g); e = np.abs(tx-tg)/(tg+.02*tg.mean()); c, z, eye = by_tile(x, g); sure = np.where(z > SURE, c, 0)
+        ok = np.isfinite(x).all() and np.abs(mean).max() < .005 and np.percentile(e, 95) < .03 and e.max() < WORST.get(n, 9) and np.percentile(c, 95) < .03 and sure.max() < KNOWN.get(n, (.02, 1))[0] and np.percentile(eye, 95) < .5 and eye[(z > SURE).any(-1)].max(initial=0) < KNOWN.get(n, (.02, 1))[1]; alpha = ''
         if ga.size: d = tiles(xa, 8)-tiles(ga, 8); m = xa.mean()-ga.mean(); ok &= abs(m) < .002 and np.abs(d).max() < .02; alpha = f'   alpha: mean {m:+.4f}, worst {np.abs(d).max():.3f}'
+        if gs.size: d = tiles(xs, 16)-tiles(gs, 16); m = np.abs((xs-gs).mean((0, 1))).max(); ok &= m < .002 and np.abs(d).max() < .02; alpha += f'   shadow pass: mean {m:.4f}, worst {np.abs(d).max():.3f}'
         bad += not ok
-        print(f'{n:10} {f}: mean colour '+' '.join(f'{100*v:+.2f}%' for v in mean)+f'   tiles: median {100*np.median(e):.2f}%, worst {100*e.max():.1f}%{alpha}   '+('ok' if ok else 'DIFFERENT'), flush=True)
+        print(f'{n:10} {f}: mean colour '+' '.join(f'{100*v:+.2f}%' for v in mean)+f'   tiles: median {100*np.median(e):.2f}%, worst {100*e.max():.1f}%, one channel {100*c.max():.1f}% ({100*sure.max():.1f}% beyond noise)   colour difference: 95% below {np.percentile(eye, 95):.2f}, worst {eye.max():.2f}{alpha}   '+('ok' if ok else 'DIFFERENT'), flush=True)
 print('all ok' if not bad else f'{bad} problem(s)'); sys.exit(bool(bad))
