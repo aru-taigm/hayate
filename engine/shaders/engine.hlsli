@@ -148,6 +148,7 @@ float sun_mis(float pick) {
 #if HY_ALPHA
   if (F.clear_alpha2 >= 0.0f) return F.sun_pdf * (1.0f - F.env_share) * pick;
 #endif
+  if (F.light_flags & 256u) return F.sun_pdf * (1.0f - F.env_share) * pick;
   return F.sun_pdf;
 }
 float power_heuristic(float a, float b) { a *= a; b *= b; return a > 0.0f ? a / (a + b) : 0.0f; }

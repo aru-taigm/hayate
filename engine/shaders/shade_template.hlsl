@@ -230,9 +230,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_LAMPS
     // How often Cycles would pick the map here and not a lamp. Only the MIS weights below that depend on Cycles' own sampling need it.
     float pick_ = 1.0f; uint pick8 = 256u; bool through = false; [unroll] for (uint j = 0; j < HY_SLOTS; j++) through |= (hy_cl_transmits(hy_cl_types[j]) || hy_cl_base(hy_cl_types[j]) == HY_CL_TRANSLUCENT || hy_cl_hair_transmits(hy_cl_types[j])) && any(s.cl[j].weight != 0.0f);
-    tag = F.light_flags & 16u ? lamp_tag(c.N, through) : HY_FLT_MAX;
-    if ((F.nlamp || (F.light_flags & 128u)) && (F.light_flags & 1u)) {
-      pick_ = env_pick(c.P, c.N, through); if (F.light_flags & 16u) { pick8 = uint(pick_ * 255.0f + 0.5f); pick_ = pick8 / 255.0f; }
+    tag = F.light_flags & 16u ? lamp_tag(c.N, through) : HY_FLT_MAX; float3 Nt; bool tt; const bool as_cycles = lamp_untag(tag, Nt, tt); if (!as_cycles) { Nt = c.N; tt = through; }
+    const bool env_too = (F.nlamp || (F.light_flags & 128u)) && (F.light_flags & 1u); Tree tree = (Tree)0; if (as_cycles || env_too) tree = tree_at(c.P, Nt, tt, as_cycles);
+    if (env_too) {
+      pick_ = tree_prob(tree, -1); if (F.light_flags & 16u) { pick8 = uint(pick_ * 255.0f + 0.5f); pick_ = pick8 / 255.0f; }
     }
     const float sunpick = F.light_flags & 16u ? pick_ : 1.0f; float share = F.env_share * pick_, emis = F.env_mis * sunpick;
 #else
@@ -255,7 +256,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 #if HY_LAMPS
     // third candidate: one lamp
-    float3 Ll = 0, Dl = 0, Pl = 0; float tl = HY_FLT_MAX; bool lamp_shadow = true;
+    float3 Ll = 0, Dl = 0, Pl = 0; float ql = 0.0f, tl = HY_FLT_MAX; bool lamp_shadow = true;
     if (F.nlamp) {
       float prob; int i = lamp_pick(c.P, rng1(DIM_LAMP), prob);
       if (i >= 0) {
@@ -270,8 +271,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
           bsdf_eval(se, c, Dl, g, q, rs);
           if (any(g > 0.0f)) {      // lone: as for the map above
-            bool lone = mesh_kind() == 0 && dot(c.N, Dl) * dot(c.Ng, Dl) < 0.0f; float3 Nt; bool tt; const bool as_cycles = lamp_untag(tag, Nt, tt);
-            float pc = !lamp_mis(l) ? 0.0f : as_cycles ? pl * tree_pick(i, c.P, Nt, tt) : lone ? pl * tree_pick(i, c.P, c.N, through) : pl * prob; pl *= prob;
+            bool lone = mesh_kind() == 0 && dot(c.N, Dl) * dot(c.Ng, Dl) < 0.0f;
+            const float qt = as_cycles ? tree_prob(tree, i) : 0.0f; ql = F.light_flags & 512u ? 0.0f : qt; float pc = !lamp_mis(l) ? 0.0f : as_cycles ? pl * qt : lone ? pl * tree_pick(i, c.P, c.N, through) : pl * prob; pl *= prob;
             Ll = g * E * ((lamp_mis(l) ? power_heuristic(pc, q) : 1.0f) / pl);
           }
           lamp_shadow = (l.flags & LF_SHADOW) != 0;
@@ -281,28 +282,36 @@ void main(uint3 id : SV_DispatchThreadID) {
     Ll = max(Ll * p.thr, 0.0f);
 #endif
     Le = max(Le * p.thr, 0.0f); Ls = max(Ls * p.thr, 0.0f);
-    float ae = sum3(Le), as_ = sum3(Ls), at = ae + as_;
+    const int depth_ = int(c.bounce);
 #if HY_LAMPS
-    float al = sum3(Ll); at += al;
+    const float qw = pick_;
+#else
+    const float qw = 1.0f;
+#endif
+    const float qe = F.env_share * qw, qs = (1.0f - (F.light_flags & 1u ? F.env_share : 0.0f)) * qw;
+    float ae = sum3(clamp_expect(Le, qe, depth_)), as_ = sum3(clamp_expect(Ls, qs, depth_)), at = ae + as_;
+#if HY_LAMPS
+    float al = sum3(clamp_expect(Ll, ql, depth_)); at += al;
 #endif
 #if HY_CATCHER
     if (again && !(fl & PF_CATCHER)) at = 0.0f;
 #endif
     if (at > 0.0f && isfinite(at)) {
-      float ps = as_ / at; bool sun = ul.z < ps; float3 L = sun ? Ls / ps : Le / (1.0f - ps), D = sun ? Ds : De;
+      float ps = as_ / at; bool sun = ul.z < ps; float3 L = sun ? Ls / ps : Le / (1.0f - ps), D = sun ? Ds : De; float w = sun ? qs / ps : qe / (1.0f - ps);
 #if HY_LAMPS
       float pa = al / at; bool lamp = ul.z >= 1.0f - pa || !(sun || ae > 0.0f);      // rounding can leave a gap between the two
-      if (!sun) L = Le / (ae / at); if (lamp) { L = Ll / pa; D = Dl; }
+      if (!sun) { L = Le / (ae / at); w = qe / (ae / at); } if (lamp) { L = Ll / pa; D = Dl; w = ql / pa; }
 #endif
       // weak contributions are dropped at random, without bias
-      float keep = F.light_threshold_inv > 0.0f ? min(max3(L) * F.light_threshold_inv, 1.0f) : 1.0f;
+      const uint code = w > 0.0f ? clamp_code(w) : 128u;
+      float keep = F.light_threshold_inv > 0.0f ? min(max3(film_clamp_light(L, depth_, code)) * F.light_threshold_inv, 1.0f) : 1.0f;
       if (keep >= 1.0f || rng1(DIM_LIGHT_TERM) < keep) {
         RWStructuredBuffer<ShadowRec> sb = ResourceDescriptorHeap[U_SHADOW]; ShadowRec sr;
-        bool sees; sr.P = shadow_origin(c, D, sees); sr.tmin = asfloat(sees ? SEES_SELF : 0u); sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce;
+        bool sees; sr.P = shadow_origin(c, D, sees); sr.tmin = asfloat(sees ? SEES_SELF : 0u); sr.D = D; sr.tbounce = c.transparent_bounce; sr.L = L / keep; sr.pad = c.bounce; const uint code_ = keep < 1.0f ? clamp_code(w / keep) : code; sr.tbounce |= code_ << 24;
 #if HY_LAMPS
         float tmax = HY_FLT_MAX; if (lamp && tl < HY_FLT_MAX) { float3 v = Pl - sr.P; tmax = length(v); sr.D = v / tmax; }
         sr.tbounce |= c.bounce << 16; sr.pad = asuint(tmax);
-        if (lamp && !lamp_shadow) film_add(slot, k, film_clamp(sr.L, int(c.bounce)), fl); else {
+        if (lamp && !lamp_shadow) film_add(slot, k, film_clamp_light(sr.L, depth_, code_), fl); else {
 #endif
 #if HY_CATCHER
         if (fl & PF_CATCHER) sr.tbounce |= SHADOW_CATCHER;
@@ -390,9 +399,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
   RWStructuredBuffer<PathRec> pb = ResourceDescriptorHeap[U_PATH]; PathRec p = pb[slot];
 #if HY_LAMPS
-  uint depth = sr.tbounce >> 16; sr.tbounce &= 0xffffu;
+  const uint code = sr.tbounce & 0xff000000u; uint depth = (sr.tbounce >> 16) & 255u; sr.tbounce &= 0xffffu;
 #else
-  uint depth = sr.pad;
+  const uint code = sr.tbounce & 0xff000000u; uint depth = sr.pad; sr.tbounce &= 0xffffu;
 #endif
 #if HY_CATCHER
   const uint caught = sr.tbounce & SHADOW_CATCHER; sr.tbounce &= ~SHADOW_CATCHER;
@@ -419,6 +428,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if HY_LAMPS
   sr.tbounce |= depth << 16;
 #endif
+  sr.tbounce |= code;
 #if HY_CATCHER
   sr.tbounce |= caught;
 #endif

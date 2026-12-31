@@ -10,6 +10,11 @@ float3 film_clamp(float3 L, int bounce) {
   float lim = bounce > 0 ? F.clamp_indirect : F.clamp_direct, s = abs(L.x) + abs(L.y) + abs(L.z);
   return (lim > 0.0f && s > lim) ? L * (lim / s) : L;
 }
+/* Light sampling and the limit. Cycles takes one light with the probability q and cuts off its L / q. Hayate weighs one candidate of every kind against the others, and what it gets, L / p, is as smooth as their sum:
+ * the limit would cut off less. So a shadow ray carries w = q / p, and w * film_clamp(L / p / w) has the mean of Cycles. Eight bits of a logarithm, 128: w = 1. Where nothing is cut off w drops out. */
+uint clamp_code(float w) { return uint(clamp(log2(max(w, 1e-9f)) * 12.0f + 128.5f, 0.0f, 255.0f)); }
+float3 film_clamp_light(float3 L, int bounce, uint code) { if (code == 128u || !((bounce > 0 ? F.clamp_indirect : F.clamp_direct) > 0.0f)) return film_clamp(L, bounce); const float w = exp2((float(code) - 128.0f) / 12.0f); return film_clamp(L / w, bounce) * w; }
+float3 clamp_expect(float3 L, float q, int bounce) { return q > 0.0f ? film_clamp(L / q, bounce) * q : L; }      // mean of what is left of L if it is found with the probability q
 #if HY_CATCHER
 /* Shadow catchers, as in Cycles kernel/film/light_passes.h: where the camera sees one, the light on it is counted twice, once as it is and once in a world where only the catchers and the lights exist.
  * What the first is of the second is the shadow (or the light that other objects throw there). Cycles splits the path in two. Here the same samples are traced once more, FF_CATCH_PASS, with the same
@@ -33,6 +38,7 @@ void film_add(uint slot, uint k, float3 L, uint fl) {      // fl: PF_* of the pa
 }
 #if HY_ALPHA
 // film_write_transparent(): what a path that the camera sees straight through carries to the background or to a holdout
+// Behind a shadow catcher it counts in both passes, as for the two paths of Cycles: the shadow on a half transparent catcher in front of nothing is weaker than one would think
 void film_clear(uint slot, float a, uint fl) {
   if (!isfinite(a)) return;
 #if HY_CATCHER

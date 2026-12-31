@@ -233,26 +233,30 @@ float2 lamp_importance(LampRec l, float3 P, float3 N, bool through) {
 }
 // Probability that light_tree_sample() ends at the map (which < 0) or at a lamp. through: some closure transmits light.
 // The branch of the lamps at a place is taken for one node that holds all of them, and the meshes that glow; Cycles splits larger numbers further.
-float tree_pick(int which, float3 P, float3 N, bool through) {
-  if (F.light_flags & 64u) return (F.light_flags & 128u ? 0.5f : 1.0f) / float(F.nlamp + (F.light_flags & 1u));      // no light tree: all alike, half of the time a triangle that glows
-  float2 lo = 0, own = float2(F.env_energy, 0.0f), all_ = 0; float far_ = F.env_energy, smax = F.env_energy, smin = 0; uint n = F.env_energy > 0.0f ? 1 : 0, nl = 0; bool local = false;
+struct Tree { float3 P, N; bool through, locals; float2 all_, lo; float far_, smax, smin; uint n, nl; };      // sums over all lamps for one place; all_ and nl only with locals
+Tree tree_at(float3 P, float3 N, bool through, bool locals) {
+  Tree t; t.P = P; t.N = N; t.through = through; t.locals = locals; t.all_ = 0; t.lo = 0; t.far_ = t.smax = F.env_energy; t.smin = 0; t.n = F.env_energy > 0.0f ? 1 : 0; t.nl = 0;
+  if (F.light_flags & 64u) return t;
   for (uint i = 0; i < F.nlamp; i++) {
-    LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (int(i) == which) local = !sun;
-  }
-  for (uint i = 0; i < F.nlamp; i++) {
-    LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (!sun && F.lt_count != 1 && !local) continue;
-    float2 w = lamp_importance(l, P, N, through); if (int(i) == which) own = w;
-    if (sun) { far_ += l.weight; smax += w.x; smin += w.y; n += w.x > 0.0f; } else { lo = w; all_ += w; nl += w.x > 0.0f; }
+    LampRec l = lamp_get(i); bool sun = lamp_type(l) == LAMP_SUN; if (!sun && F.lt_count != 1 && !locals) continue;
+    float2 w = lamp_importance(l, P, N, through);
+    if (sun) { t.far_ += l.weight; t.smax += w.x; t.smin += w.y; t.n += w.x > 0.0f; } else { t.lo = w; t.all_ += w; t.nl += w.x > 0.0f; }
   }
   if (F.lt_count > 1) {   // light_tree_node_importance()
-    lo = 0; float3 mid = 0.5f * (F.lt_min + F.lt_max), e = F.lt_max - mid, to = mid - P; float r2 = dot(e, e), d2 = dot(to, to), d = sqrt(d2);
-    if (through || dot(N, to) + dot(abs(N), abs(e)) > 0.0f) { float cu = d2 <= r2 ? -1.0f : sqrt(max(1.0f - r2 / d2, 0.0f)), m = max(0.5f * sqrt(r2), d); lo = tree_importance(N, through, to / max(d, 1e-12f), cu, F.lt_axis, F.lt_o, F.lt_e, m, m, F.lt_energy); }
+    t.lo = 0; float3 mid = 0.5f * (F.lt_min + F.lt_max), e = F.lt_max - mid, to = mid - P; float r2 = dot(e, e), d2 = dot(to, to), d = sqrt(d2);
+    if (through || dot(N, to) + dot(abs(N), abs(e)) > 0.0f) { float cu = d2 <= r2 ? -1.0f : sqrt(max(1.0f - r2 / d2, 0.0f)), m = max(0.5f * sqrt(r2), d); t.lo = tree_importance(N, through, to / max(d, 1e-12f), cu, F.lt_axis, F.lt_o, F.lt_e, m, m, F.lt_energy); }
   }
-  if (!(own.x > 0.0f)) return 0.0f;
-  float left = 0.5f * (lo.x / max(lo.x + far_, 1e-30f) + (lo.y > 0.0f || !(far_ > 0.0f) ? 1.0f : 0.5f * (lo.x > 0.0f ? 1.0f : 0.0f)));
-  if (local) return left * 0.5f * (own.x / all_.x + (all_.y > 0.0f ? own.y / all_.y : 1.0f / nl));
-  return (1.0f - left) * 0.5f * (own.x / smax + (smin > 0.0f ? own.y / smin : 1.0f / n));
+  return t;
 }
+float tree_prob(Tree t, int which) {
+  if (F.light_flags & 64u) return (F.light_flags & 128u ? 0.5f : 1.0f) / float(F.nlamp + (F.light_flags & 1u));      // no light tree: all alike, half of the time a triangle that glows
+  bool local = false; float2 own = float2(F.env_energy, 0.0f); if (which >= 0) { LampRec l = lamp_get(which); local = lamp_type(l) != LAMP_SUN; own = lamp_importance(l, t.P, t.N, t.through); }
+  if (!(own.x > 0.0f)) return 0.0f;
+  float left = 0.5f * (t.lo.x / max(t.lo.x + t.far_, 1e-30f) + (t.lo.y > 0.0f || !(t.far_ > 0.0f) ? 1.0f : 0.5f * (t.lo.x > 0.0f ? 1.0f : 0.0f)));
+  if (local) return left * 0.5f * (own.x / t.all_.x + (t.all_.y > 0.0f ? own.y / t.all_.y : 1.0f / t.nl));
+  return (1.0f - left) * 0.5f * (own.x / t.smax + (t.smin > 0.0f ? own.y / t.smin : 1.0f / t.n));
+}
+float tree_pick(int which, float3 P, float3 N, bool through) { return tree_prob(tree_at(P, N, through, which >= 0 && lamp_type(lamp_get(which)) != LAMP_SUN), which); }
 float env_pick(float3 P, float3 N, bool through) { return tree_pick(-1, P, N, through); }
 /* If objects are hidden from shadow rays only, a scattered ray may be stopped where the shadow ray is not. Then the picture depends on the MIS weights,
  * so on how Cycles picks its lights (light_flags & 16). The ray carries what tree_pick() needs, the normal it left from, in place of its endless length: a negative whole number. */

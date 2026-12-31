@@ -20,9 +20,6 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (F.light_flags & 16u) pick = float(p.goal >> 24) / 255.0f;
 #endif
 #if HY_ALPHA
-#if HY_CATCHER
-  if ((F.flags & (FF_CLEAR | FF_CATCH_PASS)) == (FF_CLEAR | FF_CATCH_PASS) && !(fl & PF_AWAY)) {} else
-#endif
   if ((F.flags & FF_CLEAR) && !(fl & PF_AWAY)) film_clear(slot, avg3(p.thr), fl); else {
 #endif
   if (F.light_flags & 32u) {
@@ -36,7 +33,8 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
 #endif
 #if HY_CATCHER
-  if ((F.flags & FF_CATCH_OVER) && (p.b0 & 255u) == 0u) film_catch(slot, 4u, float4(film_clamp(p.thr * L, -1), 0.0f));      // the background pass
+  // The background pass. What is seen through a half transparent catcher counts in both passes, on top of what shade_template.hlsl has put there: so it does in Cycles. A path that sees no catcher counts once
+  if ((F.flags & FF_CATCH_OVER) && (p.b0 & 255u) == 0u && (!(F.flags & FF_CATCH_PASS) || (fl & PF_CATCHER))) film_catch(slot, 4u, float4(film_clamp(p.thr * L, -1), 0.0f));
 #endif
 #if HY_LAMPS
   if (F.nlamp) L += lamps_in_sky(ray[slot * 2].xyz, D, (p.b1 >> 8) & 255u, (fl & PF_REFLECT) != 0, p.mis_pdf, skip, ray[slot * 2 + 1].w);

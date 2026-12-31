@@ -31,7 +31,8 @@ bool Scene::views_differ(const Json &w) {
   for (auto &m : meshes) d |= m.kind && m.semi;      // shadows of curves are grey, paths through them are coloured
   return d;
 }
-void Scene::env_rule() { cb.env_mis = env_differ ? cb.env_share : 1.f; if (env_differ && has_lamps) cb.light_flags |= 16; }
+// With a limit on the light of a sample the weights decide how much is cut off, so they have to be those of Cycles too
+void Scene::env_rule() { const bool clamps = cb.clamp_direct > 0 || cb.clamp_indirect > 0, limit = clamps && cb.env_share > 0; cb.env_mis = env_differ || limit ? cb.env_share : 1.f; cb.light_flags = (cb.light_flags & ~256u) | (limit ? 256u : 0u); if ((env_differ || clamps) && has_lamps) cb.light_flags |= 16; }
 // Which inputs does hy_cutout_<i> read?  A micromap can only hold functions of the triangle's own attributes.
 void Scene::scan_cutout(Material &m, size_t i) {
   static std::string t; if (t.empty()) t = read_text(mat_dir + "/cutout.hlsli"); size_t a = t.find(fmt("bool hy_cutout_%zu(ShadeCtx c)", i)); if (a == t.npos) fail("cutout.hlsli has no function for material %s", m.name.c_str()); size_t e = t.find("\n}", a); std::string b = t.substr(a, e - a);
@@ -216,8 +217,11 @@ void Scene::load_world(const Json &w) {
     std::vector<double> c(size_t(cw) * ch, 0); double tot = 0;
     parallel(ch, 4, [&](i64 a, i64 b) { for (i64 y = a; y < b; y++) for (u32 x = 0; x < cw; x++) { u32 x0 = u32(u64(x) * W / cw), x1 = std::max(x0 + 1, u32(u64(x + 1) * W / cw)), y0 = u32(u64(y) * H / ch), y1 = std::max(y0 + 1, u32(u64(y + 1) * H / ch)); double s = 0; for (u32 v = y0; v < y1; v++) for (u32 u = x0; u < x1; u++) { const float *q = p + (u64(v) * W + u) * 3; s += (double)q[0] + q[1] + q[2]; } c[y * cw + x] = s / ((x1 - x0) * (y1 - y0)) * sin(3.14159265358979 * (y + .5) / ch); } });
     for (double v : c) { if (!std::isfinite(v) || v < 0) fail("the environment map has negative or non finite values"); tot += v; } cb.env_energy = float(tot / (3. * cw * ch) * 3.14159265358979 * 3.14159265358979 / 2);   // average radiance times pi
-    if (w.has("sun")) { const Json &e = w["sun"]["irradiance_normal"]; cb.env_energy += float((e[0].f() + e[1].f() + e[2].f()) / 3); }      // Cycles counts the sun of the sky texture as part of the map
     cb.env_energy *= (float)w.get("estimate", 1.);      // of the shader, see hayate_world.py
+    if (w.has("sun")) {      // as in LightManager::device_update_background() and SkyTextureNode::get_sun_average_radiance(): the mean of X, Y and Z in the middle of the disc. There it does not have the strength of the world yet and the estimate brings that in; here it has it
+      const Json &s = w["sun"]; const double D = 2. * s["angular_radius"].f(), deg = 3.14159265358979 / 180, k[3] = {.2148211, .3973068, .4009722}; double m = 0; for (int i = 0; i < 3; i++) m += k[i] * .5 * (s["radiance_bottom"][i].f() + s["radiance_top"][i].f());
+      const double f = D < .8 * deg ? 1 : D < deg ? 1 - (D - .8 * deg) / deg : .8 - .35 * (D - deg) / (89 * deg); if (m > 0) cb.env_energy = float(.8 * cb.env_energy + .2 * 3.14159265358979 * m * D * D * f);
+    }
     if (tot > 0) { double floor_ = same ? 0. : 0.02 * tot / c.size(); for (u32 y = 0; y < ch; y++) for (u32 x = 0; x < cw; x++) c[y * cw + x] += floor_ * sin(3.14159265358979 * (y + .5) / ch);
       cdf.assign((ch + 1) + size_t(ch) * (cw + 1), 0); double T = 0; for (double v : c) T += v; double m = 0; for (u32 y = 0; y < ch; y++) { double row = 0, a = 0; for (u32 x = 0; x < cw; x++) row += c[y * cw + x]; cdf[y] = float(m / T); m += row; float *q = &cdf[(ch + 1) + size_t(y) * (cw + 1)]; for (u32 x = 0; x < cw; x++) { q[x] = float(a / row); a += c[y * cw + x]; } q[cw] = 1; } cdf[ch] = 1; cb.light_flags |= 1; }
   }

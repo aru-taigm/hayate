@@ -738,6 +738,11 @@ class Exporter:
     def catches(o):
         """Is something in the scene a shadow catcher, or will it be?"""
         return any(x.type != 'LIGHT' and (x.is_shadow_catcher or x.animation_data and any(c.data_path == 'is_shadow_catcher' for c in action_curves(x.animation_data))) for x in bpy.data.objects)
+    def catching(o):
+        """Names of the materials on shadow catchers. Rays stop in their holes: what is seen through one belongs to the shadow."""
+        q = [x for x in bpy.data.objects if x.type != 'LIGHT' and (x.is_shadow_catcher or x.animation_data and any(c.data_path == 'is_shadow_catcher' for c in action_curves(x.animation_data)))]
+        if any(x.instance_type != 'NONE' or any(m.type == 'NODES' for m in x.modifiers) or x.is_instancer for x in q): return sorted(m['name'] for m in o.mats)      # it can make anything
+        have = {m['name'] for m in o.mats}; return sorted(have & {y.material.name for x in q for y in x.material_slots if y.material})
     def object_state(o):
         """What decides which objects are drawn and with which data; equal state = same instance list, only transforms and colours differ."""
         S = o.s.objects; n = len(S); h = np.empty(n, bool); u = np.empty(n, 'i4'); S.foreach_get('hide_render', h); vis = np.empty((len(VISIBLE)+2, n), bool); [S.foreach_get(v, vis[j]) for j, v in enumerate((*VISIBLE, 'is_holdout', 'is_shadow_catcher'))]; S.foreach_get('session_uid', u); D_ = o.dg.objects; v = tuple([x.original.session_uid for x in D_])          # evaluated copies have no session_uid of their own
@@ -1138,12 +1143,12 @@ class Exporter:
         s = o.s; r = s.render; c = s.cycles; k = r.resolution_percentage/100
         ren = dict(w=int(r.resolution_x*k), h=int(r.resolution_y*k), fps=r.fps/r.fps_base, light_tree=bool(c.use_light_tree), filter=c.pixel_filter_type, filter_width=c.filter_width if c.pixel_filter_type != 'BOX' else 1.0, bounces=dict(total=c.max_bounces, diffuse=c.diffuse_bounces, glossy=c.glossy_bounces, transmission=c.transmission_bounces, volume=c.volume_bounces, transparent=c.transparent_max_bounces), clamp_direct=c.sample_clamp_direct, clamp_indirect=c.sample_clamp_indirect, blur_glossy=c.blur_glossy, caustics=[c.caustics_reflective, c.caustics_refractive], exposure=c.film_exposure,
                    light_sampling_threshold=c.light_sampling_threshold, shadow_terminator_geometry_offset=o.term[0], shadow_terminator_shading_offset=o.term[1], use_texture_cache=r.use_texture_cache, cycles=props(c))
-        ren['ray_visibility'] = any(o.ray_hidden(x) & 255 for x in bpy.data.objects if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.catcher = o.catches(); o.alpha = clear or o.catcher or o.cuts_out()
+        ren['ray_visibility'] = any(o.ray_hidden(x) & 255 for x in bpy.data.objects if x.type != 'LIGHT'); clear = bool(r.film_transparent); o.catcher = o.catches() or bool(bpy.context.view_layer.cycles.use_pass_shadow_catcher); o.alpha = clear or o.catcher or o.cuts_out()
         if r.use_motion_blur:
             if (T := o.shutter_table()): ren['shutter'] = T
             if c.rolling_shutter_type != 'NONE': ren['rolling'] = c.rolling_shutter_duration
         if o.alpha: ren.update(alpha=True, clear=clear, clear_glass=c.film_transparent_roughness**4 if clear and c.film_transparent_glass else -1)      # the picture has an alpha channel; the background is left out of it; glass up to this roughness (alpha squared) too
-        if o.catcher: ren['catcher'] = dict(apart=bool(bpy.context.view_layer.cycles.use_pass_shadow_catcher))      # apart: the shadow stays out of the picture and becomes a pass of its own
+        if o.catcher: ren['catcher'] = dict(apart=bool(bpy.context.view_layer.cycles.use_pass_shadow_catcher), materials=o.catching())      # apart: the shadow stays out of the picture and becomes a pass of its own
         return ren
     def write_scene_json(o):
         ren = o.render_dict()

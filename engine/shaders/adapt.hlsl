@@ -23,7 +23,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     for (k = 0; k < F.slots_per_pixel; k++) { A += film[(F.nslots + first + k) * 2]; B += film[(F.nslots + first + k) * 2 + 1]; }
 #endif
 #if HY_CATCHER
-    { RWStructuredBuffer<float4> c = ResourceDescriptorHeap[U_CATCH]; for (k = 0; k < F.slots_per_pixel; k++) { A.rgb += c[(first + k) * 5u].rgb; B.rgb += c[(first + k) * 5u + 1u].rgb; } }
+    { RWStructuredBuffer<float4> c = ResourceDescriptorHeap[U_CATCH]; for (k = 0; k < F.slots_per_pixel; k++) { A.rgb += c[(first + k) * 5u].rgb; B.rgb += c[(first + k) * 5u + 1u].rgb; }
+#if HY_VOLUME
+      for (k = 0; k < F.slots_per_pixel; k++) { A.rgb += c[(F.nslots + first + k) * 5u].rgb; B.rgb += c[(F.nslots + first + k) * 5u + 1u].rgb; }
+#endif
+    }
 #endif
    
     float a = lum(A.rgb / max(A.w, 1.0f)), b = lum(B.rgb / max(B.w, 1.0f)); t[i] = 0.5f * (a + b); t[NP + i] = (a - b) * (a - b) * 0.25f;

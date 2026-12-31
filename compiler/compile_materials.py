@@ -1541,7 +1541,7 @@ def check_tables(decls, what):
 def compile_one(index, name, tree, opt):
     m = Mat(index, name, tree, opt)
     kind, subst = m.classify(m.closures('transparency'))
-    if kind == 'binary' and (m.flags & (HAIR_FLAGS | {'tiles'}) or name in opt.get('on_curves', ())): kind, subst = 'non_binary', {}      # the cutout shaders know no curves, and micromaps no tiles
+    if kind == 'binary' and (m.flags & (HAIR_FLAGS | {'tiles'}) or name in opt.get('on_curves', ()) or name in opt.get('on_catchers', ())): kind, subst = 'non_binary', {}      # the cutout shaders know no curves, and micromaps no tiles
     cut = None
     if kind == 'binary' and opt.get('no_cutout'): kind, subst = 'non_binary', {}     # reference for check/cutout_test.py
     if kind == 'binary':
@@ -1721,6 +1721,7 @@ def load(path):
         opt['displacement'] = {m['name']: m['displacement'] for m in j['materials'] if m.get('displacement', 'BUMP') != 'BUMP'}
         opt['displaced'] = {j['materials'][i]['name'] for x in j.get('meshes', []) if 'move' in x for i in x['materials']}      # on a mesh whose vertices move
         opt['on_curves'] = {j['materials'][i]['name'] for x in j.get('meshes', []) if x.get('kind', 'points') != 'points' for i in x['materials']}
+        opt['on_catchers'] = set(j['render'].get('catcher', {}).get('materials', ()))      # Cycles stops in the holes of a shadow catcher, and from there on it is its shadow
         opt['grids'] = {m['name']: m['grids'] for m in j['materials'] if m.get('grids')}; opt['grid_names'] = sorted(set().union(*opt['grids'].values()))      # materials of volumes that bring grids
         opt['grid_cubic'] = {m['name']: m.get('cycles', {}).get('volume_interpolation') == 'CUBIC' for m in j['materials']}
         if r.get('rgb_to_y'): opt['rgb_to_y'] = r['rgb_to_y']

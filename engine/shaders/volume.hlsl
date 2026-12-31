@@ -261,7 +261,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         const bool sun = ul.z * at < as_, lamp = !sun && ul.z * at < as_ + al; const float3 L = sun ? Ls * (at / as_) : lamp ? Ll * (at / al) : Le_ * (at / ae);
         const float keep = F.light_threshold_inv > 0.0f ? min(max3(L) * F.light_threshold_inv, 1.0f) : 1.0f;
         if ((sun || lamp || ae > 0.0f) && (keep >= 1.0f || rng1(5) < keep)) {
-          ShadowRec sr; sr.P = lamp ? Xl : X; sr.tmin = 0.0f; sr.D = sun ? Ds : lamp ? Dl : De; sr.L = L / keep; sr.tbounce = trb | bounce << 16; sr.pad = asuint(lamp ? tl : HY_FLT_MAX);
+          ShadowRec sr; sr.P = lamp ? Xl : X; sr.tmin = 0.0f; sr.D = sun ? Ds : lamp ? Dl : De; sr.L = L / keep; sr.tbounce = trb | bounce << 16 | 128u << 24; sr.pad = asuint(lamp ? tl : HY_FLT_MAX);
 #if HY_CATCHER
           if (fl & PF_CATCHER) sr.tbounce |= SHADOW_CATCHER;
 #endif
