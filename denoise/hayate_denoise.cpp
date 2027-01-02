@@ -16,5 +16,6 @@ void Denoiser::push(const Frame& f, const Sink& out) {
   auto s = i_->wrap(out); if (i_->s.mode == Settings::OIDN_ONLY) { i_->t.plain_oidn(f, s); return; } if (i_->any && (f.cut || f.frame != i_->last + 1)) finish(out); i_->any = true; i_->last = f.frame; i_->t.push(f, s);
 }
 void Denoiser::finish(const Sink& out) { if (!i_ || !i_->any) return; i_->t.finish(i_->wrap(out)); i_->any = false; }
+bool Denoiser::kept(Kept& k) const { return i_ && i_->any && i_->t.kept(k); }
 uint64_t Denoiser::vram_bytes() const { return i_ ? i_->t.vram() : 0; } std::string Denoiser::info() const { return i_ ? i_->t.info() : ""; } uint32_t Denoiser::bad_pixels() const { return i_ ? i_->t.bad_pixels : 0; } double Denoiser::oidn_ms() const { return i_ ? i_->t.oidn_ms : 0; }
 }

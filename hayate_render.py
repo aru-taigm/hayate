@@ -172,11 +172,16 @@ def file_mark(p):
     s = os.stat(p); return [os.path.abspath(p), s.st_size, s.st_mtime_ns]
 
 
+def spread(spp):
+    """サンプルを画素ごとに配分するときの引数。平均は spp のまま、1画素は平均の 1/4（16以上）から4倍まで。"""
+    return ['--adaptive', f'{max(16, spp//8*2)}-{spp*4}']
+
+
 class Session:
     """1つの場面の、書き出し（Blender）・材質の翻訳・描画・ノイズ取りをまとめて動かす。コマンドとアドオンの両方が使う。
     start() のあと poll() を呼び続けると、できたコマの番号が順に返る。終わると done が真になる。stop() でいつでも止められる。"""
-    def __init__(o, blend, frames, out, hook='', spp=128, denoise='none', window=4, size='', crop=None, pkg='', ahead=6, blender='', engine='', mat='', engine_args=(), export_args=(), dynamic='', log=None, fresh=False, wanted=None):
-        o.blend = os.path.abspath(blend); o.out = os.path.abspath(out); o.hook = os.path.abspath(hook) if hook else ''; o.spp = spp; o.denoise = denoise; o.window = window; o.size = size; o.crop = crop; o.ahead = max(ahead, 4); o.blender = find_blender(blender); o.engine = os.path.abspath(engine or os.path.join(ROOT, 'engine', 'hayate.exe')); o.engine_args = list(engine_args); o.export_args = list(export_args); o.log = log or (lambda s, show=True: show and print(s, flush=True)); o.fresh = fresh
+    def __init__(o, blend, frames, out, hook='', spp=128, denoise='none', window=4, size='', crop=None, pkg='', ahead=6, blender='', engine='', mat='', engine_args=(), export_args=(), dynamic='', log=None, fresh=False, wanted=None, adaptive=False):
+        o.blend = os.path.abspath(blend); o.out = os.path.abspath(out); o.hook = os.path.abspath(hook) if hook else ''; o.spp = spp; o.adaptive = adaptive; o.denoise = denoise; o.window = window; o.size = size; o.crop = crop; o.ahead = max(ahead, 4); o.blender = find_blender(blender); o.engine = os.path.abspath(engine or os.path.join(ROOT, 'engine', 'hayate.exe')); o.engine_args = list(engine_args); o.export_args = list(export_args); o.log = log or (lambda s, show=True: show and print(s, flush=True)); o.fresh = fresh
         for p, n in ((o.blend, '.blend'), (o.engine, 'hayate.exe（engine\\build.bat で作ります）'), *(((o.hook, 'フック'),) if o.hook else ())):
             if not os.path.exists(p): raise HayateError(f'{n} が見つかりません: {p}')
         o.key = hashlib.sha1('|'.join([o.blend.lower(), o.hook.lower()]).encode()).hexdigest()[:8]; o.pkg = os.path.abspath(pkg) if pkg else os.path.join(ROOT, 'out', 'packages', f'{os.path.splitext(os.path.basename(o.blend))[0]}-{o.key}'); o.mat = os.path.abspath(mat) if mat else os.path.join(o.pkg, 'mat')
@@ -228,7 +233,7 @@ class Session:
         if o.info().get('mat_hash') == h and os.path.exists(os.path.join(o.mat, 'materials_meta.json')): return None
         o.mat_hash = h; return Child('材質', [blender_python(o.blender), os.path.join(ROOT, 'compiler', 'compile_materials.py'), o.pkg, '--out', o.mat], o.log, o.job)
     def start_engine(o):
-        a, b = o.runs.pop(0); o.run = (a, b); cmd = [o.engine, 'render', '--pkg', o.pkg, '--mat', o.mat, '--frames', f'{a}-{b}', '--spp', str(o.spp), '--consume', '--wait', '86400']
+        a, b = o.runs.pop(0); o.run = (a, b); cmd = [o.engine, 'render', '--pkg', o.pkg, '--mat', o.mat, '--frames', f'{a}-{b}', '--spp', str(o.spp), '--consume', '--wait', '86400']+(spread(o.spp) if o.adaptive else [])
         if o.size: cmd += ['--size', o.size]
         if o.crop: cmd += ['--crop', *map(str, o.crop)]
         if o.denoise == 'none': cmd += ['--out', o.tmp]
@@ -330,7 +335,7 @@ def ask_range(blender, blend):
 def main(argv=None):
     q = argparse.ArgumentParser(prog='hayate_render.py', description='Hayate で描く。止めても、同じコマンドで続きから描ける。', formatter_class=argparse.ArgumentDefaultsHelpFormatter); A = q.add_argument
     A('blend', help='場面の .blend'); A('--out', required=True, help='EXR を置くフォルダ'); A('--frames', default='', help='1-100,120,200-300:2 の形。省くと .blend の範囲'); A('--hook', default='', help='コマごとに場面を動かす Python（load() と set_frame(f) を持つファイル）')
-    A('--spp', type=int, default=128, help='1ピクセルのサンプル数'); A('--denoise', default='temporal', choices=['temporal', 'oidn', 'none'], help='ノイズ取り: 前後のコマも使う / 1コマだけ / なし'); A('--window', type=int, default=4, help='temporal が使う前後のコマ数'); A('--size', default='', help='幅x高さ（試し描き用）'); A('--crop', nargs=4, type=float, metavar=('左', '右', '下', '上'), help='一部だけ描く（0〜1）')
+    A('--spp', type=int, default=128, help='1ピクセルのサンプル数'); A('--adaptive', action='store_true', help='サンプルを画素ごとに配分する。--spp は平均になり、ノイズが残りやすい所に多く使う（動画で --spp 64 --adaptive など。24以上）'); A('--denoise', default='temporal', choices=['temporal', 'oidn', 'none'], help='ノイズ取り: 前後のコマも使う / 1コマだけ / なし'); A('--window', type=int, default=4, help='temporal が使う前後のコマ数'); A('--size', default='', help='幅x高さ（試し描き用）'); A('--crop', nargs=4, type=float, metavar=('左', '右', '下', '上'), help='一部だけ描く（0〜1）')
     A('--pkg', default='', help='場面データの置き場所（使い回す。省くと out\\packages の下）'); A('--fresh', action='store_true', help='場面データを作り直す'); A('--overwrite', action='store_true', help='もうあるコマも描き直す'); A('--ahead', type=int, default=6, help='書き出しが先に進んでよいコマ数'); A('--pause-while', default='', help='このプログラムが動いている間は止めて待つ（例 game.exe）')
     A('--allow-object-motion', action='store_true', help='物体のモーションブラーを省く（カメラのぶれだけにする）'); A('--dynamic', default='', help='形が変わるメッシュの名前（ふつうは自動）'); A('--blender', default='', help='blender.exe の場所'); A('--engine', default='', help='hayate.exe の場所'); A('--mat', default='', help=argparse.SUPPRESS); A('--engine-arg', action='append', default=[], help='hayate.exe にそのまま渡す指定（--engine-arg=--stats など。何度でも）'); A('--export-arg', action='append', default=[], help='hayate_export.py にそのまま渡す指定')
     a = q.parse_args(argv)
@@ -344,14 +349,15 @@ def main(argv=None):
     try:
         if a.allow_object_motion: a.export_arg.append('--allow-object-motion')
         if a.spp < 2 and a.denoise != 'none': raise HayateError('ノイズ取りには --spp 2 以上が必要です')
+        if a.adaptive and a.spp < 24: raise HayateError('--adaptive には --spp 24 以上が必要です')
         b = find_blender(a.blender); os.path.exists(a.blend) or (_ for _ in ()).throw(HayateError(f'.blend が見つかりません: {a.blend}')); W_ = frame_list(a.frames or ask_range(b, a.blend))
         # 前と違う設定の絵が混ざらないようにする
-        hk = file_mark(os.path.abspath(a.hook)) if a.hook and os.path.exists(a.hook) else a.hook; J = dict(blend=file_mark(a.blend), hook=hk, spp=a.spp, denoise=a.denoise, window=a.window if a.denoise == 'temporal' else 0, size=a.size, crop=a.crop); jp = os.path.join(out, 'hayate_job.json'); have = [f for f in W_ if exr_size(os.path.join(out, f'{f:04d}.exr'))]
+        hk = file_mark(os.path.abspath(a.hook)) if a.hook and os.path.exists(a.hook) else a.hook; J = dict(blend=file_mark(a.blend), hook=hk, spp=a.spp, adaptive=a.adaptive, denoise=a.denoise, window=a.window if a.denoise == 'temporal' else 0, size=a.size, crop=a.crop); jp = os.path.join(out, 'hayate_job.json'); have = [f for f in W_ if exr_size(os.path.join(out, f'{f:04d}.exr'))]
         if have and not a.overwrite:
             try: old = json.load(open(jp, encoding='utf-8'))
             except (OSError, ValueError): raise HayateError(f'出力先に、Hayate の記録のない EXR があります（{len(have)} 枚）。別のフォルダを --out で指定するか、描き直すなら --overwrite を付けてください。')
-            diff = [k for k in J if json.loads(json.dumps(J[k])) != old.get(k)]
-            if diff: n = dict(blend='場面', hook='フック', spp='サンプル数', denoise='ノイズ取り', window='前後のコマ数', size='大きさ', crop='範囲'); raise HayateError('出力先の絵は、今と違う設定で描かれています（違うもの: '+'、'.join(n[k] for k in diff)+'）。別のフォルダを --out で指定するか、描き直すなら --overwrite を付けてください。')
+            diff = [k for k in J if json.loads(json.dumps(J[k])) != old.get(k, False if k == 'adaptive' else None)]
+            if diff: n = dict(blend='場面', hook='フック', spp='サンプル数', adaptive='サンプルの配分', denoise='ノイズ取り', window='前後のコマ数', size='大きさ', crop='範囲'); raise HayateError('出力先の絵は、今と違う設定で描かれています（違うもの: '+'、'.join(n[k] for k in diff)+'）。別のフォルダを --out で指定するか、描き直すなら --overwrite を付けてください。')
         if a.overwrite:
             for f in have: os.remove(os.path.join(out, f'{f:04d}.exr'))
             have = []
@@ -360,7 +366,7 @@ def main(argv=None):
             p = os.path.join(out, f'{f:04d}.exr'); f not in set(have) and os.path.exists(p) and (os.remove(p), log(f'{f:04d}.exr は途中で切れていたので描き直します'))
         todo = [f for f in W_ if f not in set(have)]
         if not todo: log(f'全部できています（{len(W_)} コマ）: {out}'); return 0
-        log(f'{len(W_)} コマのうち {len(have)} コマは済み。残り {len(todo)} コマを描きます（{a.spp} サンプル、ノイズ取り {a.denoise}）'); keep_awake(True); awake = True; games = [x for x in a.pause_while.split(',') if x]
+        log(f'{len(W_)} コマのうち {len(have)} コマは済み。残り {len(todo)} コマを描きます（{"平均 " if a.adaptive else ""}{a.spp} サンプル、ノイズ取り {a.denoise}）'); keep_awake(True); awake = True; games = [x for x in a.pause_while.split(',') if x]
         # 空き
         d = shutil.disk_usage(out).free; need = len(todo)*12.5e6+2.5e9
         if d < need: log(f'注意: ディスクの空きが {d/1e9:.0f} GB です。{need/1e9:.0f} GB ほど要ります')
@@ -368,7 +374,7 @@ def main(argv=None):
         done0 = len(have); total = len(W_); fails = 0; dyn = {x for x in a.dynamic.split(',') if x}; first = True; tw = time.time(); times = collections.deque(maxlen=60)
         while todo:
             while games and running(games): first and log(f'{running(games)} が動いているので待っています'); first = False; time.sleep(20)
-            ses = Session(a.blend, todo, out, hook=a.hook, spp=a.spp, denoise=a.denoise, window=a.window, size=a.size, crop=a.crop, pkg=a.pkg, ahead=a.ahead, blender=b, engine=a.engine, mat=a.mat, engine_args=a.engine_arg, export_args=a.export_arg, dynamic=','.join(sorted(dyn)), log=log, fresh=a.fresh, wanted=W_); a.fresh = False
+            ses = Session(a.blend, todo, out, hook=a.hook, spp=a.spp, denoise=a.denoise, window=a.window, size=a.size, crop=a.crop, pkg=a.pkg, ahead=a.ahead, blender=b, engine=a.engine, mat=a.mat, adaptive=a.adaptive, engine_args=a.engine_arg, export_args=a.export_arg, dynamic=','.join(sorted(dyn)), log=log, fresh=a.fresh, wanted=W_); a.fresh = False
             g = gpu_memory(); want = ses.info().get('vram', 2500)
             if g and g[0] < want: log(f'注意: GPU のメモリの空きが {g[0]} MB です（全体 {g[1]} MB、前回は {want} MB 使用）。ほかの 3D のアプリやゲームを閉じると安全です')
             if ses.pad: log(f'前後のコマを使うため、区間の両端で最大 {ses.pad} コマ余分に描きます（絵は残しません）: {", ".join(f"{x}-{y}" for x, y in ses.runs)}', show=len(ses.runs) < 6)

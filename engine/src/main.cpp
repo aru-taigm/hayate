@@ -10,7 +10,7 @@ static const char *USAGE = R"(hayate render --pkg DIR --frames 1-10[,20] --out D
   --serial COST: materials above this cost never overlap on the GPU (faster: big shaders evict each other from the instruction cache).
   --no-share: one shader per material even where only numbers differ (same picture, slower).
   --no-cache, --cache-mb N, --cache-cell PIXELS, --cache-cell2 LOBE_FRACTION, --cache-refresh P, --cache-refresh2 P, --no-cache-moving: material cache.
-  --adaptive LEAST-MOST: noisy places get more samples, quiet ones fewer; --spp is the mean (for example --spp 112 --adaptive 48-256).
+  --adaptive LEAST-MOST: places where noise would be left get more samples, the others fewer; --spp is the mean (for example --spp 64 --adaptive 16-256). With --denoise temporal the frame before tells what the denoiser cannot remove.
   --sample-frame N: use the sample sequence of frame N for every frame.
   --denoise none|oidn|temporal  [--window N] [--dn-set name=value] [--oidn DIR] [--dn-overlap]
     oidn: every frame alone, like Cycles.  temporal: uses N frames on each side (needs consecutive frames, a frame is written N frames later).

@@ -15,7 +15,7 @@ namespace hydn {
 using FrameInput = Frame;                                                                    // layers of Contract 3, see ../hayate_denoise.h
 struct TemporalParams {
   int K = 4, K2 = 2, K3 = 0; std::string quality = "high", guide_quality = "balanced"; float eps = .02f, fall = 4.f, d0 = 0.f, rel = .03f, abs = .002f, pos_tol = 2.f, nrm_k = 1.f, alb_k = 3.f, p_rel = .04f, p_abs = .003f, sig_f = .5f, p_fall = 1.f, p_d0 = 0.f, cubic = .6f, p_cubic = .6f, r_sig = .6f, r_fall = 1.f, r_d0 = 1.f, r_rel = .03f, r_abs = .002f, mix_k = 3.f, inner = 1.f;
-  int geo_mode = 2, patch = 3, p_patch = 1, r_patch = 1, feat = 2, whiten = 1, demod_clean = 1, wmode = 1; bool final_oidn = true;
+  int geo_mode = 2, patch = 3, p_patch = 1, r_patch = 1, feat = 2, whiten = 1, demod_clean = 1, wmode = 1, count = 1; bool final_oidn = true;
   void set(const std::string& name, float v);                                                // throws on unknown names
 };
 class Temporal {
@@ -26,6 +26,7 @@ class Temporal {
   void finish(const Sink& out);                                                                // end of the sequence: delivers the rest
   void plain_oidn(const FrameInput& in, const Sink& out);                                      // no temporal part: same as Cycles' denoise of this frame
   Sink on_accum;                                                                              // optional: accumulated but not spatially denoised colour, w = effective number of frames per pixel
+  bool kept(Kept& k) const { if (!any_) return false; const Slot& s = ring_[size_t(last_ % int(ring_.size()))]; if (s.frame != last_) return false; k = {last_, s.cam, s.geo.r.Get(), s.ill.r.Get(), s.guide.r.Get(), s.clean.r.Get()}; return true; }
   uint32_t bad_pixels = 0; double oidn_ms = 0; std::string info() const { return oidn_.info(); } uint64_t vram() const { return vram_; }
  private:
   struct Slot { int frame = -1; Camera cam; float share_b; Buf geo, ill, aux, clean, guide, e, e2; bool has_e = false, has_e2 = false; };

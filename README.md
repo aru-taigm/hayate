@@ -63,6 +63,7 @@ The result is one EXR per frame (`0001.exr`, scene-linear RGB, with alpha if the
 | option | meaning |
 |---|---|
 | `--spp 128` | samples per pixel |
+| `--adaptive` | more samples where noise stays, fewer where the denoiser copes; `--spp` is then the mean. For animations, try `--spp 64 --adaptive` (at least 24) |
 | `--denoise temporal\|oidn\|none` | with neighbour frames / each frame alone / off |
 | `--size 540x960`, `--crop l r b t` | small or partial test renders (the size must keep the aspect ratio of the scene) |
 | `--hook file.py` | Python with `load()` and `set_frame(f)` that moves the scene, for scenes driven by scripts |

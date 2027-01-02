@@ -29,8 +29,8 @@ RWByteAddressBuffer iA : register(u0), iB : register(u1), iAl : register(u2), iN
 [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
   if (any(p >= uint2(W, H))) return; uint i = ix(p); float3 a = h3(iA.Load2(i * 8)), b = h3(iB.Load2(i * 8)), al = h3(iAl.Load2(i * 8)), n = h3(iN.Load2(i * 8)); uint4 g = uint4(iP.Load3(i * 12), iO.Load(i * 4)); float3 dp = h3(iDp.Load2(i * 8)), dn = h3(iDn.Load2(i * 8));
   bool bad = !all(isfinite(a)) || !all(isfinite(b)) || !all(isfinite(al)) || !all(isfinite(n)) || (g.w != SKY && !all(isfinite(asfloat(g.xyz)))); if (bad) { cnt.InterlockedAdd(0, 1); a = b = 0; if (!all(isfinite(al))) al = 0; if (!all(isfinite(n))) n = 0; g.xyz = 0; g.w = SKY; dp = dn = 0; }
-  a = max(a, 0); b = max(b, 0); al = max(al, 0); float3 k = 1 / (al + Eps); oG.Store4(i * 16, g); uint2 u = ph(float4(al, min(length(n), 1))), d0 = ph(float4(dp, dn.x)), d1 = ph(float4(dn.yz, 0, 0));
-  float3 A = a * k, B = b * k; oI.Store4(i * 16, uint4(ph(float4(A, B.x)), ph(float4(B.yz, 0, 0)))); oX.Store2(i * 24, u); oX.Store4(i * 24 + 8, uint4(po(n), d0, d1.x));
+  a = max(a, 0); b = max(b, 0); al = max(al, 0); float3 k = 1 / (al + Eps); oG.Store4(i * 16, g); const float ns = max(hw(iA.Load2(i * 8)), 1); uint2 u = ph(float4(al, min(length(n), 1))), d0 = ph(float4(dp, dn.x)), d1 = ph(float4(dn.yz, 0, 0));
+  float3 A = a * k, B = b * k; oI.Store4(i * 16, uint4(ph(float4(A, B.x)), ph(float4(B.yz, ns, 0)))); oX.Store2(i * 24, u); oX.Store4(i * 24 + 8, uint4(po(n), d0, d1.x));
   ws.Store2(i * 8, ph(float4(a, 0))); ws.Store2(Base + i * 8, ph(float4(b, 0))); ws.Store2(2 * Base + i * 8, ph(float4(al, 0))); ws.Store2(3 * Base + i * 8, ph(float4(mul((float3x3)R, n), 0))); ws.Store2(4 * Base + i * 8, ph(float4(lerp(a, b, Rel), 0)));      // Rel = share of B in the mean
 }
 #endif
@@ -43,7 +43,7 @@ RWByteAddressBuffer ws : register(u0), oD : register(u1), oC : register(u2), oI 
   [unroll] for (int y = -2; y <= 2; ++y) [unroll] for (int x = -2; x <= 2; ++x) {
     int2 q = clamp(int2(p) + int2(x, y), 0, int2(W, H) - 1); uint j = ix(q); float3 k = 1 / (max(h3(ws.Load2(2 * Base + j * 8)), 0) + Eps), a = h3(ws.Load2(5 * Base + j * 8)) * k, b = h3(ws.Load2(6 * Base + j * 8)) * k; float w = exp(-.35 * (x * x + y * y)); float3 d = a - b; v += w * dot(d, d) / 3; s += w; d = (max(h3(ws.Load2(j * 8)), 0) - max(h3(ws.Load2(Base + j * 8)), 0)) * k; rv += w * dot(d, d) / 3; if (!x && !y) { A = a; B = b; }
   }
-  if (Flags & 4) { float3 k = 1 / (al + Eps), a = max(h3(ws.Load2(i * 8)), 0) * k, b = max(h3(ws.Load2(Base + i * 8)), 0) * k; oI.Store4(i * 16, uint4(ph(float4(a, b.x)), ph(float4(b.yz, 0, sqrt(rv / s) * .5)))); }      // w: sd of the raw frame. demodulate by the clean albedo
+  if (Flags & 4) { float3 k = 1 / (al + Eps), a = max(h3(ws.Load2(i * 8)), 0) * k, b = max(h3(ws.Load2(Base + i * 8)), 0) * k; oI.Store4(i * 16, uint4(ph(float4(a, b.x)), ph(float4(b.yz, f16tof32(oI.Load(i * 16 + 12) & 0xffff), sqrt(rv / s) * .5)))); }      // w: sd of the raw frame. demodulate by the clean albedo
   oD.Store2(i * 8, ph(float4(lerp(A, B, Rel), sqrt(v / s) * .5))); oC.Store4(i * 16, uint4(ph(float4(al, n.x)), ph(float4(n.yz, 0, 0))));      // sd of the mean of two halves = |A-B|/2
 }
 #endif
@@ -78,7 +78,7 @@ float4 cub(float t) { float a = -Cubic, t2 = t * t, t3 = t2 * t; return float4(a
   if (!(Wm > 0) || !all(u >= 0) || !all(u < float2(W, H))) { st.Store4(i * 16, uint4(asuint(E), 0)); oW.Store4(i * 16, 0); return; }
   float pix = KindN == LENS_ORTHOGRAPHIC ? 1 / Fpx : KindN >= 2u ? Wm * length(dirN(c + .5) - dirN(c - .5)) * .7071 : Wm / Fpx;      // size of a pixel there
   float tol = PosTol * (pix + Ap * abs(Wm - FdM) / max(FdM, 1e-3)); float3 N = uo(xN.Load(i * 24 + 8)), al = h3(xN.Load2(i * 24)); float2 b = u - .5, fr = frac(b); int2 q0 = int2(floor(b)); float4 cx = cub(fr.x), cy = cub(fr.y);
-  float3 A1 = 0, B1 = 0, G1 = 0, A3 = 0, B3 = 0, G3 = 0, adv = 0; float bw = 0; float3 bA = 0, bB = 0; float w1 = 0, w3 = 0, s1 = 0, s3 = 0, v3 = 0, n3 = 0, best = 1e30; float3 Fa1 = 0, Fn1 = 0, Fa3 = 0, Fn3 = 0; bool hit = false;
+  float3 A1 = 0, B1 = 0, G1 = 0, A3 = 0, B3 = 0, G3 = 0, adv = 0; float bw = 0, cnt = 0; float3 bA = 0, bB = 0; float w1 = 0, w3 = 0, s1 = 0, s3 = 0, v3 = 0, n3 = 0, best = 1e30; float3 Fa1 = 0, Fn1 = 0, Fa3 = 0, Fn3 = 0; bool hit = false;
   for (int y = -1; y < 3; ++y) for (int x = -1; x < 3; ++x) {
     int2 q = q0 + int2(x, y); bool inner = x >= 0 && x < 2 && y >= 0 && y < 2; float k3 = cx[x + 1] * cy[y + 1], k1 = inner ? (x ? fr.x : 1 - fr.x) * (y ? fr.y : 1 - fr.y) : 0; n3 += abs(k3); if (!in_(q)) continue;
     uint j = ix(q); uint4 k = gM.Load4(j * 16); bool same = k.w == g.w; float3 r = asfloat(k.xyz) - E; float dist = sky ? 0 : length(r); if (inner && same && dist < best) { best = dist; hit = true; if (!sky) adv = mv(xM, j); }
@@ -92,11 +92,13 @@ float4 cub(float t) { float a = -Cubic, t2 = t * t, t3 = t2 * t; return float4(a
 #endif
     float z = k1 * v; if (z > bw) { bw = z; bA = a - d; bB = bb - d; } A1 += z * a; B1 += z * bb; G1 += z * d; s1 += z * sg; w1 += z; z = k3 * v; A3 += z * a; B3 += z * bb; G3 += z * d; s3 += z * sg; w3 += z; v3 += abs(k3) * v;
 #ifndef POST
+    cnt += k1 * v * f16tof32(l.w & 0xffff);
     nm *= hw(xa); Fa1 += k1 * v * am; Fn1 += k1 * v * nm; Fa3 += k3 * v * am; Fn3 += k3 * v * nm;
 #endif
   }
   if (f & 2) { if (hit && best < 8 * tol + .02) E += adv; else f = 0; } st.Store4(i * 16, uint4(asuint(E), f));          // moving surface that got lost: stop following it
   if (w1 < .02) { oW.Store4(i * 16, 0); return; }
+  const float w0 = w1; float W1 = 1;
   float t = Cubic > 0 ? saturate((v3 / n3 - .7) * 5) : 0; float3 A = A1 / w1, B = B1 / w1, G = G1 / w1; float sv = s1 / w1; if (t > 0) { A = lerp(A, A3 / w3, t); B = lerp(B, B3 / w3, t); G = lerp(G, G3 / w3, t); }      // cubic only where (nearly) all 16 taps show the same surface
 #ifndef POST
   if (Feat) { float3 fa = lerp(Fa1 / w1, t > 0 ? Fa3 / w3 : 0, t), fn = lerp(Fn1 / w1, t > 0 ? Fn3 / w3 : 0, t); oF.Store4(i * 16, uint4(ph(float4(max(fa, 0), min(w1, 1))), ph(float4(fn, 0)))); }      // raw features: they do not depend on the light, so the light test does not apply to them
@@ -118,7 +120,11 @@ float4 cub(float t) { float a = -Cubic, t2 = t * t, t3 = t2 * t; return float4(a
 #ifndef POST
   if (WMode) { float rs = f16tof32(iN.Load(i * 16 + 12) >> 16); d2 = (dot(e, e) / 3 - SigF * SigF * (su * su + sv * sv)) / (rs * rs + z * z); }      // squared bias in units of the raw noise variance of one frame
 #endif
-  uint2 a2 = ph(float4(A, B.x)), b2 = ph(float4(B.yz, min(w1, 1), clamp(d2, -60000., 60000.))); oW.Store4(i * 16, uint4(a2, b2));
+#ifndef POST
+  // Adaptive sampling: a place with r times as many samples as this pixel has 1/r of its noise, so it counts r times as much. The squared bias is then measured against that smaller noise: w = r / (1 + Fall * r * bias) in the next step.
+  if (Flags & 8) { const float r = clamp(cnt / w0 / max(f16tof32(iN.Load(i * 16 + 12) & 0xffff), 1), .0625, 16); w1 = min(w1, 1) * r; if (WMode) d2 *= r; W1 = 16; }
+#endif
+  uint2 a2 = ph(float4(A, B.x)), b2 = ph(float4(B.yz, min(w1, W1), clamp(d2, -60000., 60000.))); oW.Store4(i * 16, uint4(a2, b2));
 }
 #endif
 

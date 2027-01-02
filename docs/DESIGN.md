@@ -16,6 +16,22 @@ Goal: the same picture as Cycles, measured, in a fraction of the time, for anima
    same error, and flickers less. The samples of neighbouring frames are never the same ones.
 6. **Overlap.** Blender exports the next frames, the engine uploads the next frame and writes the last one while the GPU renders.
 
+**Samples where they help** (`--adaptive`, off by default). Noise before the denoiser says little about noise after it: a smooth wall may be noisy and still come out clean. So the engine takes two halves of the frame before, each denoised alone; where they differ,
+noise was left. That difference, moved along with the camera and the objects, gives every pixel its share after the first 1/4 of the samples, up to 4 times the mean. Pixels that the frame before did not show use their raw noise times the usual ratio of both.
+A pixel's own samples never decide its number, otherwise the picture gets darker. The temporal denoiser weighs neighbour frames by their number of samples. Error and flicker on a screen, `--spp 64 --adaptive` against 128 everywhere, RTX 4060 Laptop:
+
+| clip | time per frame | error | flicker |
+|---|---|---|---|
+| 60 small lamps | 1.69 times faster | .79 | .77 |
+| leaves with cut-outs | 1.33 | .90 | .89 |
+| glowing panels | 1.47 | .95 | .90 |
+| moving hair | 1.16 | .98 | .98 |
+| moving objects | 1.34 | 1.04 | 1.04 |
+| alley with stairs, 1080 x 1920, two places | 1.33 and 1.55 | 1.04 | 1.04 |
+| fog | 1.56 | 1.08 | 1.09 |
+
+These are means over the picture. Noise is moved, not only removed: quiet places get up to about 2 to 3 times (one tile of 32 x 32 pixels in the lamps clip: 5 times) the small error they had. In fog there is no gain over about 80 samples everywhere (interpolated). Not measured with `--denoise oidn` or `none`.
+
 The denoiser needs neighbours. A single still therefore costs as much as nine or more frames with `--denoise temporal`; use `--denoise oidn` there. The first and last two frames of a sequence have neighbours on one side only and are a little noisier.
 
 ## Architecture

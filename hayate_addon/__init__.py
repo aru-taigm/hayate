@@ -53,6 +53,7 @@ class HayatePreferences(bpy.types.AddonPreferences):
 
 class HayateSettings(bpy.types.PropertyGroup):
     samples: bpy.props.IntProperty(name='サンプル数', default=64, min=1, max=4096, description='1ピクセルのサンプル数')
+    adaptive: bpy.props.BoolProperty(name='サンプルを配分', default=False, description='ノイズが残りやすい所に多く使う。サンプル数は平均になるので、前より減らして使う（動画で 128 のかわりに 64 など）。24 以上')
     denoise: bpy.props.EnumProperty(name='ノイズ取り', default='temporal', items=[('temporal', '前後のコマも使う', '動画向き。静止画では「1コマだけ」になります'), ('oidn', '1コマだけ', 'OpenImageDenoise'), ('none', 'なし', '')])
     window: bpy.props.IntProperty(name='前後のコマ数', default=4, min=1, max=8, description='ノイズ取りで前と後ろに使うコマの数')
 
@@ -82,9 +83,10 @@ class HayateEngine(bpy.types.RenderEngine):
         if sum(l.use for l in scene.view_layers) > 1: raise RuntimeError('ビューレイヤーは1つだけにしてください')
         anim = o.is_animation; den = h.denoise if anim or h.denoise != 'temporal' else 'oidn'
         if h.samples < 2 and den != 'none': raise RuntimeError('ノイズ取りには、サンプル数が 2 以上必要です')
+        if h.adaptive and h.samples < 24: raise RuntimeError('サンプルの配分には、サンプル数が 24 以上必要です')
         crop = [r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y] if r.use_border else None
         allf = list(range(scene.frame_start, scene.frame_end+1, scene.frame_step)) if anim else [f]
-        key = (blend, os.stat(blend).st_mtime_ns, h.samples, den, h.window, r.resolution_x, r.resolution_y, r.resolution_percentage, str(crop), anim, scene.frame_end, scene.frame_step)
+        key = (blend, os.stat(blend).st_mtime_ns, h.samples, h.adaptive, den, h.window, r.resolution_x, r.resolution_y, r.resolution_percentage, str(crop), anim, scene.frame_end, scene.frame_step)
         ses = S.get('ses')
         if not ses or S.get('key') != key or (f not in S['ready'] and f not in ses.left):
             stop(); S.update(key=key, ready=set(), dynamic=set(), out=tempfile.mkdtemp(prefix='hayate_'), todo=[x for x in allf if x >= f], all=allf); o._start(H, scene, den, crop)
@@ -113,7 +115,7 @@ class HayateEngine(bpy.types.RenderEngine):
     def _start(o, H, scene, den, crop):
         h = scene.hayate; todo = [x for x in S['todo'] if x not in S['ready']]
         def log(s, show=True): show and print('[Hayate]', s, flush=True)
-        ses = H.Session(bpy.data.filepath, todo, S['out'], spp=h.samples, denoise=den, window=h.window, crop=crop, blender=bpy.app.binary_path, engine=os.environ.get('HAYATE_ENGINE', ''),
+        ses = H.Session(bpy.data.filepath, todo, S['out'], spp=h.samples, adaptive=h.adaptive, denoise=den, window=h.window, crop=crop, blender=bpy.app.binary_path, engine=os.environ.get('HAYATE_ENGINE', ''),
                         dynamic=','.join(sorted(S['dynamic'])) if S['dynamic'] else '', export_args=os.environ.get('HAYATE_EXPORT_ARGS', '').split(), log=log, wanted=S['all'])
         S['ses'] = ses; ses.start()
 
@@ -124,7 +126,7 @@ class HAYATE_PT_render(bpy.types.Panel):
     def poll(cls, context): return context.scene.render.engine == 'HAYATE'
     def draw(o, context):
         L = o.layout; L.use_property_split = True; h = context.scene.hayate
-        L.prop(h, 'samples'); L.prop(h, 'denoise'); c = L.column(); c.enabled = h.denoise == 'temporal'; c.prop(h, 'window')
+        L.prop(h, 'samples'); L.prop(h, 'adaptive'); L.prop(h, 'denoise'); c = L.column(); c.enabled = h.denoise == 'temporal'; c.prop(h, 'window')
         if S.get('error'): b = L.box(); b.alert = True; b.label(text='前回のエラー'); [b.label(text=S['error'][i:i+40]) for i in range(0, len(S['error']), 40)]
         L.label(text='保存した .blend を描きます。反射回数などは Cycles の設定を使います'); L.label(text='ビューポートの「レンダー」表示には対応していません')
 

@@ -63,6 +63,7 @@ python hayate_render.py 場面.blend --frames 1-250 --out C:\renders\shot1
 | 指定 | 意味 |
 |---|---|
 | `--spp 128` | 1ピクセルのサンプル数 |
+| `--adaptive` | ノイズが残りやすい所に多く、きれいに取れる所に少なく使う。`--spp` は平均になる。動画で `--spp 64 --adaptive` など（24 以上） |
 | `--denoise temporal\|oidn\|none` | 前後のコマも使う / 1コマだけ / なし |
 | `--size 540x960`、`--crop 左 右 下 上` | 小さく、または一部だけの試し描き（大きさは、場面と同じ縦横の比で） |
 | `--hook ファイル.py` | スクリプトで場面を動かすとき。`load()` と `set_frame(f)` を持つ Python |

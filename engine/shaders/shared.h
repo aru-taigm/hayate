@@ -59,7 +59,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define H_GROUPS      57  // SRV uint: number of shading groups, first member of each (n + 1), members (materials with the same shader)
 #define H_PARAMS      58  // SRV uint: numbers of the shared shaders, offset per material first (params.bin)
 #define U_ADAPT       59  // adaptive sampling: 4 planes of one float per pixel
-#define U_AHIST       60  // histogram of the wanted number of samples (log scale)
+#define U_AHIST       60  // histogram of the wanted number of samples (log scale), then two sums, see adapt.hlsl
 #define H_LAMPS       61  // StructuredBuffer<LampRec>, only with lamps
 #define H_DPOS        62  // displacement: vertex positions before it (raw float3)
 #define H_DLIST       63  // displacement: DispVertex
@@ -84,6 +84,7 @@ struct float2 { float x, y; }; struct float3 { float x, y, z; }; struct float4 {
 #define U_SELF        (U_DOUT + 51)       // uint2 per slot: instance and triangle (or curve) the ray starts on
 #define U_ALPHA       (U_DOUT + 52)       // float per slot: how much of the background its samples have seen, only with HY_ALPHA
 #define U_CATCH       (U_DOUT + 53)       // CATCH_N float4 per slot, only with HY_CATCHER, see film.hlsli
+#define U_BACK        (U_DOUT + 54)       // 4 buffers that the denoiser keeps of the frame before, see hydn::Kept; only with adaptive sampling
 #define H_GRID        (U_DOUT + 49)       // GridRec of the meshes that stand for volumes with grids
 #define H_IMAGES      64
 #define H_IMAGES_MAX  4096

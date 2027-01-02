@@ -52,12 +52,16 @@ struct Result {
   std::function<void(uint16_t* half4)> read;                                                        // copies w*h*4 halfs to the CPU (blocks)
 };
 using Sink = std::function<void(const Result&)>;
+// What the denoiser keeps of the newest frame, to see where noise is left: buffers of w*h entries in state COMMON, unchanged until the next push(). place: f32x3 position, u32 object. light: f16x8 both halves / (albedo + .02), samples of the pixel, sd of the raw noise.
+// guide: f16x4 light of the frame denoised alone, sd of its error. clean: f16x8 denoised albedo and normal
+struct Kept { int frame; Camera cam; ID3D12Resource *place, *light, *guide, *clean; };
 class Denoiser {
  public:
   Denoiser(); ~Denoiser(); Denoiser(const Denoiser&) = delete; Denoiser& operator=(const Denoiser&) = delete;
   void init(ID3D12Device5* dev, ID3D12CommandQueue* queue, int w, int h, const Settings& s, const std::string& shader_dir);
   void push(const Frame& f, const Sink& out);
   void finish(const Sink& out);
+  bool kept(Kept& k) const;                                                                         // false: there is none (nothing pushed since the sequence began, or OIDN_ONLY)
   uint64_t vram_bytes() const; std::string info() const;                                            // info: OIDN version and device
   uint32_t bad_pixels() const;                                                                      // input pixels that were NaN or Inf so far (treated as black sky): report it, it is an engine bug
   double oidn_ms() const;                                                                           // time spent in OIDN so far

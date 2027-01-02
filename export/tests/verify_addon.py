@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Hayate authors
 # SPDX-License-Identifier: Apache-2.0
-"""Add-on, headless, with the real engine: register from path, render a still and compare it with hayate_render.py, an animation, a crop,
+"""Add-on, headless, with the real engine: register from path, render a still and compare it with hayate_render.py, animations, a crop,
 the pass Shadow Catcher with a transparent film, and a refused scene.
   blender -b --factory-startup -P verify_addon.py -- ANIM.blend CATCH.blend OUTDIR
 ANIM: a scene with frames 1 to 4 (tests/scenes test_instances.blend); CATCH: one with a shadow catcher (test_catch_apart.blend).
@@ -52,6 +52,12 @@ else: ok('crop', False, None if a is None else a.shape)
 s = prepare(blend, 'anim', denoise='temporal'); s.frame_start, s.frame_end = 1, 4; bpy.ops.wm.save_mainfile(); s.render.filepath = OUT+'/a_'; t = time.time(); bpy.ops.render.render(animation=True)
 L = [read(f'{OUT}/a_{f:04d}.exr')[0] for f in range(1, 5) if os.path.exists(f'{OUT}/a_{f:04d}.exr')]; ok('animation', len(L) == 4 and all(map(good, L)) and all(np.abs(L[i]-L[i+1]).mean() > 1e-4 for i in range(3)), len(L), f'{time.time()-t:.0f}s')
 ok('session closed', not A.S.get('ses'))
+
+# the same animation with the samples spread over the picture: no error, and the same brightness as without
+M = {}
+for n, ad in (('even', False), ('spread', True)):
+    s = prepare(blend, n, denoise='temporal', samples=32, adaptive=ad); s.frame_start, s.frame_end = 1, 2; bpy.ops.wm.save_mainfile(); s.render.filepath = f'{OUT}/{n}_'; bpy.ops.render.render(animation=True); M[n] = [read(f'{OUT}/{n}_{f:04d}.exr')[0] for f in (1, 2)]
+e = all(map(good, M['even']+M['spread'])) and max(abs(x[..., :3].mean()/y[..., :3].mean()-1) for x, y in zip(M['spread'], M['even'])); ok('samples spread', e is not False and 0 < e < .01, f'mean {100*e:.3f}%')
 
 # shadow catcher as a pass of its own, transparent film: Blender gets the pass, the picture its alpha
 s = prepare(catch, 'catch', samples=64, denoise='none'); bpy.context.view_layer.cycles.use_pass_shadow_catcher = True; s.render.film_transparent = True; i_ = s.render.image_settings; i_.media_type = 'MULTI_LAYER_IMAGE'; i_.file_format = 'OPEN_EXR_MULTILAYER'; bpy.ops.wm.save_mainfile(); s.render.filepath = OUT+'/catch.exr'
